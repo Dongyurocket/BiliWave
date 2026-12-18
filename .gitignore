@@ -1,0 +1,11 @@
+data/
+data_backup*/
+__pycache__/
+*.pyc
+*.tmp
+*.log
+*.lnk
+.venv/
+venv/
+.DS_Store
+Thumbs.db

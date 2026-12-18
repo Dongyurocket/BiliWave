@@ -1,0 +1,4 @@
+aiohttp>=3.9.0
+qrcode>=7.4
+# Optional: install yt-dlp to support non-Bilibili video links (YouTube, etc.)
+# yt-dlp>=2024.12.0
