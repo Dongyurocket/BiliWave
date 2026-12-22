@@ -2386,10 +2386,11 @@ mod tests {
                 status: 302,
                 headers: vec![(
                     "Location".to_string(),
-                    "https://www.bilibili.com/video/BV1xx411c7mD?p=2".to_string(),
+                    "/video/BV1xx411c7mD/?p=2".to_string(),
                 )],
                 body: Vec::new(),
             },
+            "/video/BV1xx411c7mD/" => MockResponse::text(200, "ok"),
             _ => MockResponse::text(404, "not found"),
         })
         .await;
@@ -2404,11 +2405,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             expanded,
-            "https://www.bilibili.com/video/BV1xx411c7mD/?p=2"
+            format!("{}/video/BV1xx411c7mD/?p=2", server.origin())
         );
         let parsed = extract_bvid_and_page_local(&expanded);
         assert_eq!(parsed.bvid.as_deref(), Some("BV1xx411c7mD"));
         assert_eq!(parsed.page, Some(2));
+        assert_eq!(server.count_path("/short"), 1);
+        assert_eq!(server.count_path("/video/BV1xx411c7mD/"), 1);
 
         // 非短链输入按本地规则解析。
         let local = client.extract_bvid_and_page("BV1xx411c7mD").await;
