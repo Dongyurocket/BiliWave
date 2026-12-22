@@ -1,0 +1,2916 @@
+//! B 站 HTTP 客户端：请求头构造、WBI、媒体流解析、扫码/ Cookie 认证、
+//! 搜索/推荐/收藏夹与章节时间轴拉取。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::CoreError;
+use crate::library::{default_priority_ups, Settings, Track};
+use crate::util::{
+    json_get, json_to_i64, json_truthy, md5_hex, python_quote, python_round_int,
+};
+use crate::wbi::{derive_mixin_key, sign_wbi_params, WbiKeyCache};
+
+use super::{
+    api_url, is_pure_music_item, matches_search_query, normalize_bili_http_url,
+    normalize_bili_media_url, parse_chapters, parse_duration_str, pick_audio_stream, qn_label,
+    re_short_link, string_params, truthy_string, AudioStreamInfo, BiliVideoItem, ChapterTimeline,
+    FavFolder, FavItemsPage, ParsedVideoRef, QualityOption, RecommendResult, ResolveResult,
+    ResolvedItem, SearchResult, VideoStreamInfo,
+};
+
+/// B 站请求默认 User-Agent（与基线桌面 Chrome UA 一致）。
+pub const BILI_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// B 站请求默认 Referer。
+pub const BILI_REFERER: &str = "https://www.bilibili.com/";
+/// B 站请求默认 Origin。
+pub const BILI_ORIGIN: &str = "https://www.bilibili.com";
+
+/// 流地址缓存有效期（秒）：40 分钟，进程内有效。
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(2400);
+
+/// B 站接口基础地址（支持替换为本地回环桩做离线测试）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BiliEndpoints {
+    /// API 主域（默认 `https://api.bilibili.com`）。
+    pub api_base: String,
+    /// Passport 登录域（默认 `https://passport.bilibili.com`）。
+    pub passport_base: String,
+}
+
+impl Default for BiliEndpoints {
+    fn default() -> Self {
+        Self {
+            api_base: "https://api.bilibili.com".to_string(),
+            passport_base: "https://passport.bilibili.com".to_string(),
+        }
+    }
+}
+
+impl BiliEndpoints {
+    /// 指定 API 与 Passport 基础地址。
+    pub fn new(api_base: impl Into<String>, passport_base: impl Into<String>) -> Self {
+        Self {
+            api_base: api_base.into(),
+            passport_base: passport_base.into(),
+        }
+    }
+}
+
+/// B 站请求头集合。
+///
+/// 调试输出仅展示 Cookie 是否存在，不打印 `SESSDATA` 或 `bili_jct`。
+#[derive(Clone, PartialEq, Eq)]
+pub struct BiliHeaders {
+    /// User-Agent。
+    pub user_agent: String,
+    /// Referer。
+    pub referer: String,
+    /// Origin。
+    pub origin: String,
+    /// Cookie 头（可能包含凭据，禁止直接写入日志）。
+    pub cookie: String,
+}
+
+impl BiliHeaders {
+    /// 仅包含 UA/Referer/Origin 的基础请求头（不含 Cookie）。
+    pub fn default_headers() -> Self {
+        Self {
+            user_agent: BILI_USER_AGENT.to_string(),
+            referer: BILI_REFERER.to_string(),
+            origin: BILI_ORIGIN.to_string(),
+            cookie: String::new(),
+        }
+    }
+
+    /// 覆盖 Referer，保留其他请求头与 Cookie。
+    pub fn with_referer(mut self, referer: impl Into<String>) -> Self {
+        self.referer = referer.into();
+        self
+    }
+
+    /// 供调试或宿主代理使用的头键值对（包含 Cookie 时调用方须注意脱敏）。
+    pub fn header_pairs(&self) -> Vec<(&'static str, &str)> {
+        let mut pairs = vec![
+            ("User-Agent", self.user_agent.as_str()),
+            ("Referer", self.referer.as_str()),
+            ("Origin", self.origin.as_str()),
+        ];
+        if !self.cookie.is_empty() {
+            pairs.push(("Cookie", self.cookie.as_str()));
+        }
+        pairs
+    }
+}
+
+impl fmt::Debug for BiliHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BiliHeaders")
+            .field("user_agent", &self.user_agent)
+            .field("referer", &self.referer)
+            .field("origin", &self.origin)
+            .field("cookie_present", &(!self.cookie.is_empty()))
+            .finish()
+    }
+}
+
+/// 按设置构造 B 站请求头（含 `buvid3`、`SESSDATA`、`bili_jct`、`DedeUserID` Cookie 拼接）。
+///
+/// 若 `buvid3` 为空则临时生成 `uuid4 + "infoc"`（不修改入参设置）。
+pub fn build_request_headers(settings: &Settings) -> BiliHeaders {
+    let mut headers = BiliHeaders::default_headers();
+    let mut cookies: Vec<String> = Vec::new();
+    let mut buvid3 = settings.buvid3.trim().to_string();
+    if buvid3.is_empty() {
+        buvid3 = format!("{}infoc", uuid::Uuid::new_v4());
+    }
+    cookies.push(format!("buvid3={buvid3}"));
+
+    let sessdata = settings.sessdata.trim();
+    if !sessdata.is_empty() {
+        if sessdata.contains('=') {
+            cookies.push(sessdata.to_string());
+        } else {
+            cookies.push(format!("SESSDATA={sessdata}"));
+        }
+    }
+    let bili_jct = settings.bili_jct.trim();
+    if !bili_jct.is_empty() {
+        cookies.push(format!("bili_jct={bili_jct}"));
+    }
+    let dede_user_id = settings.dede_user_id.trim();
+    if !dede_user_id.is_empty() {
+        cookies.push(format!("DedeUserID={dede_user_id}"));
+    }
+    headers.cookie = cookies.join("; ");
+    headers
+}
+
+/// 扫码登录创建响应（与基线 `/api/auth/qr/create` JSON 字段一致）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrLoginResponse {
+    /// 登录轮询密钥。
+    #[serde(rename = "qrcodeKey")]
+    pub qrcode_key: String,
+    /// 二维码内容 URL。
+    pub url: String,
+    /// 二维码 SVG 标记文本（直接可插入 `innerHTML`）。
+    pub svg: String,
+}
+
+impl QrLoginResponse {
+    /// 生成 SVG data URL（供需要 `<img src>` 的宿主使用）。
+    pub fn svg_data_url(&self) -> String {
+        format!(
+            "data:image/svg+xml;charset=utf-8,{}",
+            python_quote(&self.svg)
+        )
+    }
+}
+
+/// 扫码登录轮询结果。
+///
+/// 调试输出脱敏 `sessdata` 与 `bili_jct`。
+#[derive(Clone, PartialEq, Eq)]
+pub struct QrLoginPoll {
+    /// 状态：`waiting` / `scanned` / `expired` / `error` / `success`。
+    pub status: String,
+    /// 面向用户的中文提示。
+    pub message: String,
+    /// 登录成功时提取的 SESSDATA（仅内部使用，不序列化输出）。
+    pub sessdata: Option<String>,
+    /// 登录成功时提取的 bili_jct。
+    pub bili_jct: Option<String>,
+    /// 登录成功时提取的 DedeUserID。
+    pub dede_user_id: Option<String>,
+}
+
+impl fmt::Debug for QrLoginPoll {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QrLoginPoll")
+            .field("status", &self.status)
+            .field("message", &self.message)
+            .field("sessdata_present", &self.sessdata.is_some())
+            .field("bili_jct_present", &self.bili_jct.is_some())
+            .field("dede_user_id_present", &self.dede_user_id.is_some())
+            .finish()
+    }
+}
+
+impl QrLoginPoll {
+    fn simple(status: &str, message: &str) -> Self {
+        Self {
+            status: status.to_string(),
+            message: message.to_string(),
+            sessdata: None,
+            bili_jct: None,
+            dede_user_id: None,
+        }
+    }
+
+    /// 是否登录成功。
+    pub fn is_success(&self) -> bool {
+        self.status == "success"
+    }
+
+    /// 将成功结果写入设置（不落盘；调用方负责保存并清理流地址缓存）。
+    pub fn apply_to_settings(&self, settings: &mut Settings) -> bool {
+        if !self.is_success() {
+            return false;
+        }
+        if let Some(sessdata) = &self.sessdata {
+            settings.sessdata = sessdata.clone();
+        }
+        if let Some(bili_jct) = &self.bili_jct {
+            if !bili_jct.is_empty() {
+                settings.bili_jct = bili_jct.clone();
+            }
+        }
+        if let Some(dede_user_id) = &self.dede_user_id {
+            if !dede_user_id.is_empty() {
+                settings.dede_user_id = dede_user_id.clone();
+            }
+        }
+        true
+    }
+
+    /// 构造 `/api/auth/qr/poll` 响应体；成功时附带 `user` 字段。
+    pub fn to_api_value(&self, user: Option<Value>) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("status".to_string(), Value::String(self.status.clone()));
+        map.insert("message".to_string(), Value::String(self.message.clone()));
+        if self.is_success() {
+            map.insert("user".to_string(), user.unwrap_or(Value::Null));
+        }
+        Value::Object(map)
+    }
+}
+
+/// 登录用户画像（字段与基线 `user` 对象一致）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BiliUserProfile {
+    /// 用户 mid。
+    pub mid: Value,
+    /// 用户名。
+    pub uname: String,
+    /// 头像地址。
+    pub face: String,
+    /// 大会员状态。
+    #[serde(rename = "vipStatus")]
+    pub vip_status: i64,
+    /// 大会员标签文本。
+    #[serde(rename = "vipLabel")]
+    pub vip_label: String,
+    /// 当前等级。
+    pub level: i64,
+}
+
+impl BiliUserProfile {
+    /// 转换为 JSON 对象。
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// Cookie 校验成功结果（包含提取出的登录字段与用户画像）。
+#[derive(Clone, PartialEq)]
+pub struct BiliCookieLogin {
+    /// 校验使用的 SESSDATA。
+    pub sessdata: String,
+    /// 提取到的 bili_jct。
+    pub bili_jct: Option<String>,
+    /// 提取到的 DedeUserID。
+    pub dede_user_id: Option<String>,
+    /// 用户画像。
+    pub profile: BiliUserProfile,
+}
+
+impl fmt::Debug for BiliCookieLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BiliCookieLogin")
+            .field("sessdata", &"<redacted>")
+            .field("bili_jct", &self.bili_jct.as_ref().map(|_| "<redacted>"))
+            .field("dede_user_id_present", &self.dede_user_id.is_some())
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
+impl BiliCookieLogin {
+    /// 将登录结果写入设置（不落盘；调用方负责保存并清理流地址缓存）。
+    pub fn apply_to_settings(&self, settings: &mut Settings) {
+        settings.sessdata = self.sessdata.clone();
+        if let Some(bili_jct) = &self.bili_jct {
+            if !bili_jct.is_empty() {
+                settings.bili_jct = bili_jct.clone();
+            }
+        }
+        if let Some(dede_user_id) = &self.dede_user_id {
+            if !dede_user_id.is_empty() {
+                settings.dede_user_id = dede_user_id.clone();
+            }
+        } else if let Some(mid) = value_to_uid(&self.profile.mid) {
+            settings.dede_user_id = mid;
+        }
+        settings.user = Some(self.profile.to_value());
+    }
+
+    /// 构造 `/api/auth/cookie` 成功响应。
+    pub fn to_api_value(&self) -> Value {
+        json!({
+            "status": "success",
+            "message": "登录成功",
+            "user": self.profile.to_value(),
+        })
+    }
+}
+
+/// 清空登录态相关设置字段（不落盘）。
+pub fn clear_login_settings(settings: &mut Settings) {
+    settings.sessdata.clear();
+    settings.bili_jct.clear();
+    settings.dede_user_id.clear();
+    settings.user = None;
+}
+
+/// 使用 `qrcode` crate 将文本渲染为 SVG 标记文本。
+pub fn render_qr_svg(data: &str) -> Result<String, CoreError> {
+    use qrcode::render::svg;
+    use qrcode::{EcLevel, QrCode};
+    let code = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::M)
+        .map_err(|err| CoreError::parse(format!("生成登录二维码失败：{err}")))?;
+    Ok(code.render::<svg::Color>().quiet_zone(true).build())
+}
+
+enum CachedStreamValue {
+    Audio(AudioStreamInfo),
+    Video(VideoStreamInfo),
+}
+
+struct CachedStreamEntry {
+    value: CachedStreamValue,
+    fetched_at: Instant,
+}
+
+/// B 站协议客户端。
+///
+/// 内部 `stream_url_cache` 与 `wbi_cache` **仅进程内有效**，不落盘、不跨进程共享；
+/// 调试输出不包含任何 Cookie 或凭据明文。
+pub struct BiliClient {
+    http: reqwest::Client,
+    endpoints: BiliEndpoints,
+    wbi_cache: WbiKeyCache,
+    stream_url_cache: std::sync::Mutex<HashMap<String, CachedStreamEntry>>,
+}
+
+impl fmt::Debug for BiliClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cache_entries = self
+            .stream_url_cache
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0);
+        f.debug_struct("BiliClient")
+            .field("endpoints", &self.endpoints)
+            .field("wbi_cache", &self.wbi_cache)
+            .field("stream_cache_entries", &cache_entries)
+            .finish()
+    }
+}
+
+impl BiliClient {
+    /// 使用默认官方地址创建客户端。
+    pub fn new() -> Result<Self, CoreError> {
+        Self::with_endpoints(BiliEndpoints::default())
+    }
+
+    /// 使用自定义端点创建客户端（离线测试指向本地回环桩）。
+    pub fn with_endpoints(endpoints: BiliEndpoints) -> Result<Self, CoreError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()
+            .map_err(|err| CoreError::upstream(format!("创建 HTTP 客户端失败：{err}")))?;
+        Ok(Self::from_client(http, endpoints))
+    }
+
+    /// 使用既有 `reqwest::Client` 与端点创建客户端。
+    pub fn from_client(http: reqwest::Client, endpoints: BiliEndpoints) -> Self {
+        Self {
+            http,
+            endpoints,
+            wbi_cache: WbiKeyCache::new(),
+            stream_url_cache: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 底层 HTTP 客户端，供服务层执行流式 Range 代理与封面代理。
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// 当前端点配置。
+    pub fn endpoints(&self) -> &BiliEndpoints {
+        &self.endpoints
+    }
+
+    /// 当前 WBI 密钥缓存引用。
+    pub fn wbi_cache(&self) -> &WbiKeyCache {
+        &self.wbi_cache
+    }
+
+    /// 清空流地址进程内缓存（登录、登出或 Cookie 变化后调用）。
+    pub fn clear_stream_url_cache(&self) {
+        if let Ok(mut guard) = self.stream_url_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    fn apply_headers(&self, request: reqwest::RequestBuilder, headers: &BiliHeaders) -> reqwest::RequestBuilder {
+        let mut request = request
+            .header(reqwest::header::USER_AGENT, &headers.user_agent)
+            .header(reqwest::header::REFERER, &headers.referer)
+            .header(reqwest::header::ORIGIN, &headers.origin);
+        if !headers.cookie.is_empty() {
+            request = request.header(reqwest::header::COOKIE, &headers.cookie);
+        }
+        request
+    }
+
+    async fn get_json(
+        &self,
+        url: &str,
+        headers: &BiliHeaders,
+        timeout: Option<Duration>,
+    ) -> Result<Value, CoreError> {
+        let mut request = self.apply_headers(self.http.get(url), headers);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| CoreError::upstream(format!("HTTP 请求失败：{err}")))?;
+        response
+            .json::<Value>()
+            .await
+            .map_err(|err| CoreError::upstream(format!("响应 JSON 解析失败：{err}")))
+    }
+
+    fn get_cached_audio(&self, key: &str) -> Option<AudioStreamInfo> {
+        let guard = self.stream_url_cache.lock().ok()?;
+        let entry = guard.get(key)?;
+        if entry.fetched_at.elapsed() >= STREAM_CACHE_TTL {
+            return None;
+        }
+        match &entry.value {
+            CachedStreamValue::Audio(info) => Some(info.clone()),
+            CachedStreamValue::Video(_) => None,
+        }
+    }
+
+    fn get_cached_video(&self, key: &str) -> Option<VideoStreamInfo> {
+        let guard = self.stream_url_cache.lock().ok()?;
+        let entry = guard.get(key)?;
+        if entry.fetched_at.elapsed() >= STREAM_CACHE_TTL {
+            return None;
+        }
+        match &entry.value {
+            CachedStreamValue::Video(info) => Some(info.clone()),
+            CachedStreamValue::Audio(_) => None,
+        }
+    }
+
+    fn put_cached_stream(&self, key: String, value: CachedStreamValue) {
+        let mut guard = match self.stream_url_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(
+            key,
+            CachedStreamEntry {
+                value,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+
+    /// 拉取并缓存 WBI mixin key（TTL 1800 秒，仅进程内有效）。
+    pub async fn get_wbi_mixin_key(&self, settings: &Settings) -> Result<String, CoreError> {
+        if let Some(key) = self.wbi_cache.get() {
+            return Ok(key);
+        }
+        let url = api_url(&self.endpoints.api_base, "/x/web-interface/nav");
+        let headers = build_request_headers(settings);
+        let payload = self.get_json(&url, &headers, None).await?;
+        let img_url = json_get(&payload, &["data", "wbi_img", "img_url"])
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::parse("nav 响应缺少 wbi_img.img_url".to_string()))?;
+        let sub_url = json_get(&payload, &["data", "wbi_img", "sub_url"])
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::parse("nav 响应缺少 wbi_img.sub_url".to_string()))?;
+        let key = derive_mixin_key(img_url, sub_url)?;
+        self.wbi_cache.set(key.clone());
+        Ok(key)
+    }
+
+    async fn expand_short_link(&self, short_url: &str) -> Option<String> {
+        let request = self.apply_headers(
+            self.http.get(short_url),
+            &BiliHeaders::default_headers(),
+        );
+        let response = request.send().await.ok()?;
+        Some(response.url().to_string())
+    }
+
+    /// 解析 B 站链接/av 号/泛 URL（自动展开 `b23.tv` 与 `b22.top` 短链）。
+    pub async fn extract_bvid_and_page(&self, raw: &str) -> ParsedVideoRef {
+        let mut text = raw.trim().to_string();
+        if let Some(short_match) = re_short_link().find(&text) {
+            let short = short_match.as_str().to_string();
+            if let Some(expanded) = self.expand_short_link(&short).await {
+                text = expanded;
+            }
+        }
+        super::extract_bvid_and_page_local(&text)
+    }
+
+    /// 解析视频基础信息与分 P 列表（对齐 `/api/resolve`）。
+    pub async fn resolve_view(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<i64>,
+        settings: &Settings,
+    ) -> Result<ResolveResult, CoreError> {
+        let url = match bvid.filter(|value| !value.is_empty()) {
+            Some(bvid) => format!(
+                "{}?bvid={}",
+                api_url(&self.endpoints.api_base, "/x/web-interface/view"),
+                python_quote(bvid)
+            ),
+            None => format!(
+                "{}?aid={}",
+                api_url(&self.endpoints.api_base, "/x/web-interface/view"),
+                aid.unwrap_or(0)
+            ),
+        };
+        let headers = build_request_headers(settings);
+        let payload = self.get_json(&url, &headers, None).await?;
+        let code = payload.get("code").map(|value| json_to_i64(Some(value)));
+        if code != Some(0) {
+            let message = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("无法获取 B 站视频信息");
+            return Err(CoreError::upstream(message.to_string()));
+        }
+        let data = payload
+            .get("data")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| CoreError::parse("B 站视频信息缺少 data".to_string()))?;
+
+        let mut pic = data
+            .get("pic")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        pic = normalize_bili_http_url(&pic);
+        let pages = data
+            .get("pages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let owner_name = truthy_string(
+            data.get("owner").and_then(|owner| owner.get("name")),
+            "Bilibili UP",
+        );
+        let main_title = match data.get("title") {
+            Some(title) if json_truthy(title) => crate::util::json_to_string(Some(title)),
+            _ => crate::util::json_to_string(data.get("bvid")),
+        };
+        let resolved_bvid = data
+            .get("bvid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let mut items = Vec::new();
+        if pages.len() <= 1 {
+            let first_page = pages.first();
+            let cid = match first_page {
+                Some(page) => json_to_i64(page.get("cid")),
+                None => json_to_i64(data.get("cid")),
+            };
+            let duration = match first_page {
+                Some(page) => json_to_i64(page.get("duration")),
+                None => json_to_i64(data.get("duration")),
+            };
+            items.push(ResolvedItem {
+                source: "bilibili".to_string(),
+                bvid: resolved_bvid.clone(),
+                cid,
+                page: 1,
+                title: main_title.clone(),
+                artist: owner_name.clone(),
+                album: None,
+                cover: pic.clone(),
+                duration,
+                source_url: format!("https://www.bilibili.com/video/{resolved_bvid}"),
+            });
+        } else {
+            for page in &pages {
+                let page_number = page
+                    .get("page")
+                    .map(|value| json_to_i64(Some(value)))
+                    .unwrap_or(1);
+                let part_name = page
+                    .get("part")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let title = if !part_name.is_empty() {
+                    part_name.to_string()
+                } else {
+                    format!("{main_title} (P{page_number})")
+                };
+                items.push(ResolvedItem {
+                    source: "bilibili".to_string(),
+                    bvid: resolved_bvid.clone(),
+                    cid: json_to_i64(page.get("cid")),
+                    page: page_number,
+                    title,
+                    artist: owner_name.clone(),
+                    album: Some(main_title.clone()),
+                    cover: pic.clone(),
+                    duration: json_to_i64(page.get("duration")),
+                    source_url: format!(
+                        "https://www.bilibili.com/video/{resolved_bvid}?p={page_number}"
+                    ),
+                });
+            }
+        }
+        Ok(ResolveResult {
+            title: main_title,
+            artist: owner_name,
+            cover: pic,
+            is_multi_part: items.len() > 1,
+            items,
+        })
+    }
+
+    /// 解析音频流（对齐 `server.py:399-503`），支持 Hi-Res FLAC/Dolby 与 `durl` 回退。
+    pub async fn resolve_audio_url(
+        &self,
+        bvid: &str,
+        cid: i64,
+        target_qn: i64,
+        enable_hires: bool,
+        settings: &Settings,
+    ) -> Result<AudioStreamInfo, CoreError> {
+        let sessdata = settings.sessdata.trim();
+        let req_qn = if target_qn > 0 { target_qn } else { 127 };
+        let sess_hash = &md5_hex(sessdata.as_bytes())[..6];
+        let cache_key = format!(
+            "{bvid}_{cid}_{req_qn}_{}_{sess_hash}",
+            i64::from(enable_hires)
+        );
+        if let Some(info) = self.get_cached_audio(&cache_key) {
+            return Ok(info);
+        }
+
+        let mixin_key = self.get_wbi_mixin_key(settings).await?;
+        let params = string_params(&[
+            ("bvid", bvid.to_string()),
+            ("cid", cid.to_string()),
+            ("qn", req_qn.to_string()),
+            ("fnval", "4048".to_string()),
+            ("fnver", "0".to_string()),
+            ("fourk", "1".to_string()),
+        ]);
+        let query = sign_wbi_params(&params, &mixin_key);
+        let url = format!(
+            "{}?{query}",
+            api_url(&self.endpoints.api_base, "/x/player/wbi/playurl")
+        );
+        let headers = build_request_headers(settings);
+        let payload = self.get_json(&url, &headers, None).await?;
+        let code = payload.get("code").map(|value| json_to_i64(Some(value)));
+        if code != Some(0) {
+            let message = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("无法解析音频流");
+            return Err(CoreError::upstream(message.to_string()));
+        }
+
+        let data_obj = payload.get("data").cloned().unwrap_or(Value::Null);
+        let dash = data_obj.get("dash").cloned().unwrap_or(Value::Null);
+        let mut audios: Vec<Value> = dash
+            .get("audio")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let flac_audio = json_get(&dash, &["flac", "audio"])
+            .filter(|value| json_truthy(value))
+            .cloned();
+        let has_flac = flac_audio.is_some();
+        let dolby_audios: Vec<Value> = json_get(&dash, &["dolby", "audio"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if enable_hires && (target_qn == 0 || target_qn >= 112) {
+            if let Some(flac) = &flac_audio {
+                audios.insert(0, flac.clone());
+            }
+            if !dolby_audios.is_empty() {
+                let mut merged = dolby_audios.clone();
+                merged.extend(audios);
+                audios = merged;
+            }
+        }
+
+        let accept_q = accept_quality_values(&data_obj);
+        let qualities = build_qualities(&data_obj, &accept_q);
+        let active_qn = active_qn(&data_obj, &accept_q);
+
+        // 非 DASH 响应回退到 `data.durl` 直链（无则继续报错）。
+        if audios.is_empty() {
+            if let Some(durl_url) = data_obj
+                .get("durl")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(pick_durl_url)
+            {
+                let quality_label = qn_label(active_qn)
+                    .map(|(label, _)| label.to_string())
+                    .unwrap_or_else(|| "AAC".to_string());
+                let info = AudioStreamInfo {
+                    url: durl_url,
+                    quality: quality_label,
+                    bitrate: 0,
+                    ext: ".m4a".to_string(),
+                    mime: "audio/mp4".to_string(),
+                    qualities,
+                    active_qn,
+                    has_flac: false,
+                };
+                self.put_cached_stream(cache_key, CachedStreamValue::Audio(info.clone()));
+                return Ok(info);
+            }
+            return Err(CoreError::upstream("该视频未返回 DASH 音频流".to_string()));
+        }
+
+        let best = pick_audio_stream(&audios, target_qn)
+            .ok_or_else(|| CoreError::upstream("该视频未返回 DASH 音频流".to_string()))?;
+        let stream_url = pick_stream_url(best)
+            .ok_or_else(|| CoreError::upstream("音频流地址为空".to_string()))?;
+        let audio_id = json_to_i64(best.get("id"));
+        let bandwidth = json_to_i64(best.get("bandwidth"));
+        let kbps = python_round_int(bandwidth as f64 / 1000.0);
+        let (quality_label, ext, mime) = if audio_id == 30251 {
+            (
+                if kbps != 0 {
+                    format!("Hi-Res FLAC · {kbps}k")
+                } else {
+                    "Hi-Res FLAC".to_string()
+                },
+                ".hires.m4a",
+                "audio/mp4",
+            )
+        } else if audio_id == 30250 {
+            (
+                if kbps != 0 {
+                    format!("Dolby · {kbps}k")
+                } else {
+                    "Dolby Audio".to_string()
+                },
+                ".m4a",
+                "audio/mp4",
+            )
+        } else {
+            (
+                if kbps != 0 {
+                    format!("AAC {kbps}k")
+                } else {
+                    "AAC".to_string()
+                },
+                ".m4a",
+                "audio/mp4",
+            )
+        };
+        let info = AudioStreamInfo {
+            url: stream_url,
+            quality: quality_label,
+            bitrate: kbps,
+            ext: ext.to_string(),
+            mime: mime.to_string(),
+            qualities,
+            active_qn,
+            has_flac,
+        };
+        self.put_cached_stream(cache_key, CachedStreamValue::Audio(info.clone()));
+        Ok(info)
+    }
+
+    /// 解析视频流（对齐 `server.py:505-566`），同清晰度优先 AVC/AVC codecid=7。
+    pub async fn resolve_video_url(
+        &self,
+        bvid: &str,
+        cid: i64,
+        target_qn: i64,
+        settings: &Settings,
+    ) -> Result<VideoStreamInfo, CoreError> {
+        let sessdata = settings.sessdata.trim();
+        let req_qn = if target_qn > 0 { target_qn } else { 127 };
+        let sess_hash = &md5_hex(sessdata.as_bytes())[..6];
+        let cache_key = format!("vid_{bvid}_{cid}_{req_qn}_{sess_hash}");
+        if let Some(info) = self.get_cached_video(&cache_key) {
+            return Ok(info);
+        }
+
+        let mixin_key = self.get_wbi_mixin_key(settings).await?;
+        let params = string_params(&[
+            ("bvid", bvid.to_string()),
+            ("cid", cid.to_string()),
+            ("qn", req_qn.to_string()),
+            ("fnval", "4048".to_string()),
+            ("fnver", "0".to_string()),
+            ("fourk", "1".to_string()),
+        ]);
+        let query = sign_wbi_params(&params, &mixin_key);
+        let url = format!(
+            "{}?{query}",
+            api_url(&self.endpoints.api_base, "/x/player/wbi/playurl")
+        );
+        let headers = build_request_headers(settings);
+        let payload = self.get_json(&url, &headers, None).await?;
+        let code = payload.get("code").map(|value| json_to_i64(Some(value)));
+        if code != Some(0) {
+            let message = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("无法解析视频流");
+            return Err(CoreError::upstream(message.to_string()));
+        }
+        let data_obj = payload.get("data").cloned().unwrap_or(Value::Null);
+        let videos: Vec<Value> = json_get(&data_obj, &["dash", "video"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if videos.is_empty() {
+            return Err(CoreError::upstream("该视频未返回 DASH 视频流".to_string()));
+        }
+
+        let best_qn = if target_qn > 0 {
+            let mut valid_qns: Vec<i64> = videos
+                .iter()
+                .map(|video| json_to_i64(video.get("id")))
+                .filter(|qn| *qn <= target_qn)
+                .collect();
+            if valid_qns.is_empty() {
+                videos
+                    .iter()
+                    .map(|video| json_to_i64(video.get("id")))
+                    .min()
+                    .unwrap_or(0)
+            } else {
+                valid_qns.sort_unstable();
+                *valid_qns.last().unwrap_or(&0)
+            }
+        } else {
+            videos
+                .iter()
+                .map(|video| json_to_i64(video.get("id")))
+                .max()
+                .unwrap_or(0)
+        };
+        let mut candidates: Vec<&Value> = videos
+            .iter()
+            .filter(|video| json_to_i64(video.get("id")) == best_qn)
+            .collect();
+        if candidates.is_empty() {
+            candidates = videos.iter().collect();
+        }
+        let mut best = candidates[0];
+        for candidate in &candidates[1..] {
+            let rank_candidate = video_codec_rank(candidate);
+            let rank_best = video_codec_rank(best);
+            let better = if rank_candidate != rank_best {
+                rank_candidate < rank_best
+            } else {
+                json_to_i64(candidate.get("bandwidth")) > json_to_i64(best.get("bandwidth"))
+            };
+            if better {
+                best = candidate;
+            }
+        }
+        let stream_url = pick_stream_url(best)
+            .ok_or_else(|| CoreError::upstream("视频流地址为空".to_string()))?;
+        let info = VideoStreamInfo {
+            url: stream_url,
+            qn: best_qn,
+            codecs: best
+                .get("codecs")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        };
+        self.put_cached_stream(cache_key, CachedStreamValue::Video(info.clone()));
+        Ok(info)
+    }
+
+    /// 获取扫码登录二维码（调用 passport generate 并渲染 SVG）。
+    pub async fn create_qr_login(&self) -> Result<QrLoginResponse, CoreError> {
+        let url = api_url(
+            &self.endpoints.passport_base,
+            "/x/passport-login/web/qrcode/generate",
+        );
+        let payload = self
+            .get_json(&url, &BiliHeaders::default_headers(), None)
+            .await?;
+        let code = payload.get("code").map(|value| json_to_i64(Some(value)));
+        if code != Some(0) {
+            return Err(CoreError::upstream("获取登录二维码失败".to_string()));
+        }
+        let data = payload
+            .get("data")
+            .ok_or_else(|| CoreError::upstream("获取登录二维码失败".to_string()))?;
+        let qr_url = data
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::upstream("获取登录二维码失败".to_string()))?
+            .to_string();
+        let qr_key = data
+            .get("qrcode_key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::upstream("获取登录二维码失败".to_string()))?
+            .to_string();
+        let svg = render_qr_svg(&qr_url)?;
+        Ok(QrLoginResponse {
+            qrcode_key: qr_key,
+            url: qr_url,
+            svg,
+        })
+    }
+
+    /// 轮询扫码登录状态并从 Set-Cookie / 跳转 URL 提取登录字段。
+    pub async fn poll_qr_login(&self, qr_key: &str) -> Result<QrLoginPoll, CoreError> {
+        let qr_key = qr_key.trim();
+        if qr_key.is_empty() {
+            return Err(CoreError::InvalidArgument("缺少 qrcode_key".to_string()));
+        }
+        let url = format!(
+            "{}?qrcode_key={}",
+            api_url(
+                &self.endpoints.passport_base,
+                "/x/passport-login/web/qrcode/poll"
+            ),
+            python_quote(qr_key)
+        );
+        let request = self.apply_headers(self.http.get(&url), &BiliHeaders::default_headers());
+        let response = request
+            .send()
+            .await
+            .map_err(|err| CoreError::upstream(format!("轮询登录状态失败：{err}")))?;
+        let set_cookie_headers: Vec<String> = response
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_string)
+            .collect();
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|err| CoreError::upstream(format!("解析登录轮询响应失败：{err}")))?;
+
+        let payload_code = payload.get("code").map(|value| json_to_i64(Some(value)));
+        if payload_code != Some(0) {
+            let message = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("轮询失败");
+            return Ok(QrLoginPoll::simple("error", message));
+        }
+        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let data_code = match data.get("code") {
+            Some(value) => json_to_i64(Some(value)),
+            None => -1,
+        };
+        match data_code {
+            86101 => {
+                return Ok(QrLoginPoll::simple(
+                    "waiting",
+                    "请使用 Bilibili 手机 App 扫码",
+                ));
+            }
+            86090 => {
+                return Ok(QrLoginPoll::simple(
+                    "scanned",
+                    "已扫码，请在手机上点击确认登录",
+                ));
+            }
+            86038 => {
+                return Ok(QrLoginPoll::simple(
+                    "expired",
+                    "二维码已失效，请点击刷新",
+                ));
+            }
+            0 => {}
+            _ => {
+                let message = data
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("登录未成功");
+                return Ok(QrLoginPoll::simple("error", message));
+            }
+        }
+
+        let mut extracted: BTreeMap<String, String> = BTreeMap::new();
+        for header in &set_cookie_headers {
+            if let Some((name, value)) = parse_set_cookie_pair(header) {
+                extracted.insert(name, value);
+            }
+        }
+        if let Some(login_url) = data
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            if let Ok(parsed) = url::Url::parse(login_url) {
+                let mut query_seen: HashSet<String> = HashSet::new();
+                for (key, value) in parsed.query_pairs() {
+                    let key = key.into_owned();
+                    if matches!(key.as_str(), "SESSDATA" | "bili_jct" | "DedeUserID")
+                        && !value.is_empty()
+                        && !query_seen.contains(&key)
+                    {
+                        query_seen.insert(key.clone());
+                        extracted.insert(key, value.into_owned());
+                    }
+                }
+            }
+        }
+        let sessdata = extracted
+            .get("SESSDATA")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default();
+        if sessdata.is_empty() {
+            return Ok(QrLoginPoll::simple(
+                "error",
+                "未能提取登录 Cookie，请重试",
+            ));
+        }
+        let bili_jct = extracted
+            .get("bili_jct")
+            .filter(|value| !value.is_empty())
+            .cloned();
+        let dede_user_id = extracted
+            .get("DedeUserID")
+            .filter(|value| !value.is_empty())
+            .cloned();
+        self.clear_stream_url_cache();
+        Ok(QrLoginPoll {
+            status: "success".to_string(),
+            message: "登录成功".to_string(),
+            sessdata: Some(sessdata),
+            bili_jct,
+            dede_user_id,
+        })
+    }
+
+    /// 拉取当前登录用户画像（未配置 Cookie 返回 `Ok(None)`）。
+    pub async fn fetch_user_profile(
+        &self,
+        settings: &Settings,
+    ) -> Result<Option<BiliUserProfile>, CoreError> {
+        if settings.sessdata.trim().is_empty() {
+            return Ok(None);
+        }
+        let url = api_url(&self.endpoints.api_base, "/x/web-interface/nav");
+        let headers = build_request_headers(settings);
+        let payload = self.get_json(&url, &headers, None).await?;
+        Ok(parse_nav_profile(&payload))
+    }
+
+    /// 校验粘贴的 Cookie 或裸 SESSDATA 并拉取用户画像。
+    pub async fn verify_cookie_login(
+        &self,
+        raw_input: &str,
+    ) -> Result<BiliCookieLogin, CoreError> {
+        let fields = super::extract_bili_cookie_fields(raw_input);
+        let sessdata = fields
+            .get("SESSDATA")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default();
+        if sessdata.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "未识别到有效的 SESSDATA，请检查粘贴内容".to_string(),
+            ));
+        }
+        let mut cookie_parts = vec![format!("SESSDATA={sessdata}")];
+        if let Some(bili_jct) = fields.get("bili_jct").filter(|value| !value.is_empty()) {
+            cookie_parts.push(format!("bili_jct={bili_jct}"));
+        }
+        if let Some(dede) = fields.get("DedeUserID").filter(|value| !value.is_empty()) {
+            cookie_parts.push(format!("DedeUserID={dede}"));
+        }
+        let mut headers = BiliHeaders::default_headers();
+        headers.cookie = cookie_parts.join("; ");
+        let url = api_url(&self.endpoints.api_base, "/x/web-interface/nav");
+        let response = self
+            .apply_headers(self.http.get(&url), &headers)
+            .send()
+            .await
+            .map_err(|err| CoreError::upstream(format!("校验 B 站账号失败：{err}")))?;
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|err| CoreError::upstream(format!("校验 B 站账号失败：{err}")))?;
+        let code = payload.get("code").map(|value| json_to_i64(Some(value)));
+        let is_login = payload
+            .get("data")
+            .and_then(|data| data.get("isLogin"))
+            .map(json_truthy)
+            .unwrap_or(false);
+        if code != Some(0) || !is_login {
+            return Err(CoreError::unauthorized(
+                "Cookie 无效或已过期，请从已登录的 B 站网页重新复制 SESSDATA",
+            ));
+        }
+        let profile = parse_nav_profile(&payload)
+            .ok_or_else(|| CoreError::unauthorized("Cookie 无效或已过期，请从已登录的 B 站网页重新复制 SESSDATA"))?;
+        self.clear_stream_url_cache();
+        Ok(BiliCookieLogin {
+            sessdata,
+            bili_jct: fields.get("bili_jct").cloned(),
+            dede_user_id: fields.get("DedeUserID").cloned(),
+            profile,
+        })
+    }
+
+    /// 登录状态视图（对齐 `/api/auth/status`，必要时刷新用户资料）。
+    pub async fn auth_status(&self, refresh: bool, settings: &mut Settings) -> Value {
+        let has_cookie = !settings.sessdata.trim().is_empty();
+        let mut user = if refresh && has_cookie {
+            None
+        } else {
+            settings.user.clone()
+        };
+        if refresh && has_cookie {
+            if let Ok(Some(profile)) = self.fetch_user_profile(settings).await {
+                let value = profile.to_value();
+                settings.user = Some(value.clone());
+                user = Some(value);
+            }
+        }
+        if has_cookie && user.is_none() {
+            if let Ok(Some(profile)) = self.fetch_user_profile(settings).await {
+                let value = profile.to_value();
+                settings.user = Some(value.clone());
+                user = Some(value);
+            }
+        }
+        json!({
+            "loggedIn": has_cookie && user.is_some(),
+            "hasCookie": has_cookie,
+            "user": user,
+        })
+    }
+
+    /// WBI 全站视频搜索（对齐 `server.py::wbi_search_music`）。
+    pub async fn wbi_search_music(
+        &self,
+        keyword: &str,
+        page: i64,
+        order: &str,
+        page_size: i64,
+        settings: &Settings,
+    ) -> Result<Vec<BiliVideoItem>, CoreError> {
+        let mixin_key = self.get_wbi_mixin_key(settings).await?;
+        let params = string_params(&[
+            ("search_type", "video".to_string()),
+            ("keyword", keyword.to_string()),
+            ("tids", "3".to_string()),
+            ("order", order.to_string()),
+            ("page", page.to_string()),
+            ("page_size", page_size.to_string()),
+        ]);
+        let query = sign_wbi_params(&params, &mixin_key);
+        let url = format!(
+            "{}?{query}",
+            api_url(&self.endpoints.api_base, "/x/web-interface/wbi/search/type")
+        );
+        let headers = build_request_headers(settings);
+        let payload = self.get_json(&url, &headers, None).await?;
+        let raw_list: Vec<Value> = json_get(&payload, &["data", "result"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        for raw in &raw_list {
+            let bvid = match raw.get("bvid").and_then(Value::as_str) {
+                Some(value) if !value.is_empty() => value.to_string(),
+                _ => continue,
+            };
+            let raw_title = raw.get("title").and_then(Value::as_str).unwrap_or("");
+            let title = crate::util::html_unescape(&strip_html_tags(raw_title))
+                .trim()
+                .to_string();
+            let pic = normalize_bili_media_url(
+                raw.get("pic").and_then(Value::as_str).unwrap_or(""),
+            );
+            let duration = parse_duration_str(raw.get("duration").unwrap_or(&Value::Null));
+            let artist = truthy_string(raw.get("author"), "B站音乐人");
+            let views = json_to_i64(raw.get("play"));
+            items.push(BiliVideoItem {
+                source: "bilibili".to_string(),
+                bvid: bvid.clone(),
+                cid: 0,
+                page: 1,
+                title,
+                artist,
+                cover: pic,
+                duration,
+                views: Some(views),
+                mid: None,
+                is_priority: None,
+                source_url: format!("https://www.bilibili.com/video/{bvid}"),
+            });
+        }
+        Ok(items)
+    }
+
+    /// WBI UP 主投稿搜索（对齐 `server.py::wbi_space_videos`）。
+    pub async fn wbi_space_videos(
+        &self,
+        mid: i64,
+        keyword: &str,
+        page: i64,
+        order: &str,
+        page_size: i64,
+        is_priority: bool,
+        settings: &Settings,
+    ) -> Result<Vec<BiliVideoItem>, CoreError> {
+        let mixin_key = self.get_wbi_mixin_key(settings).await?;
+        let mut param_items = vec![
+            ("mid", mid.to_string()),
+            ("ps", page_size.to_string()),
+            ("pn", page.to_string()),
+            ("order", order.to_string()),
+        ];
+        if !keyword.is_empty() {
+            param_items.push(("keyword", keyword.to_string()));
+        }
+        let params = string_params(&param_items);
+        let query = sign_wbi_params(&params, &mixin_key);
+        let url = format!(
+            "{}?{query}",
+            api_url(&self.endpoints.api_base, "/x/space/wbi/arc/search")
+        );
+        let headers = build_request_headers(settings)
+            .with_referer(format!("https://space.bilibili.com/{mid}/video"));
+        let payload = self.get_json(&url, &headers, None).await?;
+        let vlist: Vec<Value> = json_get(&payload, &["data", "list", "vlist"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        for raw in &vlist {
+            let bvid = match raw.get("bvid").and_then(Value::as_str) {
+                Some(value) if !value.is_empty() => value.to_string(),
+                _ => continue,
+            };
+            let pic = normalize_bili_media_url(
+                raw.get("pic").and_then(Value::as_str).unwrap_or(""),
+            );
+            let title = raw
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let artist = truthy_string(raw.get("author"), "精选 UP");
+            let duration = parse_duration_str(raw.get("length").unwrap_or(&Value::Null));
+            let views = json_to_i64(raw.get("play"));
+            items.push(BiliVideoItem {
+                source: "bilibili".to_string(),
+                bvid: bvid.clone(),
+                cid: 0,
+                page: 1,
+                title,
+                artist,
+                cover: pic,
+                duration,
+                views: Some(views),
+                mid: Some(mid),
+                is_priority: Some(is_priority),
+                source_url: format!("https://www.bilibili.com/video/{bvid}"),
+            });
+        }
+        Ok(items)
+    }
+
+    /// 推荐流（覆盖 `ups/priority_ups`、`for_you`、`hires`、`vocal/cover`、`mix/playlist` 模式）。
+    pub async fn fetch_recommend(
+        &self,
+        mode: &str,
+        page: i64,
+        up_mid: &str,
+        order: &str,
+        settings: &Settings,
+    ) -> Result<RecommendResult, CoreError> {
+        let page = page.max(1);
+        let normalized = match mode {
+            "ups" | "priority_ups" => "ups",
+            "hires" => "hires",
+            "vocal" | "cover" => "vocal",
+            "mix" | "playlist" => "mix",
+            _ => "for_you",
+        };
+        let mut items: Vec<BiliVideoItem> = Vec::new();
+        let mut seen_bv: HashSet<String> = HashSet::new();
+        let api = &self.endpoints.api_base;
+
+        match normalized {
+            "ups" => {
+                let ups = if settings.priority_ups.is_empty() {
+                    default_priority_ups()
+                } else {
+                    settings.priority_ups.clone()
+                };
+                let targets: Vec<crate::library::PriorityUp> = if up_mid == "all" {
+                    ups.clone()
+                } else {
+                    let filtered: Vec<crate::library::PriorityUp> = ups
+                        .iter()
+                        .filter(|up| up.mid.to_string() == up_mid)
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        ups
+                    } else {
+                        filtered
+                    }
+                };
+                let per_up = if targets.len() == 1 { 18 } else { 10 };
+                let mut clean_batches: Vec<Vec<BiliVideoItem>> = Vec::new();
+                for up in &targets {
+                    if let Ok(batch) = self
+                        .wbi_space_videos(up.mid, "", page, order, per_up, true, settings)
+                        .await
+                    {
+                        clean_batches.push(
+                            batch
+                                .into_iter()
+                                .filter(|item| item.duration == 0 || item.duration >= 50)
+                                .collect(),
+                        );
+                    }
+                }
+                let max_len = clean_batches
+                    .iter()
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or(0);
+                for index in 0..max_len {
+                    for batch in &clean_batches {
+                        if let Some(item) = batch.get(index) {
+                            if seen_bv.insert(item.bvid.clone()) {
+                                items.push(item.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            "hires" => {
+                let keywords = [
+                    "Hi-Res 无损 音乐",
+                    "Hi-Res 音质 单曲",
+                    "无损音乐 动态歌词",
+                    "杜比 无损 流行歌",
+                ];
+                let keyword = keywords[((page - 1) % 4) as usize];
+                let search_page = (page - 1) / 4 + 1;
+                let raw = self
+                    .wbi_search_music(keyword, search_page, "click", 24, settings)
+                    .await?;
+                for item in raw {
+                    if !seen_bv.contains(&item.bvid)
+                        && is_pure_music_item(&item.title, item.duration, false)
+                    {
+                        seen_bv.insert(item.bvid.clone());
+                        items.push(item);
+                    }
+                }
+            }
+            "vocal" => {
+                let keywords = [
+                    "神仙翻唱 完整版",
+                    "VOCALOID 原创曲",
+                    "日语翻唱 治愈",
+                    "古风翻唱 温柔",
+                ];
+                let keyword = keywords[((page - 1) % 4) as usize];
+                let search_page = (page - 1) / 4 + 1;
+                let raw = self
+                    .wbi_search_music(keyword, search_page, "totalrank", 24, settings)
+                    .await?;
+                for item in raw {
+                    if !seen_bv.contains(&item.bvid)
+                        && is_pure_music_item(&item.title, item.duration, false)
+                    {
+                        seen_bv.insert(item.bvid.clone());
+                        items.push(item);
+                    }
+                }
+            }
+            "mix" => {
+                let keywords = [
+                    "循环歌单 网易云热歌",
+                    "深夜歌单 循环",
+                    "华语流行 无损 合集",
+                ];
+                let keyword = keywords[((page - 1) % 3) as usize];
+                let search_page = (page - 1) / 3 + 1;
+                let raw = self
+                    .wbi_search_music(keyword, search_page, "click", 20, settings)
+                    .await?;
+                for item in raw {
+                    if !seen_bv.contains(&item.bvid) && item.duration >= 300 {
+                        seen_bv.insert(item.bvid.clone());
+                        items.push(item);
+                    }
+                }
+            }
+            _ => {
+                let headers = build_request_headers(settings)
+                    .with_referer("https://www.bilibili.com/c/music/");
+                for sub_offset in 0..4 {
+                    let display_id = (page - 1) * 4 + 1 + sub_offset;
+                    let url = format!(
+                        "{}?display_id={display_id}&request_cnt=20&from_region=1003",
+                        api_url(api, "/x/web-interface/region/feed/rcmd")
+                    );
+                    let payload = self.get_json(&url, &headers, None).await?;
+                    let archives: Vec<Value> = json_get(&payload, &["data", "archives"])
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for archive in archives {
+                        let bvid = archive
+                            .get("bvid")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let title = archive
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let duration = json_to_i64(archive.get("duration"));
+                        if bvid.is_empty()
+                            || seen_bv.contains(&bvid)
+                            || !is_pure_music_item(&title, duration, false)
+                        {
+                            continue;
+                        }
+                        seen_bv.insert(bvid.clone());
+                        let pic_value = [archive.get("cover"), archive.get("pic")]
+                            .into_iter()
+                            .flatten()
+                            .find(|value| json_truthy(value));
+                        let pic = normalize_bili_media_url(
+                            pic_value.and_then(Value::as_str).unwrap_or(""),
+                        );
+                        let artist = truthy_string(
+                            archive
+                                .get("author")
+                                .and_then(|author| author.get("name")),
+                            "B站音乐人",
+                        );
+                        let views = json_to_i64(
+                            archive
+                                .get("stat")
+                                .and_then(|stat| stat.get("view")),
+                        );
+                        let cid = archive
+                            .get("cid")
+                            .map(|value| json_to_i64(Some(value)))
+                            .unwrap_or(0);
+                        items.push(BiliVideoItem {
+                            source: "bilibili".to_string(),
+                            bvid: bvid.clone(),
+                            cid,
+                            page: 1,
+                            title,
+                            artist,
+                            cover: pic,
+                            duration,
+                            views: Some(views),
+                            mid: None,
+                            is_priority: None,
+                            source_url: format!("https://www.bilibili.com/video/{bvid}"),
+                        });
+                        if items.len() >= 16 {
+                            break;
+                        }
+                    }
+                    if items.len() >= 16 {
+                        break;
+                    }
+                }
+                if items.len() < 8 {
+                    let raw = self
+                        .wbi_search_music("好听的单曲 翻唱 完整版", page, "totalrank", 24, settings)
+                        .await?;
+                    for item in raw {
+                        if !seen_bv.contains(&item.bvid)
+                            && is_pure_music_item(&item.title, item.duration, false)
+                        {
+                            seen_bv.insert(item.bvid.clone());
+                            items.push(item);
+                            if items.len() >= 16 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        items.truncate(18);
+        Ok(RecommendResult {
+            mode: mode.to_string(),
+            page,
+            logged_in: !settings.sessdata.is_empty(),
+            items,
+        })
+    }
+
+    /// 聚合搜索（优先 UP 投稿 + 全站搜索，对齐 `/api/search`）。
+    pub async fn search_music(
+        &self,
+        q: &str,
+        page: i64,
+        order: &str,
+        settings: &Settings,
+    ) -> Result<SearchResult, CoreError> {
+        let q = q.trim();
+        if q.is_empty() {
+            return Err(CoreError::InvalidArgument("请输入搜索关键词".to_string()));
+        }
+        let page = page.max(1);
+        let order = order.trim();
+        let order = if matches!(order, "totalrank" | "click" | "dm" | "stow" | "pubdate") {
+            order
+        } else {
+            "totalrank"
+        };
+        let ups = if settings.priority_ups.is_empty() {
+            default_priority_ups()
+        } else {
+            settings.priority_ups.clone()
+        };
+        let up_mids: HashSet<i64> = ups
+            .iter()
+            .filter(|up| up.mid != 0)
+            .map(|up| up.mid)
+            .collect();
+        let up_order = if order == "pubdate" { "pubdate" } else { "click" };
+
+        let mut up_batches: Vec<Vec<BiliVideoItem>> = Vec::new();
+        for up in &ups {
+            if let Ok(batch) = self
+                .wbi_space_videos(up.mid, q, page, up_order, 12, true, settings)
+                .await
+            {
+                up_batches.push(
+                    batch
+                        .into_iter()
+                        .filter(|item| matches_search_query(q, item))
+                        .collect(),
+                );
+            }
+        }
+        let global_res = self
+            .wbi_search_music(q, page, order, 24, settings)
+            .await
+            .unwrap_or_default();
+
+        let mut merged: Vec<BiliVideoItem> = Vec::new();
+        let mut seen_bv: HashSet<String> = HashSet::new();
+        if order == "totalrank" {
+            let max_up = up_batches.iter().map(Vec::len).max().unwrap_or(0);
+            for index in 0..max_up {
+                for batch in &up_batches {
+                    if let Some(item) = batch.get(index) {
+                        if seen_bv.insert(item.bvid.clone()) {
+                            merged.push(item.clone());
+                        }
+                    }
+                }
+            }
+            for item in global_res {
+                if seen_bv.insert(item.bvid.clone()) {
+                    merged.push(item);
+                }
+            }
+        } else {
+            let up_bvs: HashSet<String> = up_batches
+                .iter()
+                .flat_map(|batch| batch.iter().map(|item| item.bvid.clone()))
+                .collect();
+            for mut item in global_res {
+                if seen_bv.insert(item.bvid.clone()) {
+                    if up_bvs.contains(&item.bvid)
+                        || up_mids.contains(&item.mid.unwrap_or(0))
+                    {
+                        item.is_priority = Some(true);
+                    }
+                    merged.push(item);
+                }
+            }
+            for batch in up_batches {
+                for item in batch {
+                    if seen_bv.insert(item.bvid.clone()) {
+                        merged.push(item);
+                    }
+                }
+            }
+            if order == "click" {
+                merged.sort_by(|a, b| {
+                    b.views
+                        .unwrap_or(0)
+                        .cmp(&a.views.unwrap_or(0))
+                });
+            }
+        }
+        Ok(SearchResult {
+            query: q.to_string(),
+            page,
+            order: order.to_string(),
+            items: merged,
+        })
+    }
+
+    /// 读取登录用户的收藏夹列表。
+    pub async fn fetch_fav_folders(
+        &self,
+        settings: &Settings,
+    ) -> Result<Vec<FavFolder>, CoreError> {
+        if settings.sessdata.is_empty() {
+            return Err(CoreError::unauthorized(
+                "请先扫码登录 B 站账号后再读取收藏夹",
+            ));
+        }
+        let uid = match favorite_uid(settings) {
+            Some(uid) => uid,
+            None => {
+                return Err(CoreError::unauthorized(
+                    "请先扫码登录 B 站账号后再读取收藏夹",
+                ))
+            }
+        };
+        let url = format!(
+            "{}?up_mid={}",
+            api_url(
+                &self.endpoints.api_base,
+                "/x/v3/fav/folder/created/list-all"
+            ),
+            python_quote(&uid)
+        );
+        let headers = build_request_headers(settings);
+        let payload = self.get_json(&url, &headers, None).await?;
+        if payload.get("code").map(|value| json_to_i64(Some(value))) != Some(0) {
+            let message = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("获取收藏夹失败");
+            return Err(CoreError::upstream(message.to_string()));
+        }
+        let folders_json: Vec<Value> = json_get(&payload, &["data", "list"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(folders_json
+            .iter()
+            .map(|folder| FavFolder {
+                id: json_to_i64(folder.get("id")),
+                title: folder
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                count: folder
+                    .get("media_count")
+                    .map(|value| json_to_i64(Some(value)))
+                    .unwrap_or(0),
+            })
+            .collect())
+    }
+
+    /// 读取收藏夹内容分页。
+    pub async fn fetch_fav_items(
+        &self,
+        media_id: &str,
+        page: i64,
+        settings: &Settings,
+    ) -> Result<FavItemsPage, CoreError> {
+        if media_id.is_empty() {
+            return Err(CoreError::InvalidArgument("缺少 media_id".to_string()));
+        }
+        let page = page.max(1);
+        let url = format!(
+            "{}?media_id={}&pn={}&ps=20",
+            api_url(&self.endpoints.api_base, "/x/v3/fav/resource/list"),
+            python_quote(media_id),
+            page
+        );
+        let headers = build_request_headers(settings);
+        let payload = self.get_json(&url, &headers, None).await?;
+        if payload.get("code").map(|value| json_to_i64(Some(value))) != Some(0) {
+            let message = payload
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("读取收藏夹内容失败");
+            return Err(CoreError::upstream(message.to_string()));
+        }
+        let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let medias = data
+            .get("medias")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut items = Vec::new();
+        for media in &medias {
+            let deleted = matches!(
+                media.get("attr"),
+                Some(Value::Number(number)) if number.as_f64() == Some(9.0)
+            );
+            if deleted {
+                continue;
+            }
+            let bvid = match media.get("bvid").and_then(Value::as_str) {
+                Some(value) if !value.is_empty() => value.to_string(),
+                _ => continue,
+            };
+            let pic = normalize_bili_http_url(
+                media.get("cover").and_then(Value::as_str).unwrap_or(""),
+            );
+            let title = media
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let artist = truthy_string(
+                media.get("upper").and_then(|upper| upper.get("name")),
+                "B站UP主",
+            );
+            let duration = json_to_i64(media.get("duration"));
+            items.push(BiliVideoItem {
+                source: "bilibili".to_string(),
+                bvid: bvid.clone(),
+                cid: 0,
+                page: 1,
+                title,
+                artist,
+                cover: pic,
+                duration,
+                views: None,
+                mid: None,
+                is_priority: None,
+                source_url: format!("https://www.bilibili.com/video/{bvid}"),
+            });
+        }
+        Ok(FavItemsPage {
+            items,
+            has_more: data.get("has_more").map(json_truthy).unwrap_or(false),
+        })
+    }
+
+    /// 拉取曲目对应的章节时间轴（官方 `view_points` 优先，简介时间戳兜底）。
+    pub async fn fetch_chapters_for_track(
+        &self,
+        track: &Track,
+        settings: &Settings,
+    ) -> Result<ChapterTimeline, CoreError> {
+        if track.source != "bilibili" || track.bvid.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "仅支持 B 站视频拆分".to_string(),
+            ));
+        }
+        let bvid = track.bvid.clone();
+        let headers = build_request_headers(settings);
+        let view_url = format!(
+            "{}?bvid={}",
+            api_url(&self.endpoints.api_base, "/x/web-interface/view"),
+            python_quote(&bvid)
+        );
+        let view_payload = self.get_json(&view_url, &headers, None).await?;
+        let view_data = view_payload.get("data").cloned().unwrap_or(Value::Null);
+        let mut cid = track.cid;
+        if cid == 0 {
+            cid = json_to_i64(view_data.get("cid"));
+        }
+        let total_duration = match view_data.get("duration").filter(|value| json_truthy(value)) {
+            Some(value) => json_to_i64(Some(value)),
+            None => {
+                if track.duration != 0 {
+                    track.duration
+                } else {
+                    0
+                }
+            }
+        };
+        let description = view_data
+            .get("desc")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut view_points: Vec<Value> = Vec::new();
+        if let Ok(mixin_key) = self.get_wbi_mixin_key(settings).await {
+            let params = string_params(&[
+                ("bvid", bvid.clone()),
+                ("cid", cid.to_string()),
+            ]);
+            let query = sign_wbi_params(&params, &mixin_key);
+            let v2_url = format!(
+                "{}?{query}",
+                api_url(&self.endpoints.api_base, "/x/player/wbi/v2")
+            );
+            if let Ok(payload) = self.get_json(&v2_url, &headers, None).await {
+                view_points = json_get(&payload, &["data", "view_points"])
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+        let chapters = parse_chapters(&view_points, &description, total_duration);
+        if chapters.len() < 2 {
+            return Err(CoreError::InvalidArgument(
+                "该视频没有官方章节或简介时间戳，无法自动拆分".to_string(),
+            ));
+        }
+        Ok(ChapterTimeline {
+            cid,
+            total_duration,
+            chapters,
+        })
+    }
+}
+
+fn accept_quality_values(data_obj: &Value) -> Vec<Value> {
+    match data_obj.get("accept_quality").and_then(Value::as_array) {
+        Some(values) if !values.is_empty() => values.clone(),
+        _ => vec![json!(112), json!(80), json!(64), json!(32), json!(16)],
+    }
+}
+
+fn build_qualities(data_obj: &Value, accept_q: &[Value]) -> Vec<QualityOption> {
+    let accept_desc: Vec<Value> = match data_obj.get("accept_description").and_then(Value::as_array) {
+        Some(values) if !values.is_empty() => values.clone(),
+        _ => Vec::new(),
+    };
+    accept_q
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let qn = json_to_i64(Some(value));
+            if let Some((label, vip)) = qn_label(qn) {
+                QualityOption {
+                    qn,
+                    label: label.to_string(),
+                    vip,
+                }
+            } else {
+                let label = accept_desc
+                    .get(index)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{qn}P"));
+                QualityOption {
+                    qn,
+                    label,
+                    vip: qn >= 112,
+                }
+            }
+        })
+        .collect()
+}
+
+fn active_qn(data_obj: &Value, accept_q: &[Value]) -> i64 {
+    if let Some(value) = data_obj.get("quality").filter(|value| json_truthy(value)) {
+        json_to_i64(Some(value))
+    } else if let Some(first) = accept_q.first() {
+        json_to_i64(Some(first))
+    } else {
+        80
+    }
+}
+
+fn pick_stream_url(stream: &Value) -> Option<String> {
+    for key in ["baseUrl", "base_url"] {
+        if let Some(url) = stream.get(key).and_then(Value::as_str) {
+            if !url.is_empty() {
+                return Some(url.to_string());
+            }
+        }
+    }
+    if let Some(backup) = stream.get("backupUrl").and_then(Value::as_array) {
+        if let Some(first) = backup.first() {
+            if let Some(url) = first.as_str() {
+                if !url.is_empty() {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_durl_url(item: &Value) -> Option<String> {
+    if let Some(url) = item.get("url").and_then(Value::as_str) {
+        if !url.is_empty() {
+            return Some(url.to_string());
+        }
+    }
+    for key in ["backup_url", "backupUrl"] {
+        if let Some(backup) = item.get(key).and_then(Value::as_array) {
+            if let Some(first) = backup.first() {
+                if let Some(url) = first.as_str() {
+                    if !url.is_empty() {
+                        return Some(url.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn video_codec_rank(video: &Value) -> i32 {
+    let codecs = video
+        .get("codecs")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let codec_id = video
+        .get("codecid")
+        .or_else(|| video.get("codec_id"))
+        .map(|value| json_to_i64(Some(value)))
+        .unwrap_or(0);
+    if codecs.starts_with("avc") {
+        0
+    } else if codecs.starts_with("hvc") || codecs.starts_with("hev") {
+        1
+    } else if codec_id == 7 {
+        0
+    } else if codec_id == 12 {
+        1
+    } else {
+        2
+    }
+}
+
+fn parse_nav_profile(payload: &Value) -> Option<BiliUserProfile> {
+    let data = payload.get("data")?;
+    if !data
+        .get("isLogin")
+        .map(json_truthy)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let face_raw = data.get("face").and_then(Value::as_str).unwrap_or("");
+    let face = if let Some(rest) = face_raw.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        face_raw.to_string()
+    };
+    let mid = data.get("mid").cloned().unwrap_or(Value::Null);
+    let uname = truthy_string(data.get("uname"), "B站用户");
+    let vip_status = json_to_i64(data.get("vipStatus"));
+    let vip_label = data
+        .get("vip_label")
+        .and_then(|label| label.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let level = data
+        .get("level_info")
+        .and_then(|info| info.get("current_level"))
+        .map(|value| json_to_i64(Some(value)))
+        .unwrap_or(0);
+    Some(BiliUserProfile {
+        mid,
+        uname,
+        face,
+        vip_status,
+        vip_label,
+        level,
+    })
+}
+
+fn parse_set_cookie_pair(header: &str) -> Option<(String, String)> {
+    let first = header.split(';').next()?.trim();
+    let (name, value) = first.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), value.trim().to_string()))
+}
+
+fn value_to_uid(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn favorite_uid(settings: &Settings) -> Option<String> {
+    if !settings.dede_user_id.is_empty() {
+        return Some(settings.dede_user_id.clone());
+    }
+    let user_mid = settings.user.as_ref()?.get("mid")?;
+    if json_truthy(user_mid) {
+        value_to_uid(user_mid)
+    } else {
+        None
+    }
+}
+
+fn strip_html_tags(input: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let regex = RE.get_or_init(|| regex::Regex::new(r"<[^>]+>").expect("HTML 标签正则合法"));
+    regex.replace_all(input, "").into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bilibili::extract_bvid_and_page_local;
+    use crate::test_support::{MockResponse, MockServer};
+    use serde_json::json;
+
+    fn test_settings() -> Settings {
+        Settings {
+            sessdata: "placeholder-sess".to_string(),
+            bili_jct: "placeholder-jct".to_string(),
+            dede_user_id: "123456".to_string(),
+            buvid3: "placeholder-buvid3infoc".to_string(),
+            ..Settings::default()
+        }
+    }
+
+    fn nav_payload() -> Value {
+        json!({
+            "code": 0,
+            "data": {
+                "isLogin": true,
+                "mid": 123456,
+                "uname": "测试用户",
+                "face": "http://i0.hdslb.com/face.jpg",
+                "vipStatus": 1,
+                "vip_label": {"text": "年度大会员"},
+                "level_info": {"current_level": 5},
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn request_headers_build_cookie_and_redact_debug() {
+        let settings = test_settings();
+        let headers = build_request_headers(&settings);
+        assert_eq!(headers.user_agent, BILI_USER_AGENT);
+        assert_eq!(headers.referer, BILI_REFERER);
+        assert_eq!(headers.origin, BILI_ORIGIN);
+        assert!(headers
+            .cookie
+            .contains("buvid3=placeholder-buvid3infoc"));
+        assert!(headers.cookie.contains("SESSDATA=placeholder-sess"));
+        assert!(headers.cookie.contains("bili_jct=placeholder-jct"));
+        assert!(headers.cookie.contains("DedeUserID=123456"));
+        let rendered = format!("{headers:?}");
+        assert!(!rendered.contains("placeholder-sess"));
+        assert!(!rendered.contains("placeholder-jct"));
+        assert!(rendered.contains("cookie_present: true"));
+
+        let full_cookie = Settings {
+            sessdata: "SESSDATA=placeholder-full; bili_jct=placeholder-jct2".to_string(),
+            ..Settings::default()
+        };
+        let headers = build_request_headers(&full_cookie);
+        assert!(headers
+            .cookie
+            .contains("SESSDATA=placeholder-full; bili_jct=placeholder-jct2"));
+    }
+
+    #[test]
+    fn qr_poll_debug_and_api_value_redact_cookies() {
+        let poll = QrLoginPoll {
+            status: "success".to_string(),
+            message: "登录成功".to_string(),
+            sessdata: Some("placeholder-sess".to_string()),
+            bili_jct: Some("placeholder-jct".to_string()),
+            dede_user_id: Some("123456".to_string()),
+        };
+        let rendered = format!("{poll:?}");
+        assert!(!rendered.contains("placeholder-sess"));
+        assert!(!rendered.contains("placeholder-jct"));
+        let api = poll.to_api_value(Some(json!({"mid": 1})));
+        assert_eq!(api["status"], "success");
+        assert_eq!(api["user"]["mid"], 1);
+        let failed = QrLoginPoll::simple("waiting", "等待");
+        assert!(failed.to_api_value(None).get("user").is_none());
+    }
+
+    #[tokio::test]
+    async fn wbi_mixin_key_is_fetched_once_and_cached() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let endpoints = BiliEndpoints::new(server.base_url("/bili"), server.base_url("/passport"));
+        let client = BiliClient::with_endpoints(endpoints).unwrap();
+        let settings = test_settings();
+
+        let key1 = client.get_wbi_mixin_key(&settings).await.unwrap();
+        let key2 = client.get_wbi_mixin_key(&settings).await.unwrap();
+        assert_eq!(key1, "ea1db124af3c7062474693fa704f4ff8");
+        assert_eq!(key1, key2);
+        assert_eq!(server.count_path("/bili/x/web-interface/nav"), 1);
+    }
+
+    #[tokio::test]
+    async fn short_link_expansion_follows_redirect_and_extracts_bv() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/short" => MockResponse {
+                status: 302,
+                headers: vec![(
+                    "Location".to_string(),
+                    "https://www.bilibili.com/video/BV1xx411c7mD?p=2".to_string(),
+                )],
+                body: Vec::new(),
+            },
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let expanded = client
+            .expand_short_link(&format!("{}/short", server.origin()))
+            .await
+            .unwrap();
+        assert_eq!(
+            expanded,
+            "https://www.bilibili.com/video/BV1xx411c7mD/?p=2"
+        );
+        let parsed = extract_bvid_and_page_local(&expanded);
+        assert_eq!(parsed.bvid.as_deref(), Some("BV1xx411c7mD"));
+        assert_eq!(parsed.page, Some(2));
+
+        // 非短链输入按本地规则解析。
+        let local = client.extract_bvid_and_page("BV1xx411c7mD").await;
+        assert_eq!(local.bvid.as_deref(), Some("BV1xx411c7mD"));
+    }
+
+    #[tokio::test]
+    async fn resolve_view_handles_single_and_multi_part() {
+        let server = MockServer::start(|req| {
+            let bvid = req.query_param("bvid").unwrap_or_default();
+            if bvid == "BV1multi000001" {
+                MockResponse::json(json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1multi000001",
+                        "title": "合集",
+                        "pic": "http://i0.hdslb.com/cover.jpg",
+                        "owner": {"name": "UP主"},
+                        "pages": [
+                            {"page": 1, "cid": 101, "part": "第一首", "duration": 200},
+                            {"page": 2, "cid": 102, "part": "", "duration": 180}
+                        ]
+                    }
+                }))
+            } else {
+                MockResponse::json(json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1xx411c7mD",
+                        "title": "单曲",
+                        "pic": "https://i0.hdslb.com/cover.jpg",
+                        "owner": {"name": "UP主"},
+                        "cid": 999,
+                        "duration": 210,
+                        "pages": []
+                    }
+                }))
+            }
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        let single = client
+            .resolve_view(Some("BV1xx411c7mD"), None, &settings)
+            .await
+            .unwrap();
+        assert_eq!(single.title, "单曲");
+        assert_eq!(single.cover, "https://i0.hdslb.com/cover.jpg");
+        assert!(!single.is_multi_part);
+        assert_eq!(single.items.len(), 1);
+        assert_eq!(single.items[0].cid, 999);
+        assert_eq!(single.items[0].page, 1);
+        assert_eq!(single.items[0].album, None);
+
+        let multi = client
+            .resolve_view(Some("BV1multi000001"), None, &settings)
+            .await
+            .unwrap();
+        assert!(multi.is_multi_part);
+        assert_eq!(multi.items.len(), 2);
+        assert_eq!(multi.items[0].title, "第一首");
+        assert_eq!(multi.items[0].album.as_deref(), Some("合集"));
+        assert_eq!(multi.items[1].title, "合集 (P2)");
+        assert_eq!(
+            multi.items[1].source_url,
+            "https://www.bilibili.com/video/BV1multi000001?p=2"
+        );
+    }
+
+    fn audio_fixture() -> Value {
+        json!({
+            "code": 0,
+            "data": {
+                "quality": 80,
+                "accept_quality": [112, 80, 64, 32, 16],
+                "accept_description": ["1080P 高码率", "1080P 高清", "720P 准高清", "480P 标清", "360P 流畅"],
+                "dash": {
+                    "audio": [
+                        {"id": 30280, "bandwidth": 192000, "baseUrl": "https://cdn.invalid/192.m4a"},
+                        {"id": 30232, "bandwidth": 132000, "baseUrl": "https://cdn.invalid/132.m4a"},
+                        {"id": 30216, "bandwidth": 64000, "baseUrl": "https://cdn.invalid/64.m4a"}
+                    ],
+                    "flac": {"audio": {"id": 30251, "bandwidth": 300000, "baseUrl": "https://cdn.invalid/flac.m4a"}},
+                    "dolby": {"audio": [{"id": 30250, "bandwidth": 256000, "baseUrl": "https://cdn.invalid/dolby.m4a"}]}
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn audio_resolution_prefers_hires_dolby_and_respects_quality_tiers() {
+        let server = MockServer::start(move |req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/player/wbi/playurl" => MockResponse::json(audio_fixture()),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        let hires = client
+            .resolve_audio_url("BV1xx411c7mD", 12345, 0, true, &settings)
+            .await
+            .unwrap();
+        assert_eq!(hires.url, "https://cdn.invalid/flac.m4a");
+        assert_eq!(hires.quality, "Hi-Res FLAC · 300k");
+        assert_eq!(hires.ext, ".hires.m4a");
+        assert_eq!(hires.mime, "audio/mp4");
+        assert!(hires.has_flac);
+        assert_eq!(hires.active_qn, 80);
+        assert_eq!(hires.qualities.len(), 5);
+        assert_eq!(hires.qualities[0].qn, 112);
+        assert!(hires.qualities[0].vip);
+        assert_eq!(hires.qualities[1].label, "1080P 高清");
+        assert!(!hires.qualities[1].vip);
+        assert_eq!(hires.bitrate, 300);
+
+        // 缓存命中：第二次同参数不再请求 playurl。
+        let playurl_count = server.count_path("/bili/x/player/wbi/playurl");
+        let _again = client
+            .resolve_audio_url("BV1xx411c7mD", 12345, 0, true, &settings)
+            .await
+            .unwrap();
+        assert_eq!(server.count_path("/bili/x/player/wbi/playurl"), playurl_count);
+
+        // qn=80 排除 Hi-Res/Dolby，选择普通 AAC 最高码率。
+        let standard = client
+            .resolve_audio_url("BV1xx411c7mD", 12345, 80, true, &settings)
+            .await
+            .unwrap();
+        assert_eq!(standard.url, "https://cdn.invalid/192.m4a");
+        assert_eq!(standard.quality, "AAC 192k");
+        assert_eq!(standard.ext, ".m4a");
+
+        // qn=64 取次低码率（132k）。
+        let mid = client
+            .resolve_audio_url("BV1xx411c7mD", 12345, 64, true, &settings)
+            .await
+            .unwrap();
+        assert_eq!(mid.url, "https://cdn.invalid/132.m4a");
+
+        // qn=16 取最低码率（64k）。
+        let low = client
+            .resolve_audio_url("BV1xx411c7mD", 12345, 16, true, &settings)
+            .await
+            .unwrap();
+        assert_eq!(low.url, "https://cdn.invalid/64.m4a");
+
+        // 关闭 Hi-Res 时 qn=0 走普通优先级（30280 192k）。
+        let no_hires = client
+            .resolve_audio_url("BV1xx411c7mD", 12345, 0, false, &settings)
+            .await
+            .unwrap();
+        assert_eq!(no_hires.url, "https://cdn.invalid/192.m4a");
+        assert!(no_hires.has_flac);
+    }
+
+    #[tokio::test]
+    async fn audio_resolution_falls_back_to_durl_payload() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/player/wbi/playurl" => MockResponse::json(json!({
+                "code": 0,
+                "data": {
+                    "quality": 80,
+                    "accept_quality": [80, 64],
+                    "durl": [{"url": "https://cdn.invalid/durl.mp4", "backup_url": ["https://cdn.invalid/backup.mp4"]}]
+                }
+            })),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+        let info = client
+            .resolve_audio_url("BV1xx411c7mD", 12345, 0, true, &settings)
+            .await
+            .unwrap();
+        assert_eq!(info.url, "https://cdn.invalid/durl.mp4");
+        assert!(!info.has_flac);
+        assert_eq!(info.qualities.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn video_resolution_prefers_avc_over_higher_bandwidth_hevc() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/player/wbi/playurl" => MockResponse::json(json!({
+                "code": 0,
+                "data": {
+                    "dash": {
+                        "video": [
+                            {"id": 80, "codecs": "hev1.1.6.L120.90", "codecid": 12, "bandwidth": 3000000, "baseUrl": "https://cdn.invalid/hevc.m4s"},
+                            {"id": 80, "codecs": "avc1.640032", "codecid": 7, "bandwidth": 2000000, "baseUrl": "https://cdn.invalid/avc.m4s"},
+                            {"id": 64, "codecs": "avc1.64001f", "codecid": 7, "bandwidth": 1000000, "baseUrl": "https://cdn.invalid/720.m4s"}
+                        ]
+                    }
+                }
+            })),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        let best = client
+            .resolve_video_url("BV1xx411c7mD", 12345, 0, &settings)
+            .await
+            .unwrap();
+        assert_eq!(best.qn, 80);
+        assert_eq!(best.url, "https://cdn.invalid/avc.m4s");
+        assert_eq!(best.codecs, "avc1.640032");
+
+        let capped = client
+            .resolve_video_url("BV1xx411c7mD", 12345, 64, &settings)
+            .await
+            .unwrap();
+        assert_eq!(capped.qn, 64);
+        assert_eq!(capped.url, "https://cdn.invalid/720.m4s");
+    }
+
+    #[tokio::test]
+    async fn qr_login_create_and_poll_extract_cookies() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/passport/x/passport-login/web/qrcode/generate" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"url": "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1", "qrcode_key": "qr-key-placeholder"}
+            })),
+            "/passport/x/passport-login/web/qrcode/poll" => {
+                let key = req.query_param("qrcode_key").unwrap_or_default();
+                match key.as_str() {
+                    "waiting" => MockResponse::json(json!({"code": 0, "data": {"code": 86101}})),
+                    "scanned" => MockResponse::json(json!({"code": 0, "data": {"code": 86090}})),
+                    "expired" => MockResponse::json(json!({"code": 0, "data": {"code": 86038}})),
+                    "bad" => MockResponse::json(json!({"code": -400, "message": "请求错误"})),
+                    "nocookie" => MockResponse::json(json!({"code": 0, "data": {"code": 0, "url": ""}})),
+                    _ => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "code": 0,
+                            "url": "https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=777&bili_jct=placeholder-jct&gourl=https%3A%2F%2Fwww.bilibili.com"
+                        }
+                    }))
+                    .with_header("Set-Cookie", "SESSDATA=placeholder-sess; Path=/; HttpOnly")
+                    .with_header("Set-Cookie", "bili_jct=placeholder-jct-cookie; Path=/")
+                    .with_header("Set-Cookie", "DedeUserID=777; Path=/"),
+                }
+            }
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+
+        let qr = client.create_qr_login().await.unwrap();
+        assert_eq!(qr.qrcode_key, "qr-key-placeholder");
+        assert!(qr.svg.contains("<svg"));
+        assert!(qr.svg.contains("</svg>"));
+        assert!(qr.svg_data_url().starts_with("data:image/svg+xml;charset=utf-8,"));
+
+        let waiting = client.poll_qr_login("waiting").await.unwrap();
+        assert_eq!(waiting.status, "waiting");
+        assert_eq!(waiting.message, "请使用 Bilibili 手机 App 扫码");
+        let scanned = client.poll_qr_login("scanned").await.unwrap();
+        assert_eq!(scanned.status, "scanned");
+        let expired = client.poll_qr_login("expired").await.unwrap();
+        assert_eq!(expired.status, "expired");
+        let bad = client.poll_qr_login("bad").await.unwrap();
+        assert_eq!(bad.status, "error");
+        assert_eq!(bad.message, "请求错误");
+        let no_cookie = client.poll_qr_login("nocookie").await.unwrap();
+        assert_eq!(no_cookie.status, "error");
+
+        let success = client.poll_qr_login("ok").await.unwrap();
+        assert!(success.is_success());
+        assert_eq!(success.message, "登录成功");
+        assert_eq!(success.sessdata.as_deref(), Some("placeholder-sess"));
+        // 跳转 URL 中同名参数覆盖 Set-Cookie 值。
+        assert_eq!(success.bili_jct.as_deref(), Some("placeholder-jct"));
+        assert_eq!(success.dede_user_id.as_deref(), Some("777"));
+        let mut settings = Settings::default();
+        assert!(success.apply_to_settings(&mut settings));
+        assert_eq!(settings.sessdata, "placeholder-sess");
+        assert_eq!(settings.bili_jct, "placeholder-jct");
+        assert_eq!(settings.dede_user_id, "777");
+        let poll_requests = server
+            .requests()
+            .into_iter()
+            .filter(|req| req.path_only.ends_with("/poll"))
+            .count();
+        assert_eq!(poll_requests, 6);
+    }
+
+    #[tokio::test]
+    async fn fetch_user_profile_and_cookie_verification_work() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => {
+                let cookie = req.header("Cookie").unwrap_or("");
+                if cookie.contains("SESSDATA=valid-placeholder") {
+                    MockResponse::json(nav_payload())
+                } else {
+                    MockResponse::json(json!({"code": -101, "message": "账号未登录", "data": {"isLogin": false}}))
+                }
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let mut settings = test_settings();
+        settings.sessdata = "valid-placeholder".to_string();
+        let profile = client
+            .fetch_user_profile(&settings)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(profile.mid, json!(123456));
+        assert_eq!(profile.uname, "测试用户");
+        assert_eq!(profile.face, "https://i0.hdslb.com/face.jpg");
+        assert_eq!(profile.vip_status, 1);
+        assert_eq!(profile.vip_label, "年度大会员");
+        assert_eq!(profile.level, 5);
+        assert_eq!(
+            profile.to_value(),
+            json!({
+                "mid": 123456,
+                "uname": "测试用户",
+                "face": "https://i0.hdslb.com/face.jpg",
+                "vipStatus": 1,
+                "vipLabel": "年度大会员",
+                "level": 5
+            })
+        );
+
+        let empty_settings = Settings::default();
+        assert!(client
+            .fetch_user_profile(&empty_settings)
+            .await
+            .unwrap()
+            .is_none());
+
+        let cookie_login = client
+            .verify_cookie_login(
+                "Cookie: SESSDATA=valid-placeholder; bili_jct=placeholder-jct; DedeUserID=123456",
+            )
+            .await
+            .unwrap();
+        assert_eq!(cookie_login.sessdata, "valid-placeholder");
+        assert_eq!(cookie_login.bili_jct.as_deref(), Some("placeholder-jct"));
+        cookie_login.apply_to_settings(&mut settings);
+        assert_eq!(settings.sessdata, "valid-placeholder");
+        assert_eq!(
+            settings.user.as_ref().unwrap()["uname"],
+            json!("测试用户")
+        );
+        let debugged = format!("{cookie_login:?}");
+        assert!(!debugged.contains("valid-placeholder"));
+        assert!(!debugged.contains("placeholder-jct"));
+
+        let invalid = client
+            .verify_cookie_login("SESSDATA=invalid-placeholder")
+            .await
+            .unwrap_err();
+        assert!(matches!(invalid, CoreError::Unauthorized(_)));
+
+        let empty = client
+            .verify_cookie_login("buvid3=x; foo=y")
+            .await
+            .unwrap_err();
+        assert!(matches!(empty, CoreError::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn search_merges_priority_ups_and_global_results() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/web-interface/wbi/search/type" => {
+                // 每条搜索若需要回退逻辑，使用独立 mock 路由区分不了，统一返回全站数据。
+                MockResponse::json(json!({
+                    "code": 0,
+                    "data": {
+                        "result": [
+                            {"bvid": "BV1xx411c7mD", "title": "<em class=\"keyword\">晴天</em> &amp; 周杰伦", "author": "全站UP", "pic": "//i0.hdslb.com/a.jpg", "duration": "3:45", "play": "12345"},
+                            {"bvid": "BV1global00002", "title": "雨天", "author": "全站UP2", "pic": "http://i0.hdslb.com/b.jpg", "duration": 200, "play": 20},
+                            {"bvid": "BV1up00000001", "title": "晴天 周杰伦 全站版", "author": "UP1", "duration": 240, "play": 7777}
+                        ]
+                    }
+                }))
+            }
+            "/bili/x/space/wbi/arc/search" => {
+                let mid = req.query_param("mid").unwrap_or_default();
+                if mid == "1" {
+                    MockResponse::json(json!({
+                        "code": 0,
+                        "data": {"list": {"vlist": [
+                            {"bvid": "BV1up00000001", "title": "晴天 周杰伦", "author": "UP1", "pic": "//i0.hdslb.com/up1.jpg", "length": "4:00", "play": 1000},
+                            {"bvid": "BV1up00000002", "title": "无关视频", "author": "UP1", "length": 240, "play": 10}
+                        ]}}
+                    }))
+                } else {
+                    MockResponse::json(json!({
+                        "code": 0,
+                        "data": {"list": {"vlist": [
+                            {"bvid": "BV1up00000003", "title": "晴天 周杰伦 翻唱", "author": "UP2", "length": "5:00", "play": 3000}
+                        ]}}
+                    }))
+                }
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let mut settings = test_settings();
+        settings.priority_ups = vec![
+            crate::library::PriorityUp { mid: 1, name: "UP1".to_string(), tag: "t".to_string() },
+            crate::library::PriorityUp { mid: 2, name: "UP2".to_string(), tag: "t".to_string() },
+        ];
+
+        let result = client
+            .search_music("晴天 周杰伦", 1, "totalrank", &settings)
+            .await
+            .unwrap();
+        assert_eq!(result.query, "晴天 周杰伦");
+        assert_eq!(result.order, "totalrank");
+        // UP 批次被 concatenate + 去重 + 全局补全，且无关条目被 matches_search_query 过滤。
+        let bvids: Vec<&str> = result.items.iter().map(|item| item.bvid.as_str()).collect();
+        assert!(bvids.contains(&"BV1up00000001"));
+        assert!(bvids.contains(&"BV1up00000003"));
+        assert!(!bvids.contains(&"BV1up00000002"));
+        assert!(bvids.contains(&"BV1xx411c7mD"));
+        // 搜索标题 HTML 标签与实体已清理、协议相对封面补 https。
+        let global_item = result
+            .items
+            .iter()
+            .find(|item| item.bvid == "BV1xx411c7mD")
+            .unwrap();
+        assert_eq!(global_item.title, "晴天 & 周杰伦");
+        assert_eq!(global_item.cover, "https://i0.hdslb.com/a.jpg");
+        assert_eq!(global_item.duration, 225);
+        let up_item = result
+            .items
+            .iter()
+            .find(|item| item.bvid == "BV1up00000001")
+            .unwrap();
+        assert_eq!(up_item.mid, Some(1));
+        assert_eq!(up_item.is_priority, Some(true));
+        assert_eq!(up_item.views, Some(1000));
+
+        // click 排序：标记优先 UP 并按照播放量降序。
+        let click = client
+            .search_music("晴天 周杰伦", 1, "click", &settings)
+            .await
+            .unwrap();
+        assert_eq!(click.order, "click");
+        let views: Vec<i64> = click
+            .items
+            .iter()
+            .map(|item| item.views.unwrap_or(0))
+            .collect();
+        let mut sorted = views.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(views, sorted);
+        // 全站结果中的优先 UP 视频被标记 isPriority。
+        let priority_global = click
+            .items
+            .iter()
+            .find(|item| item.bvid == "BV1up00000001")
+            .unwrap();
+        assert_eq!(priority_global.is_priority, Some(true));
+        assert_eq!(priority_global.views, Some(7777));
+
+        // 空关键词返回参数错误。
+        assert!(matches!(
+            client.search_music("  ", 1, "totalrank", &settings).await,
+            Err(CoreError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn recommend_modes_cover_priority_ups_hires_and_for_you() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/space/wbi/arc/search" => {
+                let mid = req.query_param("mid").unwrap_or_default();
+                let bvid = if mid == "1" { "BV1up00000001" } else { "BV1up00000002" };
+                let title = if mid == "1" { "晴天" } else { "夜曲" };
+                MockResponse::json(json!({
+                    "code": 0,
+                    "data": {"list": {"vlist": [
+                        {"bvid": bvid, "title": title, "author": "UP", "length": "4:00", "play": 100},
+                        {"bvid": format!("{bvid}short"), "title": "短片段", "author": "UP", "length": "0:30", "play": 100}
+                    ]}}
+                }))
+            }
+            "/bili/x/web-interface/wbi/search/type" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"result": [
+                    {"bvid": "BV1pure0000001", "title": "好听的歌", "author": "歌手", "duration": "4:00", "play": 10},
+                    {"bvid": "BV1noise000001", "title": "【盘点】100首经典", "author": "合集号", "duration": "4:00", "play": 10},
+                    {"bvid": "BV1long0000001", "title": "超长歌单", "author": "歌手", "duration": "12:00", "play": 10}
+                ]}
+            })),
+            "/bili/x/web-interface/region/feed/rcmd" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"archives": [
+                    {"bvid": "BV1feed0000001", "title": "推荐单曲", "duration": 210, "cover": "http://i0.hdslb.com/f.jpg", "author": {"name": "音乐UP"}, "stat": {"view": 999}, "cid": 88},
+                    {"bvid": "BV1feed0000002", "title": "盘点合集", "duration": 210, "cover": "https://i0.hdslb.com/f2.jpg", "author": {"name": "音乐UP"}, "stat": {"view": 1}, "cid": 89}
+                ]}
+            })),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let mut settings = test_settings();
+        settings.priority_ups = vec![
+            crate::library::PriorityUp { mid: 1, name: "UP1".to_string(), tag: "t".to_string() },
+            crate::library::PriorityUp { mid: 2, name: "UP2".to_string(), tag: "t".to_string() },
+        ];
+
+        let ups = client
+            .fetch_recommend("priority_ups", 1, "all", "click", &settings)
+            .await
+            .unwrap();
+        assert_eq!(ups.mode, "priority_ups");
+        assert!(ups.logged_in);
+        let bvids: Vec<&str> = ups.items.iter().map(|item| item.bvid.as_str()).collect();
+        // 两个 UP 轮询交错，且过滤掉短于 50s 的片段。
+        assert_eq!(bvids, vec!["BV1up00000001", "BV1up00000002"]);
+
+        let hires = client
+            .fetch_recommend("hires", 1, "all", "click", &settings)
+            .await
+            .unwrap();
+        let bvids: Vec<&str> = hires.items.iter().map(|item| item.bvid.as_str()).collect();
+        assert_eq!(bvids, vec!["BV1pure0000001"]);
+
+        let for_you = client
+            .fetch_recommend("for_you", 1, "all", "click", &settings)
+            .await
+            .unwrap();
+        assert_eq!(for_you.mode, "for_you");
+        assert!(for_you.items.len() >= 1);
+        let first = &for_you.items[0];
+        assert_eq!(first.bvid, "BV1feed0000001");
+        assert_eq!(first.cover, "https://i0.hdslb.com/f.jpg");
+        assert_eq!(first.artist, "音乐UP");
+        assert_eq!(first.views, Some(999));
+        assert_eq!(first.cid, 88);
+        // 噪声标题被过滤。
+        assert!(!for_you
+            .items
+            .iter()
+            .any(|item| item.bvid == "BV1feed0000002"));
+    }
+
+    #[tokio::test]
+    async fn favorites_folders_and_items_parse_and_require_login() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/v3/fav/folder/created/list-all" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"list": [
+                    {"id": 100, "title": "默认收藏夹", "media_count": 2},
+                    {"id": 101, "title": "歌单", "media_count": 0}
+                ]}
+            })),
+            "/bili/x/v3/fav/resource/list" => MockResponse::json(json!({
+                "code": 0,
+                "data": {
+                    "has_more": true,
+                    "medias": [
+                        {"attr": 0, "bvid": "BV1fav0000001", "title": "收藏曲目", "cover": "http://i0.hdslb.com/fav.jpg", "upper": {"name": "收藏UP"}, "duration": 200},
+                        {"attr": 9, "bvid": "BV1fav0000002", "title": "失效视频"},
+                        {"attr": 0, "title": "无 BV"}
+                    ]
+                }
+            })),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+        let folders = client.fetch_fav_folders(&settings).await.unwrap();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].id, 100);
+        assert_eq!(folders[0].title, "默认收藏夹");
+        assert_eq!(folders[0].count, 2);
+
+        let page = client
+            .fetch_fav_items("100", 1, &settings)
+            .await
+            .unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].bvid, "BV1fav0000001");
+        assert_eq!(page.items[0].cover, "https://i0.hdslb.com/fav.jpg");
+        assert_eq!(page.items[0].artist, "收藏UP");
+        assert_eq!(page.items[0].views, None);
+        assert_eq!(
+            page.items[0].source_url,
+            "https://www.bilibili.com/video/BV1fav0000001"
+        );
+
+        let anonymous = Settings::default();
+        assert!(matches!(
+            client.fetch_fav_folders(&anonymous).await,
+            Err(CoreError::Unauthorized(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_chapters_supports_official_and_description_fallback() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/web-interface/view" => {
+                let bvid = req.query_param("bvid").unwrap_or_default();
+                if bvid == "BV1official0001" {
+                    MockResponse::json(json!({
+                        "code": 0,
+                        "data": {"cid": 222, "duration": 300, "desc": ""}
+                    }))
+                } else {
+                    MockResponse::json(json!({
+                        "code": 0,
+                        "data": {"cid": 333, "duration": 400, "desc": "00:10 第一首\n03:20 第二首"}
+                    }))
+                }
+            }
+            "/bili/x/player/wbi/v2" => {
+                let cid = req.query_param("cid").unwrap_or_default();
+                if cid == "222" {
+                    MockResponse::json(json!({
+                        "code": 0,
+                        "data": {"view_points": [
+                            {"type": 2, "from": 0, "to": 150, "content": "第一段"},
+                            {"type": 2, "from": 150, "to": 300, "content": "第二段"}
+                        ]}
+                    }))
+                } else {
+                    MockResponse::json(json!({"code": 0, "data": {"view_points": []}}))
+                }
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        let mut track = Track {
+            id: "tr_demo".to_string(),
+            source: "bilibili".to_string(),
+            bvid: "BV1official0001".to_string(),
+            cid: 0,
+            duration: 0,
+            ..Track::default()
+        };
+        let timeline = client
+            .fetch_chapters_for_track(&track, &settings)
+            .await
+            .unwrap();
+        assert_eq!(timeline.cid, 222);
+        assert_eq!(timeline.total_duration, 300);
+        assert_eq!(timeline.chapters.len(), 2);
+        assert_eq!(timeline.chapters[0].title, "第一段");
+
+        track.bvid = "BV1desc000001".to_string();
+        let fallback = client
+            .fetch_chapters_for_track(&track, &settings)
+            .await
+            .unwrap();
+        assert_eq!(fallback.cid, 333);
+        assert_eq!(fallback.chapters.len(), 2);
+        assert_eq!(fallback.chapters[0].start, 10.0);
+        assert_eq!(fallback.chapters[0].end, 200.0);
+        assert_eq!(fallback.chapters[1].end, 400.0);
+
+        let mut local_track = Track::default();
+        local_track.source = "local".to_string();
+        assert!(matches!(
+            client.fetch_chapters_for_track(&local_track, &settings).await,
+            Err(CoreError::InvalidArgument(_))
+        ));
+    }
+}

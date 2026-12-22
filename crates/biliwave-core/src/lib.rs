@@ -1,0 +1,48 @@
+//! BiliWave 双端共享核心。
+//!
+//! 本 crate 保持纯 Rust 与平台无关：不依赖平台 GUI、不绑定系统 OpenSSL，
+//! 通过路径解析与凭据存储等接缝由 Windows 与 Android 宿主注入平台能力。
+
+#![forbid(unsafe_code)]
+
+pub mod bilibili;
+pub mod cache;
+pub mod credentials;
+pub mod error;
+pub mod library;
+pub mod lyrics;
+pub mod paths;
+mod util;
+pub mod wbi;
+#[cfg(test)]
+mod test_support;
+
+pub use cache::{CacheManager, CacheStats};
+pub use credentials::{CredentialStore, MemoryCredentialStore};
+pub use error::CoreError;
+pub use library::{
+    default_priority_ups, parse_library_json, smart_clean_meta, ChapterSplitResult, EnrichedTrack,
+    ImportResult, LibraryDocument, LibraryStore, PatchSource, Playlist, PriorityUp, Settings,
+    SettingsPatchResult, SettingsView, Track, TrackImportItem,
+};
+pub use paths::{
+    detect_runtime_mode, AppPaths, PlatformDirs, RuntimeMode, APP_DIR_NAME, PORTABLE_FLAG_FILE,
+};
+pub use wbi::{
+    derive_mixin_key, sign_wbi_params, sign_wbi_params_at, WbiKeyCache, WBI_KEY_TTL,
+    WBI_MIXIN_KEY_ENC_TAB,
+};
+pub use bilibili::{
+    build_request_headers, clear_login_settings,
+    extract_bili_cookie_fields, extract_bvid_and_page_local, is_pure_music_item,
+    matches_search_query, normalize_bili_media_url, parse_chapters, parse_description_chapters,
+    parse_duration_str, parse_view_point_chapters, render_qr_svg, BiliClient, BiliCookieLogin,
+    BiliEndpoints, BiliHeaders, BiliUserProfile, BiliVideoItem, Chapter, ChapterTimeline,
+    FavFolder, FavItemsPage, QrLoginPoll, QrLoginResponse, RecommendResult, ResolveResult,
+    ResolvedItem, SearchResult,
+};
+pub use lyrics::{
+    delete_lyric_cache, extract_lyric_queries, parse_custom_lyrics_input, parse_lrc_lines,
+    parse_srt_lines, read_lyric_cache, score_lyric_candidate, write_lyric_cache, LyricCache,
+    LyricCandidate, LyricLine, LyricPayload, LyricSearchResponse, LyricsEndpoints, LyricsService,
+};

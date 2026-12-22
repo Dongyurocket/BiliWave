@@ -1,0 +1,259 @@
+//! 跨模块内部工具：Python 对齐的 URL 编码/舍入/HTML 反转义与 JSON 宽松解析。
+
+use serde_json::Value;
+
+/// 按 Python `urllib.parse.quote` / `quote_plus` 规则做 UTF-8 百分号编码。
+///
+/// - 永远保留 RFC 3986 unreserved 字符：`A-Z a-z 0-9 _ . - ~`；
+/// - `safe_slash` 为真时额外保留 `/`（对应 `quote` 默认 `safe='/'`）；
+/// - `space_as_plus` 为真时空格编码为 `+`（对应 `quote_plus`/`urlencode`）。
+pub(crate) fn python_percent_encode(input: &str, safe_slash: bool, space_as_plus: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let b = *byte;
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'~');
+        if unreserved || (safe_slash && b == b'/') {
+            out.push(b as char);
+        } else if b == b' ' && space_as_plus {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// 对齐 Python `urllib.parse.quote(s)`（默认 `safe='/'`，空格编码为 `%20`）。
+pub(crate) fn python_quote(input: &str) -> String {
+    python_percent_encode(input, true, false)
+}
+
+/// 对齐 Python `urllib.parse.quote_plus(s)`（空格编码为 `+`）。
+pub(crate) fn python_quote_plus(input: &str) -> String {
+    python_percent_encode(input, false, true)
+}
+
+/// 计算输入字节的小写十六进制 MD5 摘要。
+pub(crate) fn md5_hex(input: &[u8]) -> String {
+    format!("{:x}", md5::compute(input))
+}
+
+/// Python `round(x)`：四舍六入五成双（银行家舍入）到最近整数。
+pub(crate) fn python_round_int(value: f64) -> i64 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let floor = value.floor();
+    let diff = value - floor;
+    let result = if diff > 0.5 {
+        floor + 1.0
+    } else if diff < 0.5 {
+        floor
+    } else if (floor as i64) % 2 == 0 {
+        floor
+    } else {
+        floor + 1.0
+    };
+    result as i64
+}
+
+/// Python `round(x, digits)`：四舍六入五成双到指定小数位。
+pub(crate) fn python_round_to(value: f64, digits: i32) -> f64 {
+    if !value.is_finite() {
+        return value;
+    }
+    let factor = 10f64.powi(digits);
+    let scaled = value * factor;
+    let floor = scaled.floor();
+    let diff = scaled - floor;
+    let rounded = if diff > 0.5 {
+        floor + 1.0
+    } else if diff < 0.5 {
+        floor
+    } else if (floor as i64) % 2 == 0 {
+        floor
+    } else {
+        floor + 1.0
+    };
+    rounded / factor
+}
+
+/// Python 真值语义（用于对齐 `if value:` / `bool(value)`）。
+pub(crate) fn json_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().map(|v| v != 0.0).unwrap_or(false),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// 按 JSON 路径逐层取值，缺失或类型不符时返回 `None`。
+pub(crate) fn json_get<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let mut current = value;
+    for key in path {
+        current = current.get(*key)?;
+    }
+    Some(current)
+}
+
+/// Python `int(value)` 宽松解析：整数、浮点截断、数字字符串与布尔值。
+pub(crate) fn json_to_i64(value: Option<&Value>) -> i64 {
+    match value {
+        None | Some(Value::Null) => 0,
+        Some(Value::Bool(flag)) => i64::from(*flag),
+        Some(Value::Number(number)) => {
+            if let Some(v) = number.as_i64() {
+                v
+            } else if let Some(v) = number.as_u64() {
+                i64::try_from(v).unwrap_or(i64::MAX)
+            } else {
+                number.as_f64().map(|v| v.trunc() as i64).unwrap_or(0)
+            }
+        }
+        Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(0),
+        Some(_) => 0,
+    }
+}
+
+/// Python `float(value)` 宽松解析。
+pub(crate) fn json_to_f64(value: Option<&Value>) -> f64 {
+    match value {
+        None | Some(Value::Null) => 0.0,
+        Some(Value::Bool(flag)) => {
+            if *flag {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+        Some(_) => 0.0,
+    }
+}
+
+/// Python `str(value)` 近似：字符串原样、数字转文本、null/缺失为空串。
+pub(crate) fn json_to_string(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// HTML 实体反转义（对齐 `html.unescape` 常用命名与数字实体）。
+pub(crate) fn html_unescape(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi_rel) = input[i..].find(';') {
+                let semi = i + semi_rel;
+                let entity = &input[i + 1..semi];
+                if let Some(decoded) = decode_entity(entity) {
+                    out.push(decoded);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{00a0}'),
+        _ => {
+            let numeric = entity.strip_prefix('#')?;
+            let code = if let Some(hex) = numeric
+                .strip_prefix('x')
+                .or_else(|| numeric.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                numeric.parse::<u32>().ok()?
+            };
+            char::from_u32(code)
+        }
+    }
+}
+
+/// 将字符串中连续空白压缩为单个空格并去除首尾空白（对齐 `re.sub(r"\s+", " ", s).strip()`）。
+pub(crate) fn collapse_whitespace(input: &str) -> String {
+    input
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 去除字符串中所有空白字符（对齐 `re.sub(r"\s+", "", s)`）。
+pub(crate) fn strip_all_whitespace(input: &str) -> String {
+    input.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encoding_matches_python_rules() {
+        assert_eq!(python_percent_encode("hello world", false, true), "hello+world");
+        assert_eq!(python_quote("a/b c"), "a/b%20c");
+        assert_eq!(python_quote_plus("a/b c"), "a%2Fb+c");
+        assert_eq!(python_quote("测试"), "%E6%B5%8B%E8%AF%95");
+        assert_eq!(python_quote("A_Z-.~"), "A_Z-.~");
+    }
+
+    #[test]
+    fn md5_and_python_rounding_helpers() {
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(python_round_int(192.5), 192);
+        assert_eq!(python_round_int(193.5), 194);
+        assert_eq!(python_round_int(193.4), 193);
+        assert_eq!(python_round_to(2.345, 3), 2.345);
+        assert_eq!(python_round_to(1.25, 1), 1.2);
+    }
+
+    #[test]
+    fn html_unescape_handles_named_and_numeric_entities() {
+        assert_eq!(html_unescape("A &amp; B"), "A & B");
+        assert_eq!(html_unescape("&lt;b&gt;&quot;x&#39;"), "<b>\"x'");
+        assert_eq!(html_unescape("&#20320;&#x597d;"), "你好");
+        assert_eq!(html_unescape("no entities"), "no entities");
+    }
+
+    #[test]
+    fn json_helpers_follow_python_truthiness_and_conversions() {
+        assert!(json_truthy(&Value::from(1)));
+        assert!(!json_truthy(&Value::from(0)));
+        assert!(!json_truthy(&Value::from("")));
+        assert!(json_truthy(&Value::from("x")));
+        assert_eq!(json_to_i64(Some(&Value::from(95.9))), 95);
+        assert_eq!(json_to_i64(Some(&Value::from(" 42 "))), 42);
+        assert_eq!(json_to_i64(Some(&Value::Null)), 0);
+        assert_eq!(json_to_f64(Some(&Value::from("1.5"))), 1.5);
+        assert_eq!(collapse_whitespace("  a \t b  "), "a b");
+        assert_eq!(strip_all_whitespace(" a\tb\n"), "ab");
+    }
+}

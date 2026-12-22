@@ -1,0 +1,42 @@
+[package]
+name = "biliwave-desktop"
+version = "2.0.0"
+description = "BiliWave Windows Tauri v2 desktop shell"
+authors = ["BiliWave Contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "biliwave_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+biliwave-core = { path = "../../crates/biliwave-core" }
+biliwave-server = { path = "../../crates/biliwave-server" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+
+# Self-contained workspace boundary referencing crates/biliwave-core and crates/biliwave-server by path.
+[workspace]

@@ -228,8 +228,42 @@ function showToast(msg) {
   }, 2400);
 }
 
+function getDesktopBridge() {
+  const cfg = window.__BILIWAVE_DESKTOP__;
+  return cfg && cfg.isDesktop && cfg.serverUrl ? cfg : null;
+}
+
+function getTauriInvoke() {
+  if (window.__TAURI__?.core?.invoke) return window.__TAURI__.core.invoke;
+  if (window.__TAURI_INTERNALS__?.invoke) return window.__TAURI_INTERNALS__.invoke;
+  return null;
+}
+
+function apiUrl(path) {
+  const bridge = getDesktopBridge();
+  if (!bridge || !path || /^https?:\/\//i.test(path)) return path;
+  return bridge.serverUrl.replace(/\/+$/, "") + path;
+}
+
+function mediaUrl(path) {
+  if (!path) return "";
+  const bridge = getDesktopBridge();
+  if (!bridge) return path;
+  const full = apiUrl(path);
+  if (!bridge.token || !path.startsWith("/api/")) return full;
+  const sep = full.includes("?") ? "&" : "?";
+  return `${full}${sep}token=${encodeURIComponent(bridge.token)}`;
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, opts);
+  const bridge = getDesktopBridge();
+  const reqOpts = { ...opts };
+  if (bridge && bridge.token) {
+    const headers = new Headers(opts.headers || {});
+    headers.set(bridge.tokenHeader || "X-BiliWave-Token", bridge.token);
+    reqOpts.headers = headers;
+  }
+  const res = await fetch(apiUrl(path), reqOpts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
   return data;
@@ -439,7 +473,7 @@ function hotReloadCurrentStream() {
   const wasPaused = audio.paused;
   const qn = Number(state.settings.preferredQn || 0);
   const hr = state.settings.enableHiRes !== false ? 1 : 0;
-  audio.src = `/api/stream/${tid}?qn=${qn}&hires=${hr}&t=${Date.now()}`;
+  audio.src = mediaUrl(`/api/stream/${tid}?qn=${qn}&hires=${hr}&t=${Date.now()}`);
   audio.load();
   audio.addEventListener("loadedmetadata", function onSeekOnce() {
     audio.removeEventListener("loadedmetadata", onSeekOnce);
@@ -465,7 +499,7 @@ function renderAccountCard() {
   const subEl = $("accountSub");
   if (user && state.settings.hasCookie) {
     avatarEl.innerHTML = user.face
-      ? `<img src="/api/img_proxy?url=${encodeURIComponent(user.face)}" alt="" />`
+      ? `<img src="${mediaUrl(`/api/img_proxy?url=${encodeURIComponent(user.face)}`)}" alt="" />`
       : `<span>${escapeHtml((user.uname || "B")[0])}</span>`;
     nameEl.textContent = user.uname || "B站用户";
     if (user.vipStatus === 1) {
@@ -623,7 +657,7 @@ function renderStage() {
       card.className = `art-card${isCur ? " playing" : ""}`;
       card.innerHTML = `
         <div class="art-card-img-wrap">
-          ${t.coverProxy ? `<img src="${t.coverProxy}" loading="lazy" alt="" />` : ""}
+          ${t.coverProxy ? `<img src="${mediaUrl(t.coverProxy)}" loading="lazy" alt="" />` : ""}
           <div class="art-card-play">
             <svg viewBox="0 0 20 20" fill="currentColor"><path d="M6.4 4.3a1 1 0 0 1 1.5-.86l8.5 5.2a1 1 0 0 1 0 1.72l-8.5 5.2a1 1 0 0 1-1.5-.86V4.3Z"/></svg>
           </div>
@@ -660,7 +694,7 @@ function renderStage() {
         ${isCur ? `<span class="eq-bars${state.isPlaying ? "" : " paused"}"><i></i><i></i><i></i></span>` : idx + 1}
       </div>
       <div class="tr-main">
-        ${t.coverProxy ? `<img class="tr-thumb" src="${t.coverProxy}" loading="lazy" alt="" />` : `<div class="tr-thumb"></div>`}
+        ${t.coverProxy ? `<img class="tr-thumb" src="${mediaUrl(t.coverProxy)}" loading="lazy" alt="" />` : `<div class="tr-thumb"></div>`}
         <div class="tr-text">
           <div class="tr-title-row">
             <span class="tr-title" title="双击或点右侧铅笔重命名">${escapeHtml(t.title)}</span>
@@ -772,7 +806,8 @@ function renderSheet() {
     }
     if (track.coverProxy && $("npCover").dataset.tid !== track.id) {
       $("npCover").dataset.tid = track.id;
-      $("npCover").src = track.coverProxy;
+      if (getDesktopBridge()) $("npCover").crossOrigin = "anonymous";
+      $("npCover").src = mediaUrl(track.coverProxy);
     } else if (!track.coverProxy) {
       $("npCover").src = "";
     }
@@ -786,7 +821,7 @@ function renderSheet() {
     const item = document.createElement("div");
     item.className = "sq-item";
     item.innerHTML = `
-      ${qt.coverProxy ? `<img src="${qt.coverProxy}" alt="" />` : `<div style="width:42px;height:28px;border-radius:6px;background:rgba(255,255,255,0.08)"></div>`}
+      ${qt.coverProxy ? `<img src="${mediaUrl(qt.coverProxy)}" alt="" />` : `<div style="width:42px;height:28px;border-radius:6px;background:rgba(255,255,255,0.08)"></div>`}
       <div class="sq-meta">
         <div class="sq-t">${escapeHtml(qt.title)}</div>
         <div class="sq-a">${escapeHtml(qt.artist)}</div>
@@ -822,7 +857,8 @@ function renderDock() {
       box.classList.add("has-img");
       if (img.dataset.tid !== track.id) {
         img.dataset.tid = track.id;
-        img.src = track.coverProxy;
+        if (getDesktopBridge()) img.crossOrigin = "anonymous";
+        img.src = mediaUrl(track.coverProxy);
       }
     } else {
       box.classList.remove("has-img");
@@ -862,7 +898,7 @@ function renderCardsIntoRecommendGrid(items, loadingText) {
   items.forEach((item) => {
     const card = document.createElement("div");
     card.className = "rec-card";
-    const imgSrc = item.cover ? `/api/img_proxy?url=${encodeURIComponent(item.cover)}` : "";
+    const imgSrc = item.cover ? mediaUrl(`/api/img_proxy?url=${encodeURIComponent(item.cover)}`) : "";
     card.innerHTML = `
       <div class="rec-thumb-wrap">
         ${imgSrc ? `<img src="${imgSrc}" loading="lazy" alt="" />` : ""}
@@ -1040,7 +1076,7 @@ async function playQueueIndex(idx) {
   }
   const qn = Number(state.settings.preferredQn || 0);
   const hr = state.settings.enableHiRes !== false ? 1 : 0;
-  audio.src = `/api/stream/${track.id}?qn=${qn}&hires=${hr}`;
+  audio.src = mediaUrl(`/api/stream/${track.id}?qn=${qn}&hires=${hr}`);
   audio.load();
   fetchCurrentTrackQualities(track.id);
   loadTrackLyrics(track.id);
@@ -1250,7 +1286,7 @@ function ensureMvVideoSynced(track) {
     mvVideo.dataset.tid = track.id;
     mvVideo.dataset.qn = String(qn);
     mvVideo.muted = true;
-    mvVideo.src = `/api/video_stream/${track.id}?qn=${qn}`;
+    mvVideo.src = mediaUrl(`/api/video_stream/${track.id}?qn=${qn}`);
     mvVideo.load();
     mvVideo.addEventListener("loadedmetadata", function syncOnce() {
       mvVideo.removeEventListener("loadedmetadata", syncOnce);
@@ -1468,7 +1504,7 @@ function updateSystemMediaSession(track) {
   if (!("mediaSession" in navigator) || !track) return;
   try {
     const artUrl = track.coverProxy
-      ? new URL(track.coverProxy, window.location.origin).href
+      ? new URL(mediaUrl(track.coverProxy), window.location.origin).href
       : new URL("/icon.png", window.location.origin).href;
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title || "BiliWave",
@@ -1735,7 +1771,9 @@ async function resolveInputUrl(raw) {
     st.style.display = "none";
     $("rpTitle").textContent = res.title;
     $("rpArtist").textContent = `${res.artist} · ${res.items.length} 首`;
-    $("rpCover").src = res.cover || "";
+    $("rpCover").src = res.cover
+      ? (getDesktopBridge() ? mediaUrl(`/api/img_proxy?url=${encodeURIComponent(res.cover)}`) : res.cover)
+      : "";
     $("rpPartsHead").style.display = res.isMultiPart ? "flex" : "none";
     $("rpPartsCount").textContent = res.items.length;
     $("rpSelectAll").checked = true;
@@ -1962,6 +2000,15 @@ function openSettingsModal() {
     : "粘贴 SESSDATA（或直接用左下角扫码登录）";
   $("maxCacheSelect").value = String(state.settings.maxCacheMB ?? 500);
   $("settingsCacheDesc").textContent = `当前已缓存 ${state.cache.cachedCount} 首（${fmtBytes(state.cache.cachedBytes)}）`;
+  const tauriInvoke = getTauriInvoke();
+  const trayBlock = $("desktopTraySettingBlock");
+  const trayToggle = $("closeToTrayToggle");
+  if (tauriInvoke && trayBlock && trayToggle) {
+    trayBlock.style.display = "flex";
+    tauriInvoke("get_close_to_tray")
+      .then((enabled) => { trayToggle.checked = !!enabled; })
+      .catch(() => {});
+  }
 }
 $("openSettingsBtn").onclick = openSettingsModal;
 const closeSettings = () => ($("settingsModal").style.display = "none");
@@ -1977,6 +2024,11 @@ $("saveSettingsBtn").onclick = async () => {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
   }).catch(() => null);
+  const tauriInvoke = getTauriInvoke();
+  const trayToggle = $("closeToTrayToggle");
+  if (tauriInvoke && trayToggle) {
+    await tauriInvoke("set_close_to_tray", { enabled: !!trayToggle.checked }).catch(() => {});
+  }
   state.settings.maxCacheMB = maxCacheMB;
   state.settings.autoCache = maxCacheMB !== 0;
   if (res?.cache) state.cache = res.cache;
@@ -2020,7 +2072,7 @@ function openLoginModal(forceQr = false) {
   if (!forceQr && user && state.settings.hasCookie) {
     $("loginLoggedPanel").style.display = "block";
     $("loginQrPanel").style.display = "none";
-    $("loginProfileAvatar").src = user.face ? `/api/img_proxy?url=${encodeURIComponent(user.face)}` : "";
+    $("loginProfileAvatar").src = user.face ? mediaUrl(`/api/img_proxy?url=${encodeURIComponent(user.face)}`) : "";
     $("loginProfileName").textContent = user.uname || "B站用户";
     $("loginProfileTag").textContent = user.vipStatus === 1 ? (user.vipLabel || "大会员 · Hi-Res 无损已解锁") : `LV.${user.level || 0} · 已登录`;
   } else {
@@ -2534,5 +2586,15 @@ window.addEventListener("paste", (e) => {
     }
   });
 })();
+
+// Desktop Tauri Tray / Global Shortcut Media Controls
+if (window.__TAURI__?.event?.listen) {
+  window.__TAURI__.event.listen("biliwave://media-action", (event) => {
+    const action = event?.payload;
+    if (action === "toggle" || action === "play_pause") togglePlayPause();
+    else if (action === "prev") playPrev();
+    else if (action === "next") playNext(true);
+  }).catch(() => {});
+}
 
 loadLibrary().then(() => startVisualizerLoop());

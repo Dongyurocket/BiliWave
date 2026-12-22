@@ -1,0 +1,1498 @@
+//! 曲库 CRUD、认证、设置、外链、解析、收藏夹、推荐/搜索/清晰度与歌词路由离线集成测试。
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use biliwave_core::{BiliEndpoints, CoreError, CredentialStore, LyricsEndpoints};
+use biliwave_server::ExternalOpener;
+use common::{
+    json_response, nav_payload, text_response, MockServer, TestLayout,
+};
+use serde_json::{json, Value};
+
+fn test_bvid() -> &'static str {
+    "BV1xx411c7mD"
+}
+
+#[tokio::test]
+async fn health_library_defaults_and_v1_disk_schema() {
+    let env = TestLayout::new("defaults").start(|config| config).await;
+
+    let (status, health) = env.get_json("/api/health").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        health,
+        json!({"ok": true, "app": "BiliWave", "version": "1.0.0", "tracks": 0})
+    );
+
+    let (status, library) = env.get_json("/api/library").await;
+    assert_eq!(status, 200);
+    assert_eq!(library["tracks"], json!([]));
+    assert_eq!(library["playlists"], json!([]));
+    assert_eq!(library["cache"], json!({"cachedCount": 0, "cachedBytes": 0}));
+    let settings = &library["settings"];
+    assert!(settings.get("sessdata").is_none());
+    assert!(settings.get("biliJct").is_none());
+    assert_eq!(settings["hasCookie"], false);
+    assert_eq!(settings["volume"], 0.85);
+    assert_eq!(settings["playMode"], "sequence");
+    assert_eq!(settings["visualizer"], false);
+    assert_eq!(settings["vinylMode"], false);
+    assert_eq!(settings["autoCache"], true);
+    assert_eq!(settings["maxCacheMB"], 500);
+    assert_eq!(settings["preferredQn"], 0);
+    assert_eq!(settings["enableHiRes"], true);
+    assert_eq!(
+        settings["priorityUps"],
+        json!([
+            {"mid": 9666167, "name": "VV音乐局", "tag": "Hi-Res 无损"},
+            {"mid": 3493082817366845i64, "name": "JLRS-jayfm", "tag": "百万录音棚"}
+        ])
+    );
+
+    // 磁盘 library.json 保持 v1 Schema 与默认键顺序。
+    let library_file = env.library_file();
+    assert!(library_file.is_file());
+    let disk_text = std::fs::read_to_string(&library_file).expect("读取 library.json");
+    let disk: Value = serde_json::from_str(&disk_text).expect("解析 library.json");
+    let top_keys: std::collections::BTreeSet<String> =
+        disk.as_object().unwrap().keys().cloned().collect();
+    let expected_top: std::collections::BTreeSet<String> = ["version", "tracks", "playlists", "settings"]
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+    assert_eq!(top_keys, expected_top);
+    assert_eq!(disk["version"], 1);
+    assert_eq!(disk["tracks"], json!([]));
+    assert_eq!(disk["playlists"], json!([]));
+    let settings_keys: std::collections::BTreeSet<String> = disk["settings"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let expected_settings: std::collections::BTreeSet<String> = [
+        "volume",
+        "playMode",
+        "visualizer",
+        "vinylMode",
+        "autoCache",
+        "maxCacheMB",
+        "sessdata",
+        "biliJct",
+        "dedeUserId",
+        "buvid3",
+        "user",
+        "preferredQn",
+        "enableHiRes",
+        "priorityUps",
+    ]
+    .iter()
+    .map(|key| key.to_string())
+    .collect();
+    assert_eq!(settings_keys, expected_settings);
+    assert_eq!(disk["settings"]["sessdata"], "");
+    assert_eq!(disk["settings"]["biliJct"], "");
+    assert_eq!(disk["settings"]["volume"], 0.85);
+    assert!(disk["settings"]["buvid3"]
+        .as_str()
+        .unwrap()
+        .ends_with("infoc"));
+    assert_eq!(
+        disk["settings"]["priorityUps"],
+        json!([
+            {"mid": 9666167, "name": "VV音乐局", "tag": "Hi-Res 无损"},
+            {"mid": 3493082817366845i64, "name": "JLRS-jayfm", "tag": "百万录音棚"}
+        ])
+    );
+    // 不残留 .tmp 临时文件。
+    for entry in std::fs::read_dir(env.data_dir()).expect("读取数据目录") {
+        let name = entry.expect("目录项").file_name().to_string_lossy().to_string();
+        assert!(!name.ends_with(".tmp"), "残留临时文件：{name}");
+    }
+}
+
+#[tokio::test]
+async fn credential_migration_and_injected_store_sync_keep_disk_redacted() {
+    // 旧版 library.json 明文凭据迁移到 CredentialStore，并从磁盘清除明文。
+    let layout = TestLayout::new("credentials-legacy");
+    std::fs::create_dir_all(&layout.data_dir).expect("创建数据目录");
+    let legacy = json!({
+        "version": 1,
+        "tracks": [],
+        "playlists": [],
+        "settings": {
+            "sessdata": "legacy-sess-placeholder",
+            "biliJct": "legacy-jct-placeholder",
+            "dedeUserId": "123456789"
+        }
+    });
+    std::fs::write(
+        layout.data_dir.join("library.json"),
+        serde_json::to_string_pretty(&legacy).unwrap(),
+    )
+    .expect("写入旧版 library.json");
+    let env = layout.start(|config| config).await;
+
+    assert_eq!(
+        env.layout
+            .credentials
+            .load("SESSDATA")
+            .unwrap()
+            .as_deref(),
+        Some("legacy-sess-placeholder")
+    );
+    assert_eq!(
+        env.layout
+            .credentials
+            .load("bili_jct")
+            .unwrap()
+            .as_deref(),
+        Some("legacy-jct-placeholder")
+    );
+    assert_eq!(
+        env.layout
+            .credentials
+            .load("DedeUserID")
+            .unwrap()
+            .as_deref(),
+        Some("123456789")
+    );
+
+    let (status, library) = env.get_json("/api/library").await;
+    assert_eq!(status, 200);
+    assert!(library["settings"].get("sessdata").is_none());
+    assert!(library["settings"].get("biliJct").is_none());
+    assert_eq!(library["settings"]["hasCookie"], true);
+    assert_eq!(library["settings"]["dedeUserId"], "123456789");
+
+    let disk_text = std::fs::read_to_string(env.library_file()).unwrap();
+    assert!(!disk_text.contains("legacy-sess-placeholder"));
+    assert!(!disk_text.contains("legacy-jct-placeholder"));
+    let disk: Value = serde_json::from_str(&disk_text).unwrap();
+    assert_eq!(disk["settings"]["sessdata"], "");
+    assert_eq!(disk["settings"]["biliJct"], "");
+    assert_eq!(disk["settings"]["dedeUserId"], "123456789");
+    assert_eq!(disk["version"], 1);
+
+    // 预注入 CredentialStore 的值同步进内存设置，并通过 PATCH /api/settings 脱敏返回。
+    let layout2 = TestLayout::new("credentials-store");
+    layout2
+        .credentials
+        .save("SESSDATA", "store-sess-placeholder")
+        .unwrap();
+    layout2
+        .credentials
+        .save("bili_jct", "store-jct-placeholder")
+        .unwrap();
+    layout2
+        .credentials
+        .save("DedeUserID", "987654321")
+        .unwrap();
+    let env2 = layout2.start(|config| config).await;
+    let (status, library) = env2.get_json("/api/library").await;
+    assert_eq!(status, 200);
+    assert_eq!(library["settings"]["hasCookie"], true);
+    assert_eq!(library["settings"]["dedeUserId"], "987654321");
+    assert!(library["settings"].get("sessdata").is_none());
+    assert!(library["settings"].get("biliJct").is_none());
+    let disk_text = std::fs::read_to_string(env2.library_file()).unwrap();
+    assert!(!disk_text.contains("store-sess-placeholder"));
+    assert!(!disk_text.contains("store-jct-placeholder"));
+
+    // 设置补丁写入敏感字段也只进凭据接缝，不回显明文。
+    let (status, patched) = env2
+        .patch_json(
+            "/api/settings",
+            json!({"sessdata": "patched-sess-placeholder", "biliJct": "patched-jct-placeholder"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(patched["settings"].get("sessdata").is_none());
+    assert!(patched["settings"].get("biliJct").is_none());
+    assert_eq!(patched["settings"]["hasCookie"], true);
+    assert_eq!(
+        env2.layout
+            .credentials
+            .load("SESSDATA")
+            .unwrap()
+            .as_deref(),
+        Some("patched-sess-placeholder")
+    );
+    let disk_text = std::fs::read_to_string(env2.library_file()).unwrap();
+    assert!(!disk_text.contains("patched-sess-placeholder"));
+    assert!(!disk_text.contains("patched-jct-placeholder"));
+
+    // 登出删除凭据并清空设置。
+    let (status, logout) = env2.post_json("/api/auth/logout", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(logout, json!({"ok": true}));
+    assert_eq!(env2.layout.credentials.load("SESSDATA").unwrap(), None);
+    assert_eq!(env2.layout.credentials.load("bili_jct").unwrap(), None);
+    assert_eq!(env2.layout.credentials.load("DedeUserID").unwrap(), None);
+    let (_, library) = env2.get_json("/api/library").await;
+    assert_eq!(library["settings"]["hasCookie"], false);
+    assert_eq!(library["settings"]["dedeUserId"], "");
+    assert_eq!(library["settings"]["user"], Value::Null);
+}
+
+#[tokio::test]
+async fn cookie_login_logout_and_qr_routes_use_mock_endpoints() {
+    let mock = MockServer::start(|request| match request.path.as_str() {
+        "/x/web-interface/nav" => {
+            let cookie = request.header("cookie").unwrap_or("");
+            if cookie.contains("placeholder-bad") {
+                json_response(
+                    200,
+                    json!({"code": 0, "data": {"isLogin": false}}),
+                )
+            } else {
+                json_response(200, nav_payload())
+            }
+        }
+        "/x/passport-login/web/qrcode/generate" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "url": "https://passport.bilibili.com/app/qrcode?k=testkey",
+                    "qrcode_key": "testkey"
+                }
+            }),
+        ),
+        "/x/passport-login/web/qrcode/poll" => {
+            let query = request.query.clone();
+            if query.contains("success_key") {
+                json_response(
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "code": 0,
+                            "message": "",
+                            "url": "https://passport.biligame.com/crossDomain?SESSDATA=placeholder-qr-sess&bili_jct=placeholder-qr-jct&DedeUserID=654321"
+                        }
+                    }),
+                )
+            } else if query.contains("expired_key") {
+                json_response(
+                    200,
+                    json!({"code": 0, "data": {"code": 86038, "message": ""}}),
+                )
+            } else {
+                json_response(
+                    200,
+                    json!({"code": 0, "data": {"code": 86101, "message": "未扫码"}}),
+                )
+            }
+        }
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+    let env = TestLayout::new("auth-mock")
+        .start(|config| config.with_endpoints(endpoints))
+        .await;
+
+    let (status, auth) = env.get_json("/api/auth/status").await;
+    assert_eq!(status, 200);
+    assert_eq!(auth["loggedIn"], false);
+    assert_eq!(auth["hasCookie"], false);
+    assert_eq!(auth["user"], Value::Null);
+
+    // 粘贴 Cookie 登录：校验 nav 并保存凭据。
+    let (status, login) = env
+        .post_json(
+            "/api/auth/cookie",
+            json!({"cookie": "SESSDATA=placeholder-cookie-sess; bili_jct=placeholder-cookie-jct; DedeUserID=123456"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(login["status"], "success");
+    assert_eq!(login["message"], "登录成功");
+    assert_eq!(login["user"]["uname"], "测试用户");
+    assert_eq!(login["user"]["face"], "https://i0.hdslb.com/face.jpg");
+    assert_eq!(
+        env.layout
+            .credentials
+            .load("SESSDATA")
+            .unwrap()
+            .as_deref(),
+        Some("placeholder-cookie-sess")
+    );
+    assert_eq!(
+        env.layout
+            .credentials
+            .load("bili_jct")
+            .unwrap()
+            .as_deref(),
+        Some("placeholder-cookie-jct")
+    );
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["settings"]["hasCookie"], true);
+    assert_eq!(library["settings"]["dedeUserId"], "123456");
+    assert!(library["settings"].get("sessdata").is_none());
+    assert!(library["settings"].get("biliJct").is_none());
+    let disk_text = std::fs::read_to_string(env.library_file()).unwrap();
+    assert!(!disk_text.contains("placeholder-cookie-sess"));
+    assert!(!disk_text.contains("placeholder-cookie-jct"));
+
+    let (status, auth) = env.get_json("/api/auth/status?refresh=1").await;
+    assert_eq!(status, 200);
+    assert_eq!(auth["loggedIn"], true);
+    assert_eq!(auth["hasCookie"], true);
+    assert_eq!(auth["user"]["uname"], "测试用户");
+
+    // 无效 Cookie → 401 中文提示。
+    let (status, invalid) = env
+        .post_json(
+            "/api/auth/cookie",
+            json!({"sessdata": "placeholder-bad"}),
+        )
+        .await;
+    assert_eq!(status, 401);
+    assert!(invalid["error"]
+        .as_str()
+        .unwrap()
+        .contains("Cookie 无效或已过期"));
+
+    // 空输入 → 400。
+    let (status, empty) = env.post_json("/api/auth/cookie", json!({"cookie": ""})).await;
+    assert_eq!(status, 400);
+    assert!(empty["error"].is_string());
+
+    // 登出清空凭据与内存设置。
+    let (status, logout) = env.post_json("/api/auth/logout", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(logout, json!({"ok": true}));
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["settings"]["hasCookie"], false);
+    assert_eq!(library["settings"]["user"], Value::Null);
+
+    // 扫码登录：create → waiting/expired/success。
+    let (status, qr) = env.post_json("/api/auth/qr/create", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(qr["qrcodeKey"], "testkey");
+    assert_eq!(qr["url"], "https://passport.bilibili.com/app/qrcode?k=testkey");
+    assert!(qr["svg"].as_str().unwrap().contains("<svg"));
+
+    let (status, poll) = env.get_json("/api/auth/qr/poll?key=wait_key").await;
+    assert_eq!(status, 200);
+    assert_eq!(poll["status"], "waiting");
+    assert_eq!(poll["message"], "请使用 Bilibili 手机 App 扫码");
+    assert!(poll.get("user").is_none());
+
+    let (status, poll) = env.get_json("/api/auth/qr/poll?key=expired_key").await;
+    assert_eq!(status, 200);
+    assert_eq!(poll["status"], "expired");
+
+    let (status, poll) = env.get_json("/api/auth/qr/poll?key=success_key").await;
+    assert_eq!(status, 200);
+    assert_eq!(poll["status"], "success");
+    assert_eq!(poll["message"], "登录成功");
+    assert_eq!(poll["user"]["uname"], "测试用户");
+    assert_eq!(
+        env.layout
+            .credentials
+            .load("SESSDATA")
+            .unwrap()
+            .as_deref(),
+        Some("placeholder-qr-sess")
+    );
+    assert_eq!(
+        env.layout
+            .credentials
+            .load("bili_jct")
+            .unwrap()
+            .as_deref(),
+        Some("placeholder-qr-jct")
+    );
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["settings"]["hasCookie"], true);
+    assert_eq!(library["settings"]["dedeUserId"], "654321");
+
+    let (status, missing) = env.get_json("/api/auth/qr/poll").await;
+    assert_eq!(status, 400);
+    assert_eq!(missing["error"], "缺少 qrcode_key");
+}
+
+#[tokio::test]
+async fn import_patch_clean_delete_and_playlist_crud() {
+    let env = TestLayout::new("crud").start(|config| config).await;
+
+    let import_payload = json!({
+        "items": [
+            {
+                "source": "bilibili",
+                "bvid": test_bvid(),
+                "cid": 12345,
+                "page": 1,
+                "title": "《晴天》- 周杰伦",
+                "artist": "未知歌手",
+                "album": "专辑",
+                "cover": "https://i0.hdslb.com/bfs/archive/baseline.jpg",
+                "duration": 210,
+                "sourceUrl": format!("https://www.bilibili.com/video/{}", test_bvid())
+            },
+            {
+                "source": "local",
+                "title": "[1080P] 夜曲",
+                "artist": "周杰伦",
+                "duration": 200
+            }
+        ],
+        "newPlaylistName": "导入歌单"
+    });
+    let (status, imported) = env.post_json("/api/tracks/import", import_payload).await;
+    assert_eq!(status, 200);
+    let added = imported["added"].as_array().expect("added 数组");
+    assert_eq!(added.len(), 2);
+    let track1 = &added[0];
+    let track2 = &added[1];
+    let id1 = track1["id"].as_str().unwrap().to_string();
+    let id2 = track2["id"].as_str().unwrap().to_string();
+    assert!(id1.starts_with("tr_"));
+    assert_eq!(id1.len(), 13);
+    assert_eq!(track1["title"], "《晴天》- 周杰伦");
+    assert_eq!(track1["artist"], "未知歌手");
+    assert_eq!(track1["cached"], false);
+    assert_eq!(track1["caching"], false);
+    assert_eq!(track1["coverProxy"], format!("/api/cover/{id1}"));
+    assert_eq!(track1["favorite"], false);
+    assert_eq!(track1["trimStart"], 0.0);
+    assert_eq!(track1["trimEnd"], 0.0);
+    assert_eq!(track1["playCount"], 0);
+    assert_eq!(track2["source"], "local");
+    assert_eq!(track2["coverProxy"], "");
+
+    let playlist = &imported["playlist"];
+    let playlist_id = playlist["id"].as_str().unwrap().to_string();
+    assert!(playlist_id.starts_with("pl_"));
+    assert_eq!(playlist["name"], "导入歌单");
+    assert_eq!(playlist["trackIds"], json!([id1, id2]));
+    assert!(playlist["createdAt"].is_i64());
+
+    // 同 bvid+cid 重复导入复用既有曲目。
+    let (status, duplicate) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "bilibili",
+                    "bvid": test_bvid(),
+                    "cid": 12345,
+                    "title": "重复条目",
+                    "artist": "忽略"
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(duplicate["added"][0]["id"], id1.as_str());
+    assert_eq!(duplicate["playlist"], Value::Null);
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["tracks"].as_array().unwrap().len(), 2);
+
+    // 空 items → 400。
+    let (status, empty) = env
+        .post_json("/api/tracks/import", json!({"items": []}))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(empty["error"], "没有可导入的曲目");
+
+    // PATCH 曲目白名单字段；cover 被忽略。
+    let (status, patched) = env
+        .patch_json(
+            &format!("/api/tracks/{id1}"),
+            json!({
+                "title": "改名曲目",
+                "artist": "新歌手",
+                "favorite": true,
+                "trimStart": 1.5,
+                "trimEnd": 205.0,
+                "playCount": 3,
+                "lyricOffset": -0.5,
+                "cover": "https://example.invalid/ignored.jpg"
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let patched_track = &patched["track"];
+    assert_eq!(patched_track["title"], "改名曲目");
+    assert_eq!(patched_track["artist"], "新歌手");
+    assert_eq!(patched_track["favorite"], true);
+    assert_eq!(patched_track["trimStart"], 1.5);
+    assert_eq!(patched_track["trimEnd"], 205.0);
+    assert_eq!(patched_track["playCount"], 3);
+    assert_eq!(patched_track["lyricOffset"], -0.5);
+    assert_eq!(
+        patched_track["cover"],
+        "https://i0.hdslb.com/bfs/archive/baseline.jpg"
+    );
+    let (status, missing) = env
+        .patch_json("/api/tracks/tr_missing", json!({"title": "x"}))
+        .await;
+    assert_eq!(status, 404);
+    assert_eq!(missing["error"], "曲目不存在");
+
+    // 清洗歌名：ids 子集与全量。
+    let (status, clean) = env
+        .post_json("/api/tracks/clean_names", json!({"ids": [id1]}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(clean["changed"], 0);
+
+    let (status, _) = env
+        .patch_json(
+            &format!("/api/tracks/{id1}"),
+            json!({"title": "《晴天》- 周杰伦", "artist": "未知歌手"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, clean) = env
+        .post_json("/api/tracks/clean_names", json!({}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(clean["changed"], 2);
+    let (_, library) = env.get_json("/api/library").await;
+    let cleaned = library["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|track| track["id"] == id1.as_str())
+        .unwrap();
+    assert_eq!(cleaned["title"], "晴天");
+    assert_eq!(cleaned["artist"], "周杰伦");
+    let id2_track = library["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|track| track["id"] == id2.as_str())
+        .unwrap();
+    assert_eq!(id2_track["title"], "夜曲");
+
+    // 歌单 CRUD。
+    let (status, invalid) = env
+        .post_json("/api/playlists", json!({"name": "   "}))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(invalid["error"], "歌单名不能为空");
+
+    let (status, created) = env
+        .post_json("/api/playlists", json!({"name": "通勤歌单"}))
+        .await;
+    assert_eq!(status, 200);
+    let commute_id = created["playlist"]["id"].as_str().unwrap().to_string();
+    assert!(commute_id.starts_with("pl_"));
+    assert_eq!(created["playlist"]["name"], "通勤歌单");
+    assert_eq!(created["playlist"]["trackIds"], json!([]));
+
+    let (status, patched) = env
+        .patch_json(
+            &format!("/api/playlists/{commute_id}"),
+            json!({"name": "夜跑歌单", "addTrackId": id1, "removeTrackId": "tr_missing"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(patched["playlist"]["name"], "夜跑歌单");
+    assert_eq!(patched["playlist"]["trackIds"], json!([id1]));
+
+    let (_, repeated) = env
+        .patch_json(
+            &format!("/api/playlists/{commute_id}"),
+            json!({"addTrackId": id1}),
+        )
+        .await;
+    assert_eq!(repeated["playlist"]["trackIds"], json!([id1]));
+
+    let (_, removed) = env
+        .patch_json(
+            &format!("/api/playlists/{commute_id}"),
+            json!({"removeTrackId": id1}),
+        )
+        .await;
+    assert_eq!(removed["playlist"]["trackIds"], json!([]));
+
+    let (status, missing_pl) = env
+        .patch_json("/api/playlists/pl_missing", json!({"name": "不存在"}))
+        .await;
+    assert_eq!(status, 404);
+    assert_eq!(missing_pl["error"], "歌单不存在");
+
+    let (status, deleted_pl) = env.delete_json(&format!("/api/playlists/{commute_id}")).await;
+    assert_eq!(status, 200);
+    assert_eq!(deleted_pl, json!({"ok": true}));
+    let (status, deleted_missing) = env.delete_json("/api/playlists/pl_missing").await;
+    assert_eq!(status, 200);
+    assert_eq!(deleted_missing, json!({"ok": true}));
+
+    // 删除曲目会从歌单引用中移除并清理缓存。
+    let (status, deleted) = env.delete_json(&format!("/api/tracks/{id1}")).await;
+    assert_eq!(status, 200);
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(deleted["cache"], json!({"cachedCount": 0, "cachedBytes": 0}));
+    let (_, library) = env.get_json("/api/library").await;
+    assert!(library["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|track| track["id"] != id1.as_str()));
+    let import_playlist = library["playlists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|playlist| playlist["id"] == playlist_id.as_str())
+        .unwrap();
+    assert_eq!(import_playlist["trackIds"], json!([id2]));
+    let (status, second_delete) = env.delete_json(&format!("/api/tracks/{id1}")).await;
+    assert_eq!(status, 404);
+    assert_eq!(second_delete["error"], "曲目不存在");
+
+    // 磁盘 v1 数据同步更新。
+    let disk: Value = serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
+    assert_eq!(disk["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(disk["playlists"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn missing_cid_import_resolves_view_and_split_chapters() {
+    let mock = MockServer::start(|request| match request.path.as_str() {
+        "/x/web-interface/nav" => json_response(200, nav_payload()),
+        "/x/web-interface/view" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "bvid": test_bvid(),
+                    "title": "合集视频",
+                    "pic": "http://i0.hdslb.com/pic.jpg",
+                    "duration": 300,
+                    "desc": "00:00 简介一\n01:40 简介二",
+                    "owner": {"name": "UP主"},
+                    "cid": 4242,
+                    "pages": [
+                        {"cid": 4242, "page": 1, "part": "第一首", "duration": 100},
+                        {"cid": 4243, "page": 2, "part": "第二首", "duration": 200}
+                    ]
+                }
+            }),
+        ),
+        "/x/player/wbi/v2" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "view_points": [
+                        {"type": 2, "content": "第一章", "from": 0, "to": 120},
+                        {"type": 2, "content": "第二章", "from": 120, "to": 300}
+                    ]
+                }
+            }),
+        ),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+    let env = TestLayout::new("import-resolve-chapters")
+        .start(|config| config.with_endpoints(endpoints))
+        .await;
+
+    // 缺失 cid 的 B 站项先调用 resolve_view 补齐再落库。
+    let (status, imported) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "bilibili",
+                    "bvid": test_bvid(),
+                    "title": "占位标题",
+                    "artist": "占位歌手",
+                    "duration": 10
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let added = &imported["added"][0];
+    let track_id = added["id"].as_str().unwrap().to_string();
+    assert_eq!(added["cid"], 4242);
+    assert_eq!(added["title"], "第一首");
+    assert_eq!(added["artist"], "UP主");
+    assert_eq!(added["album"], "合集视频");
+    assert_eq!(added["page"], 1);
+    assert_eq!(added["duration"], 100);
+    assert_eq!(added["cover"], "https://i0.hdslb.com/pic.jpg");
+    assert_eq!(
+        added["sourceUrl"],
+        format!("https://www.bilibili.com/video/{}?p=1", test_bvid())
+    );
+    assert!(mock.count_path("/x/web-interface/view") >= 1);
+
+    // 拆分章节：生成新歌单与两个章节曲目。
+    let (status, split) = env
+        .post_json(&format!("/api/tracks/{track_id}/split_chapters"), json!({}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(split["count"], 2);
+    let split_playlist = &split["playlist"];
+    assert_eq!(split_playlist["name"], "第一首");
+    assert_eq!(split_playlist["trackIds"].as_array().unwrap().len(), 2);
+    let chapter_tracks = split["tracks"].as_array().unwrap();
+    assert_eq!(chapter_tracks.len(), 2);
+    assert_eq!(chapter_tracks[0]["title"], "第一章");
+    assert_eq!(chapter_tracks[0]["isChapter"], true);
+    assert_eq!(chapter_tracks[0]["trimStart"], 0.0);
+    assert_eq!(chapter_tracks[0]["trimEnd"], 120.0);
+    assert_eq!(chapter_tracks[0]["duration"], 120);
+    assert_eq!(chapter_tracks[0]["cacheKey"], track_id.as_str());
+    assert_eq!(chapter_tracks[1]["title"], "第二章");
+    assert_eq!(chapter_tracks[1]["trimStart"], 120.0);
+    assert_eq!(chapter_tracks[1]["trimEnd"], 300.0);
+    assert_eq!(chapter_tracks[1]["duration"], 180);
+    assert_eq!(
+        chapter_tracks[0]["sourceUrl"],
+        format!("https://www.bilibili.com/video/{}?t=0", test_bvid())
+    );
+
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["tracks"].as_array().unwrap().len(), 3);
+    assert_eq!(library["playlists"].as_array().unwrap().len(), 1);
+
+    // 不存在的曲目与本地曲目拆章返回 400。
+    let (status, missing) = env
+        .post_json("/api/tracks/tr_missing/split_chapters", json!({}))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(missing["error"], "仅支持 B 站视频拆分");
+}
+
+#[tokio::test]
+async fn settings_patch_cache_clear_and_redaction() {
+    let env = TestLayout::new("settings-cache").start(|config| config).await;
+    let audio_dir = env.audio_cache_dir();
+    std::fs::create_dir_all(&audio_dir).unwrap();
+    let cache_file = audio_dir.join("tr_demo.m4a");
+    std::fs::write(&cache_file, vec![b'x'; 128]).unwrap();
+    let part_file = audio_dir.join("tr_demo.m4a.part");
+    std::fs::write(&part_file, b"part").unwrap();
+
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["cache"], json!({"cachedCount": 1, "cachedBytes": 128}));
+
+    let (status, patched) = env
+        .patch_json(
+            "/api/settings",
+            json!({
+                "volume": 0.5,
+                "playMode": "loop",
+                "visualizer": true,
+                "enableHiRes": false,
+                "maxCacheMB": 1000
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let settings = &patched["settings"];
+    assert_eq!(settings["volume"], 0.5);
+    assert_eq!(settings["playMode"], "loop");
+    assert_eq!(settings["visualizer"], true);
+    assert_eq!(settings["enableHiRes"], false);
+    assert_eq!(settings["maxCacheMB"], 1000);
+    assert_eq!(settings["autoCache"], true);
+    assert_eq!(settings["hasCookie"], false);
+    assert!(settings.get("sessdata").is_none());
+    assert!(settings.get("biliJct").is_none());
+    assert_eq!(patched["cache"], json!({"cachedCount": 1, "cachedBytes": 128}));
+
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["settings"]["volume"], 0.5);
+    assert_eq!(library["settings"]["playMode"], "loop");
+
+    // maxCacheMB=0 删除缓存并同步 autoCache=false。
+    let (status, zero) = env
+        .patch_json("/api/settings", json!({"maxCacheMB": 0}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(zero["settings"]["maxCacheMB"], 0);
+    assert_eq!(zero["settings"]["autoCache"], false);
+    assert_eq!(zero["cache"], json!({"cachedCount": 0, "cachedBytes": 0}));
+    assert!(!cache_file.exists());
+    // .part 不参与容量清理。
+    assert!(part_file.exists());
+
+    // 清空音频缓存（含 .part）。
+    std::fs::write(&cache_file, vec![b'y'; 64]).unwrap();
+    let (status, cleared) = env.post_json("/api/cache/clear", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        cleared,
+        json!({"ok": true, "cache": {"cachedCount": 0, "cachedBytes": 0}})
+    );
+    assert!(!cache_file.exists());
+    assert!(!part_file.exists());
+
+    let disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
+    assert_eq!(disk["settings"]["volume"], 0.5);
+    assert_eq!(disk["settings"]["maxCacheMB"], 0);
+    assert_eq!(disk["settings"]["autoCache"], false);
+    // 敏感字段仍以空字符串保留 v1 Schema 键。
+    assert_eq!(disk["settings"]["sessdata"], "");
+    assert_eq!(disk["settings"]["biliJct"], "");
+    for entry in std::fs::read_dir(env.data_dir()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(!name.ends_with(".tmp"));
+    }
+}
+
+struct CaptureOpener {
+    urls: Arc<Mutex<Vec<String>>>,
+}
+
+impl ExternalOpener for CaptureOpener {
+    fn open(&self, url: &str) -> Result<(), CoreError> {
+        self.urls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(url.to_string());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn open_external_validates_scheme_and_uses_injected_opener() {
+    let urls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let opener: Arc<dyn ExternalOpener + Send + Sync> = Arc::new(CaptureOpener {
+        urls: urls.clone(),
+    });
+    let env = TestLayout::new("open-external")
+        .start(move |config| config.with_external_opener(opener))
+        .await;
+
+    let unsafe_urls = [
+        "javascript:alert(1)",
+        "file:///C:/Windows/win.ini",
+        "data:text/html,<script>alert(1)</script>",
+        "ftp://example.com/file",
+        "https://",
+        "http://",
+        "/relative/path",
+        "",
+    ];
+    for url in unsafe_urls {
+        let (status, body) = env
+            .post_json("/api/open_external", json!({"url": url}))
+            .await;
+        assert_eq!(status, 400, "url={url}");
+        assert!(body["error"].is_string(), "url={url}");
+    }
+    assert!(urls.lock().unwrap().is_empty());
+
+    let (status, body) = env
+        .post_json(
+            "/api/open_external",
+            json!({"url": "https://example.com/watch?v=1"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, json!({"ok": true}));
+    let (status, _) = env
+        .post_json(
+            "/api/open_external",
+            json!({"url": "http://localhost:8080/path"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        *urls.lock().unwrap(),
+        vec![
+            "https://example.com/watch?v=1".to_string(),
+            "http://localhost:8080/path".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn resolve_bilibili_links_and_external_ytdlp() {
+    let mock = MockServer::start(|request| match request.path.as_str() {
+        "/x/web-interface/view" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "bvid": test_bvid(),
+                    "title": "测试视频",
+                    "pic": "http://i0.hdslb.com/pic.jpg",
+                    "duration": 200,
+                    "owner": {"name": "UP主"},
+                    "pages": [{"cid": 4242, "page": 1, "duration": 200}]
+                }
+            }),
+        ),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+    let env = TestLayout::new("resolve-bili")
+        .start(|config| config.with_endpoints(endpoints))
+        .await;
+
+    let (status, resolved) = env
+        .post_json(
+            "/api/resolve",
+            json!({"input": format!("https://www.bilibili.com/video/{}?p=2", test_bvid())}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(resolved["title"], "测试视频");
+    assert_eq!(resolved["artist"], "UP主");
+    assert_eq!(resolved["cover"], "https://i0.hdslb.com/pic.jpg");
+    assert_eq!(resolved["isMultiPart"], false);
+    assert_eq!(resolved["requestedPage"], 2);
+    assert_eq!(resolved["items"][0]["cid"], 4242);
+    assert_eq!(resolved["items"][0]["bvid"], test_bvid());
+    assert_eq!(
+        resolved["items"][0]["sourceUrl"],
+        format!("https://www.bilibili.com/video/{}", test_bvid())
+    );
+
+    let (status, bare) = env
+        .post_json("/api/resolve", json!({"input": test_bvid()}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(bare["requestedPage"], Value::Null);
+
+    let (status, empty) = env.post_json("/api/resolve", json!({"input": ""})).await;
+    assert_eq!(status, 400);
+    assert_eq!(empty["error"], "请粘贴 B 站视频链接或 BV 号");
+
+    let (status, unknown) = env
+        .post_json("/api/resolve", json!({"input": "not a link"}))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(unknown["error"], "未识别到有效的 B 站 BV 号或视频链接");
+
+    // 未配置外部 yt-dlp 时非 B 站链接返回 400 精确提示。
+    let (status, no_ytdlp) = env
+        .post_json(
+            "/api/resolve",
+            json!({"input": "https://example.com/watch?v=1"}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        no_ytdlp["error"],
+        "非 B 站链接需要配置外部 yt-dlp 支持"
+    );
+
+    // 配置假 yt-dlp 可执行脚本后走 --dump-single-json。
+    let tools = common::TempDir::new("fake-ytdlp");
+    let fixture = tools.path().join("fixture.json");
+    std::fs::write(
+        &fixture,
+        serde_json::to_string(&json!({
+            "title": "外部测试曲目",
+            "uploader": "外部UP",
+            "thumbnail": "http://127.0.0.1/thumb.jpg",
+            "duration": 123,
+            "url": "http://127.0.0.1/media.m4a"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let script = {
+        #[cfg(windows)]
+        {
+            let path = tools.path().join("fake-ytdlp.cmd");
+            std::fs::write(
+                &path,
+                "@echo off\r\nif \"%1\"==\"--dump-single-json\" (\r\n  type \"%~dp0fixture.json\"\r\n) else (\r\n  exit /b 9\r\n)\r\n",
+            )
+            .unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = tools.path().join("fake-ytdlp.sh");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ]; then cat \"$(dirname \"$0\")/fixture.json\"; else exit 9; fi\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    };
+    let env = TestLayout::new("resolve-ytdlp")
+        .start(move |config| config.with_yt_dlp_path(Some(script)))
+        .await;
+    let (status, external) = env
+        .post_json(
+            "/api/resolve",
+            json!({"input": "https://example.com/watch?v=1"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(external["title"], "外部测试曲目");
+    assert_eq!(external["artist"], "外部UP");
+    assert_eq!(external["isMultiPart"], false);
+    assert_eq!(external["items"][0]["source"], "ytdlp");
+    assert_eq!(external["items"][0]["duration"], 123);
+    assert_eq!(external["items"][0]["directUrl"], "http://127.0.0.1/media.m4a");
+    assert_eq!(
+        external["items"][0]["sourceUrl"],
+        "https://example.com/watch?v=1"
+    );
+}
+
+#[tokio::test]
+async fn recommend_search_fav_and_qualities_use_mock_endpoints() {
+    let mock = MockServer::start(|request| match request.path.as_str() {
+        "/x/web-interface/nav" => json_response(200, nav_payload()),
+        "/x/space/wbi/arc/search" => json_response(
+            200,
+            json!({"code": 0, "data": {"list": {"vlist": []}}}),
+        ),
+        "/x/web-interface/wbi/search/type" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "result": [{
+                        "bvid": test_bvid(),
+                        "title": "<em>测试歌曲</em>",
+                        "author": "音乐UP",
+                        "pic": "//i0.hdslb.com/test.jpg",
+                        "duration": "03:30",
+                        "play": 1234
+                    }]
+                }
+            }),
+        ),
+        "/x/v3/fav/folder/created/list-all" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {"list": [{"id": 100, "title": "收藏夹一", "media_count": 3}]}
+            }),
+        ),
+        "/x/v3/fav/resource/list" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "medias": [
+                        {
+                            "bvid": test_bvid(),
+                            "title": "收藏视频",
+                            "cover": "http://i0.hdslb.com/cover.jpg",
+                            "upper": {"name": "UP主"},
+                            "duration": 180,
+                            "attr": 0
+                        },
+                        {"bvid": "BVdeleted001", "title": "已删除", "attr": 9, "duration": 100}
+                    ],
+                    "has_more": true
+                }
+            }),
+        ),
+        "/x/player/wbi/playurl" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "quality": 80,
+                    "accept_quality": [112, 80, 64, 32, 16],
+                    "accept_description": [
+                        "1080P 高码率", "1080P 高清", "720P 准高清", "480P 标清", "360P 流畅"
+                    ],
+                    "dash": {
+                        "audio": [{
+                            "id": 30280,
+                            "bandwidth": 132000,
+                            "baseUrl": "http://127.0.0.1/audio.m4a"
+                        }]
+                    }
+                }
+            }),
+        ),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+    let layout = TestLayout::new("recommend-search-fav");
+    layout
+        .credentials
+        .save("SESSDATA", "placeholder-sess")
+        .unwrap();
+    layout
+        .credentials
+        .save("DedeUserID", "123456")
+        .unwrap();
+    let env = layout
+        .start(|config| config.with_endpoints(endpoints))
+        .await;
+
+    // 推荐流（hires 模式）。
+    let (status, recommend) = env.get_json("/api/recommend?mode=hires&page=1").await;
+    assert_eq!(status, 200);
+    assert_eq!(recommend["mode"], "hires");
+    assert_eq!(recommend["page"], 1);
+    assert_eq!(recommend["loggedIn"], true);
+    let items = recommend["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["bvid"], test_bvid());
+    assert_eq!(items[0]["title"], "测试歌曲");
+    assert_eq!(items[0]["artist"], "音乐UP");
+    assert_eq!(items[0]["cover"], "https://i0.hdslb.com/test.jpg");
+    assert_eq!(items[0]["duration"], 210);
+    assert_eq!(items[0]["views"], 1234);
+
+    // 搜索聚合（click 排序）。
+    let (status, search) = env.get_json("/api/search?q=测试&page=1&order=click").await;
+    assert_eq!(status, 200);
+    assert_eq!(search["query"], "测试");
+    assert_eq!(search["page"], 1);
+    assert_eq!(search["order"], "click");
+    let search_items = search["items"].as_array().unwrap();
+    assert_eq!(search_items.len(), 1);
+    assert_eq!(search_items[0]["bvid"], test_bvid());
+    let (status, missing_q) = env.get_json("/api/search").await;
+    assert_eq!(status, 400);
+    assert_eq!(missing_q["error"], "请输入搜索关键词");
+
+    // 收藏夹目录与内容。
+    let (status, folders) = env.get_json("/api/fav/folders").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        folders,
+        json!({"folders": [{"id": 100, "title": "收藏夹一", "count": 3}]})
+    );
+    let (status, fav_items) = env.get_json("/api/fav/items?media_id=100&page=2").await;
+    assert_eq!(status, 200);
+    assert_eq!(fav_items["hasMore"], true);
+    let fav_list = fav_items["items"].as_array().unwrap();
+    assert_eq!(fav_list.len(), 1);
+    assert_eq!(fav_list[0]["bvid"], test_bvid());
+    assert_eq!(fav_list[0]["title"], "收藏视频");
+    assert_eq!(fav_list[0]["cover"], "https://i0.hdslb.com/cover.jpg");
+    assert_eq!(fav_list[0]["artist"], "UP主");
+    assert_eq!(fav_list[0]["duration"], 180);
+    let (status, missing_media) = env.get_json("/api/fav/items").await;
+    assert_eq!(status, 400);
+    assert_eq!(missing_media["error"], "缺少 media_id");
+    // 收藏夹请求携带登录 Cookie 头。
+    let folder_request = mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/x/v3/fav/folder/created/list-all")
+        .expect("收藏夹请求");
+    assert!(folder_request
+        .header("cookie")
+        .unwrap_or("")
+        .contains("SESSDATA=placeholder-sess"));
+
+    // 导入曲目并查询清晰度。
+    let (status, imported) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "bilibili",
+                    "bvid": test_bvid(),
+                    "cid": 12345,
+                    "title": "测试歌曲",
+                    "artist": "音乐UP",
+                    "duration": 210
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let track_id = imported["added"][0]["id"].as_str().unwrap().to_string();
+    let (status, qualities) = env
+        .get_json(&format!("/api/tracks/{track_id}/qualities"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(qualities["activeQn"], 80);
+    assert_eq!(qualities["preferredQn"], 0);
+    assert_eq!(qualities["enableHiRes"], true);
+    assert_eq!(qualities["audioQuality"], "AAC 132k");
+    assert_eq!(qualities["hasFlac"], false);
+    let quality_list = qualities["qualities"].as_array().unwrap();
+    assert_eq!(quality_list.len(), 5);
+    assert_eq!(quality_list[0]["qn"], 112);
+    assert_eq!(quality_list[0]["label"], "1080P 高码率");
+    assert_eq!(quality_list[0]["vip"], true);
+    assert_eq!(quality_list[1]["qn"], 80);
+    assert_eq!(quality_list[1]["label"], "1080P 高清");
+    assert_eq!(quality_list[1]["vip"], false);
+
+    let (_, local_imported) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({"items": [{"source": "local", "title": "本地曲目", "artist": "本地音乐"}]}),
+        )
+        .await;
+    let local_id = local_imported["added"][0]["id"].as_str().unwrap();
+    let (status, local_qualities) = env
+        .get_json(&format!("/api/tracks/{local_id}/qualities"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        local_qualities,
+        json!({
+            "qualities": [],
+            "preferredQn": 0,
+            "audioQuality": "本地无损",
+            "hasFlac": false
+        })
+    );
+    let (status, missing_track) = env.get_json("/api/tracks/tr_missing/qualities").await;
+    assert_eq!(status, 404);
+    assert_eq!(missing_track["error"], "曲目不存在");
+}
+
+#[tokio::test]
+async fn lyrics_routes_use_mock_lyrics_sources_and_transcribe_falls_back_501() {
+    let mock = MockServer::start(|request| match request.path.as_str() {
+        "/api/search/get/web" => json_response(
+            200,
+            json!({
+                "result": {
+                    "songs": [{
+                        "id": 111,
+                        "name": "晴天",
+                        "artists": [{"name": "周杰伦"}],
+                        "duration": 240000
+                    }]
+                }
+            }),
+        ),
+        "/api/song/lyric" => json_response(
+            200,
+            json!({
+                "lrc": {"lyric": "[00:01.00]故事的小黄花\n[00:05.00]从出生那年就飘着\n[00:09.00]童年的荡秋千\n[00:13.00]随记忆一直晃到现在"},
+                "tlyric": {"lyric": "[00:01.20]The little yellow flower"}
+            }),
+        ),
+        "/api/search" => json_response(200, json!([])),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    let lyrics_endpoints = LyricsEndpoints::new(
+        mock.base_url.clone(),
+        mock.base_url.clone(),
+        mock.base_url.clone(),
+    );
+    let env = TestLayout::new("lyrics")
+        .start(|config| config.with_lyrics_endpoints(lyrics_endpoints))
+        .await;
+
+    let (status, imported) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "local",
+                    "title": "晴天",
+                    "artist": "周杰伦",
+                    "duration": 240
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let track_id = imported["added"][0]["id"].as_str().unwrap().to_string();
+
+    // 候选检索（网易云 mock + LRCLIB 空）。
+    let (status, search) = env
+        .get_json(&format!("/api/tracks/{track_id}/lyrics/search?q=晴天"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(search["queries"], json!(["晴天"]));
+    let candidates = search["candidates"].as_array().unwrap();
+    assert!(!candidates.is_empty());
+    let first = &candidates[0];
+    assert_eq!(first["id"], "netease:111");
+    assert_eq!(first["provider"], "netease");
+    assert_eq!(first["title"], "晴天");
+    assert_eq!(first["artist"], "周杰伦");
+    assert_eq!(first["lineCount"], 4);
+    assert_eq!(first["hasTrans"], true);
+    assert_eq!(first["lines"].as_array().unwrap().len(), 4);
+    assert_eq!(first["lines"][0]["text"], "故事的小黄花");
+    assert_eq!(first["preview"], "故事的小黄花 / 从出生那年就飘着");
+
+    // 保存歌词（lines 数组）→ 读取命中磁盘缓存。
+    let lines = json!([
+        {"time": 1.0, "text": "第一句", "trans": ""},
+        {"time": 2.0, "text": "第二句", "trans": "Second"},
+        {"time": 3.0, "text": "第三句", "trans": ""},
+        {"time": 4.0, "text": "第四句", "trans": ""}
+    ]);
+    let (status, saved) = env
+        .post_json(
+            &format!("/api/tracks/{track_id}/lyrics"),
+            json!({"lines": lines, "source": "测试歌词"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["source"], "测试歌词");
+    assert_eq!(saved["offset"], 0.0);
+    assert_eq!(saved["lines"].as_array().unwrap().len(), 4);
+    assert!(env
+        .cache_dir()
+        .join("lyrics")
+        .join(format!("{track_id}.json"))
+        .is_file());
+
+    let (status, cached) = env
+        .get_json(&format!("/api/tracks/{track_id}/lyrics"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(cached["source"], "测试歌词");
+    assert_eq!(cached["lines"], lines);
+
+    // 删除歌词缓存后在线自动匹配走 mock 网易云。
+    let (status, deleted) = env
+        .delete_json(&format!("/api/tracks/{track_id}/lyrics"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(deleted, json!({"ok": true}));
+    let (status, online) = env
+        .get_json(&format!("/api/tracks/{track_id}/lyrics"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(online["lines"].as_array().unwrap().len(), 4);
+    assert_eq!(online["source"], "晴天 · 周杰伦");
+    assert_eq!(online["lines"][0]["trans"], "The little yellow flower");
+
+    // 原生文本歌词保存。
+    let (status, custom) = env
+        .post_json(
+            &format!("/api/tracks/{track_id}/lyrics"),
+            json!({"rawText": "第一句\n第二句\n第三句\n第四句"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(custom["lines"].as_array().unwrap().len(), 4);
+    assert!(custom["source"]
+        .as_str()
+        .unwrap()
+        .contains("自定义文本歌词"));
+
+    // 空歌词输入 → 400。
+    let (status, empty) = env
+        .post_json(
+            &format!("/api/tracks/{track_id}/lyrics"),
+            json!({"rawText": "   "}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(empty["error"], "未识别到有效歌词内容");
+
+    // 本地 AI 听写降级为 501 固定中文提示。
+    let (status, transcribe) = env
+        .post_json(&format!("/api/tracks/{track_id}/lyrics/transcribe"), json!({}))
+        .await;
+    assert_eq!(status, 501);
+    assert_eq!(
+        transcribe["error"],
+        "桌面轻量化版未内置本地 AI 语音转写（faster-whisper）"
+    );
+    let (status, missing) = env
+        .post_json("/api/tracks/tr_missing/lyrics/transcribe", json!({}))
+        .await;
+    assert_eq!(status, 501);
+    assert_eq!(
+        missing["error"],
+        "桌面轻量化版未内置本地 AI 语音转写（faster-whisper）"
+    );
+
+    // 缺失曲目的歌词读取/保存/候选返回 404。
+    let (status, _) = env.get_json("/api/tracks/tr_missing/lyrics").await;
+    assert_eq!(status, 404);
+    let (status, _) = env.get_json("/api/tracks/tr_missing/lyrics/search").await;
+    assert_eq!(status, 404);
+    let (status, _) = env
+        .post_json("/api/tracks/tr_missing/lyrics", json!({"rawText": "x"}))
+        .await;
+    assert_eq!(status, 404);
+    let (status, ok) = env.delete_json("/api/tracks/tr_missing/lyrics").await;
+    assert_eq!(status, 200);
+    assert_eq!(ok, json!({"ok": true}));
+}
+
+#[tokio::test]
+async fn ups_add_deduplicates_lists_and_deletes_with_mock_card() {
+    let mock = MockServer::start(|request| match request.path.as_str() {
+        "/x/web-interface/card" => {
+            let mid = request
+                .query_param("mid")
+                .unwrap_or("0")
+                .to_string();
+            json_response(
+                200,
+                json!({
+                    "code": 0,
+                    "data": {"card": {"name": format!("UP昵称{mid}")}}
+                }),
+            )
+        }
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+    let env = TestLayout::new("ups")
+        .start(|config| config.with_endpoints(endpoints))
+        .await;
+
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["settings"]["priorityUps"].as_array().unwrap().len(), 2);
+
+    let (status, added) = env
+        .post_json(
+            "/api/ups",
+            json!({"input": "https://space.bilibili.com/123456789"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let ups = added["priorityUps"].as_array().unwrap();
+    assert_eq!(ups.len(), 3);
+    assert_eq!(ups[2]["mid"], 123456789);
+    assert_eq!(ups[2]["name"], "UP昵称123456789");
+    assert_eq!(ups[2]["tag"], "关注 UP");
+    assert_eq!(mock.count_path("/x/web-interface/card"), 1);
+
+    // 重复添加直接返回提示且不再请求 card 接口。
+    let (status, duplicate) = env
+        .post_json(
+            "/api/ups",
+            json!({"input": "uid:123456789"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(duplicate["message"], "该 UP 已在聚合列表中");
+    assert_eq!(duplicate["priorityUps"].as_array().unwrap().len(), 3);
+    assert_eq!(mock.count_path("/x/web-interface/card"), 1);
+
+    // 非法输入 → 400。
+    let (status, invalid) = env
+        .post_json("/api/ups", json!({"input": "abc"}))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(invalid["error"], "请粘贴 B 站 UP 主空间链接或数字 UID");
+
+    // 删除后落盘持久化。
+    let (status, deleted) = env.delete_json("/api/ups/123456789").await;
+    assert_eq!(status, 200);
+    assert_eq!(deleted["priorityUps"].as_array().unwrap().len(), 2);
+    let disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
+    assert_eq!(disk["settings"]["priorityUps"].as_array().unwrap().len(), 2);
+}

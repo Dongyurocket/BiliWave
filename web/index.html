@@ -530,6 +530,15 @@
             <button class="pill-action glass pill-sm" id="settingsClearCacheBtn">清理</button>
           </div>
         </div>
+        <div class="setting-block row-between" id="desktopTraySettingBlock" style="display:none;">
+          <div>
+            <div class="sb-title">关闭主窗口时最小化到系统托盘</div>
+            <div class="sb-desc">开启后点击关闭按钮将继续在后台播放，右键右下角托盘图标可彻底退出。</div>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="closeToTrayToggle" checked />
+          </label>
+        </div>
         <div class="modal-footer">
           <button class="pill-action glass" id="cancelSettingsBtn">取消</button>
           <button class="pill-action primary" id="saveSettingsBtn">保存设置</button>

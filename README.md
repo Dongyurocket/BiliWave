@@ -5,6 +5,12 @@
 ![License: MIT](https://img.shields.io/badge/License-MIT-ff2d55.svg)
 ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078d4.svg)
 ![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)
+![Roadmap: Windows EXE + Android](https://img.shields.io/badge/Roadmap-Windows%20EXE%20%2B%20Android-0b4fa1.svg)
+
+> **二次开发说明（v2.0.0 路线 B 已落地）**：本仓库已完成基于**共享 Rust 核心（`crates/biliwave-core`）**的双端重构：
+> - **Windows 独立桌面端**（`desktop/`，Tauri v2 + WebView2 + 进程内 `axum` 服务）：免装 Python、双击 `.exe` 直接运行，支持系统托盘、单实例唤起、Windows DPAPI 凭据加密与便携/安装双模式（实测 NSIS 安装包 **2.57 MB**、绿色便携版 **3.19 MB**、冷启动 **305 ms**）。
+> - **Android 原生端**（`android/`，Kotlin + Jetpack Compose + AndroidX Media3 + `crates/biliwave-ffi` UniFFI）：复用同一套 Rust 核心，支持前台服务息屏保活与锁屏播控（Release APK 实测 **17.73 MB**，已通过 Android 15 模拟器验收）。
+> - 原 v1.0.0 `server.py` 与 `launcher.cs` 仍保留作为只读基线；详细计划与验收实测见 [规划方案](doc/plan/2026-12-21-desktop-exe-plan.md) 与 [交付验收记录](doc/changes/2026-12-22-route-b-v2-delivery.md)。
 
 ## 为什么做 BiliWave？
 
@@ -23,20 +29,50 @@ B 站其实是全网最庞大的宝藏曲库——术力口、二创翻唱、游
 
 ## 快速开始
 
-### 一键免折腾运行（推荐）
+### 方式一：Windows 独立桌面应用（v2.0.0，推荐 · 免装 Python）
 
-直接双击 **`run.bat`**，会自动检查并安装依赖后拉起独立桌面窗口 **`BiliWave.exe`**！
+1. **构建安装包与绿色便携版**：
+   ```powershell
+   .\scripts\build_windows.ps1
+   ```
+   构建产物位于 `dist/`：
+   - `BiliWave_2.0.0_x64-setup.exe`（NSIS 安装包，数据存入 `%APPDATA%\BiliWave` 与 `%LOCALAPPDATA%\BiliWave\cache`）
+   - `BiliWave_2.0.0_x64-portable.zip`（绿色便携版，内置 `portable.flag`，数据就地存入 `./data`，解压即双击 `BiliWave.exe`）
+2. **无 Python 干净环境验收**：
+   ```powershell
+   .\scripts\verify_windows.ps1
+   ```
 
-或使用命令行启动：
+### 方式二：Android 原生客户端（v2.0.0 · 复用 Rust 核心）
 
-```bash
-python server.py
-# 然后浏览器访问 http://127.0.0.1:18790
+```powershell
+# 1. 交叉编译 Rust UniFFI 核心到 android/app/src/main/jniLibs
+cd crates/biliwave-ffi
+cargo ndk -t arm64-v8a -t x86_64 -o ..\..\android\app\src\main\jniLibs build --release
+
+# 2. 运行 Android 单元测试并构建 APK
+cd ..\..\android
+.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease --no-daemon
 ```
 
-### 3. 重新编译 `BiliWave.exe`（可选）
+### 方式三：旧版 Python 基线运行（v1.0.0 兼容参考）
 
-项目内置极简 C# 启动器源码 `launcher.cs`（仅依赖 Windows 自带 .NET Framework），双击 `build_exe.bat` 即可重新生成 `BiliWave.exe`。
+> 原 `server.py` 与 `launcher.cs` 保持只读兼容，仍可通过 `run.bat` 或 `python server.py`（访问 `http://127.0.0.1:18790`）运行。
+
+## 二次开发路线与文档
+
+本分支采用 **路线 B（共享 Rust 核心 + 端原生轻壳）**，现已全部完成验收：
+
+- **Phase 0（已完成）**：确认全部架构决策，落地 `AGENTS.md`、`GLOSSARY.md`、`doc/adr/ADR-001~004.md`、Cargo Workspace 与 `server.py` 38 路由契约基线测试
+- **Phase 1（已完成）**：完成 `crates/biliwave-core`（69 单测）与 `crates/biliwave-server`（34 测，38 路由契约、令牌鉴权、CORS 收紧、Range-206 代理与静默缓存、优雅关闭）
+- **Phase 2–3（已完成）**：完成 Windows Tauri v2 桌面壳集成（DPAPI 凭据加密、系统托盘、单实例、无 Python 干净环境双模式验收，NSIS **2.57 MB** / 便携版 **3.19 MB**）
+- **Phase 4–5（已完成）**：完成 `crates/biliwave-ffi`（UniFFI）交叉编译与 Android Compose + Media3 原生端（Release APK **17.73 MB**，Android 15 模拟器息屏保活与锁屏播控验收通过）
+
+相关文档：
+- 文档总览：[doc/README.md](doc/README.md)
+- 桌面化与安卓端详细计划方案：[doc/plan/2026-12-21-desktop-exe-plan.md](doc/plan/2026-12-21-desktop-exe-plan.md)
+- 实施与实测交付记录：[doc/changes/2026-12-22-route-b-v2-delivery.md](doc/changes/2026-12-22-route-b-v2-delivery.md)
+- 架构决策记录：[doc/adr/ADR-001~004](doc/adr/ADR-001-route-b-shared-rust-core.md)
 
 ## 快捷键
 

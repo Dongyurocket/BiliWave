@@ -1,0 +1,21 @@
+[package]
+name = "biliwave-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BiliWave 进程内本地 HTTP 服务（Phase 1：axum 38 路由契约、会话鉴权与流代理）"
+
+[dependencies]
+axum = { version = "0.8", features = ["multipart"] }
+biliwave-core = { path = "../biliwave-core" }
+futures-util = "0.3"
+getrandom = "0.4"
+mime_guess = "2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,263 @@
+//! 本地服务安全中间件：会话令牌鉴权与收紧的同源 CORS 白名单（ADR-003）。
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+
+use crate::state::AppState;
+
+/// 会话令牌请求头名（小写匹配，HTTP 头名大小写不敏感）。
+pub(crate) const TOKEN_HEADER: &str = "x-biliwave-token";
+/// 媒体流同源会话 Cookie 名。
+pub(crate) const TOKEN_COOKIE: &str = "biliwave_token";
+/// 媒体流令牌查询参数名。
+pub(crate) const TOKEN_QUERY: &str = "token";
+/// 允许跨域携带的请求头列表。
+pub(crate) const CORS_ALLOW_HEADERS: &str = "Content-Type, X-BiliWave-Token, Range";
+/// 允许的跨域方法列表。
+pub(crate) const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+/// 全路由安全中间件：处理 CORS 预检、`/api/*` 令牌鉴权与响应 CORS 头。
+pub(crate) async fn security_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let origin_allowed = origin
+        .as_deref()
+        .map(|candidate| state.allowed_origins.iter().any(|allowed| allowed == candidate))
+        .unwrap_or(false);
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    if method == Method::OPTIONS {
+        let Some(origin_value) = origin.as_deref() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !origin_allowed {
+            // 非法外部 Origin 不返回任何 Access-Control-Allow-* 头，预检直接 403。
+            return json_error(StatusCode::FORBIDDEN, "非法跨域来源");
+        }
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(response.headers_mut(), origin_value, true);
+        return response;
+    }
+
+    let is_api = path == "/api" || path.starts_with("/api/");
+    if is_api && state.auth_required {
+        let query = req.uri().query();
+        if !request_authorized(&state, req.headers(), query) {
+            let mut response = json_error(StatusCode::UNAUTHORIZED, "未授权的本地会话请求");
+            if origin_allowed {
+                apply_cors_headers(
+                    response.headers_mut(),
+                    origin.as_deref().unwrap_or_default(),
+                    false,
+                );
+            }
+            return response;
+        }
+    }
+
+    let mut response = next.run(req).await;
+    if origin_allowed {
+        apply_cors_headers(
+            response.headers_mut(),
+            origin.as_deref().unwrap_or_default(),
+            false,
+        );
+    }
+    response
+}
+
+fn apply_cors_headers(headers: &mut HeaderMap, origin: &str, preflight: bool) {
+    let Ok(origin_value) = HeaderValue::from_str(origin) else {
+        return;
+    };
+    headers.insert(
+        HeaderName::from_static("access-control-allow-origin"),
+        origin_value,
+    );
+    headers.insert(
+        HeaderName::from_static("access-control-allow-credentials"),
+        HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        HeaderName::from_static("access-control-allow-headers"),
+        HeaderValue::from_static(CORS_ALLOW_HEADERS),
+    );
+    headers.insert(
+        HeaderName::from_static("access-control-allow-methods"),
+        HeaderValue::from_static(CORS_ALLOW_METHODS),
+    );
+    headers.insert(
+        HeaderName::from_static("vary"),
+        HeaderValue::from_static("Origin"),
+    );
+    if preflight {
+        headers.insert(
+            HeaderName::from_static("access-control-max-age"),
+            HeaderValue::from_static("600"),
+        );
+    }
+}
+
+/// 判断请求是否携带合法会话令牌。
+///
+/// 三类等价凭据来源按以下顺序检查，任一命中即通过：
+/// 1. `X-BiliWave-Token` 请求头；
+/// 2. 同源 `Cookie` 中的 `biliwave_token=<hex>`；
+/// 3. 查询参数 `?token=<hex>`（供 `<audio>`/`<video>`/`<img>` 标签加载媒体流）。
+pub(crate) fn request_authorized(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> bool {
+    // 1. 会话令牌请求头
+    if let Some(value) = headers
+        .get(TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        if state.session_token.matches_header(Some(value)) {
+            return true;
+        }
+    }
+
+    // 2. 同源 Cookie
+    for value in headers.get_all(header::COOKIE).iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for part in text.split(';') {
+            if let Some((name, candidate)) = part.trim().split_once('=') {
+                if name.trim() == TOKEN_COOKIE
+                    && state.session_token.matches_header(Some(candidate.trim()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. 查询参数 ?token=<hex>
+    if let Some(query) = query {
+        if let Some(candidate) = query_param(query, TOKEN_QUERY) {
+            if state.session_token.matches_header(Some(candidate.trim())) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 检查查询参数 `token` 是否匹配当前会话令牌（用于首页种 Cookie）。
+pub(crate) fn query_token_matches(state: &AppState, query: Option<&str>) -> bool {
+    query
+        .and_then(|raw| query_param(raw, TOKEN_QUERY))
+        .map(|candidate| state.session_token.matches_header(Some(candidate.trim())))
+        .unwrap_or(false)
+}
+
+/// 构造写入会话 Cookie 的 `Set-Cookie` 头值。
+pub(crate) fn session_cookie_header(token_hex: &str) -> String {
+    format!("{TOKEN_COOKIE}={token_hex}; HttpOnly; SameSite=Strict; Path=/")
+}
+
+/// 从查询串中读取并百分号解码指定键的值。
+pub(crate) fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (name, value) = match pair.split_once('=') {
+            Some((name, value)) => (name, value),
+            None => (pair, ""),
+        };
+        if percent_decode(name) == key {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let high = decode_hex(bytes[index + 1]);
+                let low = decode_hex(bytes[index + 2]);
+                if let (Some(high), Some(low)) = (high, low) {
+                    out.push((high << 4) | low);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn decode_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_param_decodes_names_and_values() {
+        assert_eq!(
+            query_param("q=hello%20world&token=abcdef", "token").as_deref(),
+            Some("abcdef")
+        );
+        assert_eq!(
+            query_param("a=1&q=%E6%B5%8B%E8%AF%95", "q").as_deref(),
+            Some("测试")
+        );
+        assert_eq!(query_param("a=1", "missing"), None);
+        assert_eq!(query_param("flag", "flag").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn session_cookie_is_http_only_same_site_strict() {
+        let header = session_cookie_header("deadbeef");
+        assert_eq!(
+            header,
+            "biliwave_token=deadbeef; HttpOnly; SameSite=Strict; Path=/"
+        );
+    }
+}

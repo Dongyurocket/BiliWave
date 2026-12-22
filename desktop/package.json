@@ -1,0 +1,15 @@
+{
+  "name": "biliwave-desktop",
+  "version": "2.0.0",
+  "private": true,
+  "description": "BiliWave Windows Tauri v2 desktop shell",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:nsis": "tauri build --bundles nsis"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}
