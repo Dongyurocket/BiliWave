@@ -67,7 +67,7 @@
 
       <div class="nav-group playlists-wrap">
         <div class="nav-heading-row">
-          <span class="nav-heading">播放列表</span>
+          <span class="nav-heading">自建歌单</span>
           <div class="nav-heading-actions">
             <button class="tiny-icon-btn" id="openFavImportBtn" title="从 B 站收藏夹导入" aria-label="从 B 站收藏夹导入">
               <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.8 9.6 6l3.5.5-2.5 2.5.6 3.5L8 10.8 4.8 12.5l.6-3.5L2.9 6.5l3.5-.5L8 2.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
@@ -87,6 +87,7 @@
             <path d="M10 9.2v4.3M10 6.5h.01" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
           </svg>
           <span>关于 BiliWave</span>
+          <span class="about-update-dot" id="aboutUpdateDot" style="display:none;" aria-hidden="true"></span>
           <em class="sidebar-about-ver" id="sidebarAboutVer">MIT</em>
         </button>
         <button class="account-card" id="accountCardBtn" title="扫码登录 B 站账号" aria-label="B 站账号登录与状态">
@@ -102,9 +103,9 @@
       </div>
 
       <div class="sidebar-bottom">
-        <button class="foot-chip" id="openSettingsBtn" title="音质与 B 站大会员 Hi-Res 设置" aria-label="打开音质与桌面设置">
+        <button class="foot-chip" id="openSettingsBtn" title="应用设置 · 原盘直通输出（默认不经重采样）" aria-label="打开应用设置">
           <span class="lossless-dot" id="hiresDot" aria-hidden="true"></span>
-          <span id="audioModeLabel">原盘直通</span>
+          <span id="audioModeLabel">应用设置</span>
         </button>
         <div class="foot-actions">
           <label class="tiny-icon-btn" id="localFileUploadLabel" title="导入本地 MP3 / FLAC / WAV" aria-label="导入本地音频文件" tabindex="0" role="button">
@@ -163,6 +164,16 @@
               <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.8 11.4 7l4.2 1.4-4.2 1.4L10 14l-1.4-4.2L4.4 8.4 8.6 7 10 2.8Zm5.2 9.6.7 2.1 2.1.7-2.1.7-.7 2.1-.7-2.1-2.1-.7 2.1-.7.7-2.1Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
               <span>洗净歌名</span>
             </button>
+            <label class="pl-mode-select-wrap" id="heroPlaylistModeWrap" style="display:none;" title="为此歌单设置默认播放模式">
+              <span class="pl-mode-label">默认模式</span>
+              <select id="heroPlaylistDefaultMode" class="glass-select glass-select-sm pl-mode-select" aria-label="歌单默认播放模式">
+                <option value="">跟随全局</option>
+                <option value="list_loop">列表循环</option>
+                <option value="shuffle">随机播放</option>
+                <option value="single">单曲循环</option>
+                <option value="order_once">播完停止</option>
+              </select>
+            </label>
             <button class="pill-action ghost" id="heroDeletePlaylistBtn" style="display:none;">删除歌单</button>
           </div>
           <div class="header-controls" id="recommendControls" style="display:none;">
@@ -263,7 +274,7 @@
               <span class="qn-vip-pill">大会员</span>
             </div>
           </div>
-          <button class="dock-icon" id="playModeBtn" title="顺序循环" aria-label="播放模式：顺序循环">
+          <button class="dock-icon" id="playModeBtn" title="列表循环" aria-label="播放模式：列表循环">
             <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 7h10a3 3 0 0 1 3 3v0a3 3 0 0 1-3 3H5m0 0 2.4-2.4M5 13l2.4 2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
           <button class="dock-icon" id="prevBtn" title="上一首" aria-label="上一首">
@@ -326,6 +337,9 @@
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3.6 8.2h2.8l3.8-3.4v10.4l-3.8-3.4H3.6a.7.7 0 0 1-.7-.7V8.9a.7.7 0 0 1 .7-.7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M13.2 7.4a3.6 3.6 0 0 1 0 5.2M15.4 5.3a6.4 6.4 0 0 1 0 9.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
         </button>
         <input type="range" class="vol-slider" id="volumeSlider" min="0" max="1" step="0.01" value="0.85" title="音量" aria-label="音量调节" />
+        <button class="dock-icon" id="toggleQueueDrawerBtn" title="播放队列" aria-label="打开或收起播放队列" aria-expanded="false">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3.5 5.5h13M3.5 10h9.5M3.5 14.5h6.5" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/><path d="M14.5 14.3a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 0 1 3.2 0Zm0 0V9.8l2.5-.6v2.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
         <button class="dock-icon" id="toggleNowPlayingBtn" title="沉浸全屏舞台 (F)" aria-label="展开或收起沉浸全屏舞台">
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 12.5 10 7.5l5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
@@ -427,11 +441,21 @@
           <div class="lyrics-source" id="lyricsSource"></div>
         </div>
 
-        <!-- Up Next Minimal Queue -->
+        <!-- Full Play Queue inside Immersive Sheet -->
         <div class="sheet-queue" id="sheetQueuePane" style="display:none;">
           <div class="sq-head">
-            <span>接下来播放</span>
-            <span id="npQueueCount">0 首</span>
+            <div class="sq-head-left">
+              <button class="queue-mode-pill" id="sqPlayModeBtn" type="button" title="点击切换播放模式" aria-label="切换播放模式">
+                <span class="qmp-icon" id="sqPlayModeIcon" aria-hidden="true"></span>
+                <span id="sqPlayModeLabel">列表循环</span>
+                <em id="npQueueCount">0 首</em>
+              </button>
+              <span class="sq-source-label" id="npQueueSource"></span>
+            </div>
+            <div class="sq-head-actions">
+              <button class="tiny-pill-btn" id="sqSavePlaylistBtn" type="button" title="将当前播放队列另存为自建歌单">另存为歌单</button>
+              <button class="tiny-pill-btn danger-pill" id="sqClearQueueBtn" type="button" title="清空当前播放队列">清空队列</button>
+            </div>
           </div>
           <div class="sq-list" id="npQueueList"></div>
         </div>
@@ -458,6 +482,33 @@
       </div>
     </div>
   </section>
+
+  <!-- Slide-Over Full Play Queue Drawer -->
+  <div class="queue-drawer-backdrop" id="queueDrawerBackdrop" style="display:none;" aria-hidden="true">
+    <aside class="queue-drawer" id="queueDrawer" role="dialog" aria-modal="true" aria-labelledby="queueDrawerTitle">
+      <div class="qd-head">
+        <div class="qd-title-group">
+          <h3 id="queueDrawerTitle">播放队列</h3>
+          <span class="qd-source-badge" id="qdSourceLabel">暂无来源</span>
+        </div>
+        <button class="tiny-icon-btn" id="closeQueueDrawerBtn" title="关闭播放队列 (Esc)" aria-label="关闭播放队列">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="qd-toolbar">
+        <button class="queue-mode-pill" id="qdPlayModeBtn" type="button" title="点击切换播放模式" aria-label="切换播放模式">
+          <span class="qmp-icon" id="qdPlayModeIcon" aria-hidden="true"></span>
+          <span id="qdPlayModeLabel">列表循环</span>
+          <em id="qdQueueCount">0 首</em>
+        </button>
+        <div class="qd-actions">
+          <button class="tiny-pill-btn" id="qdSavePlaylistBtn" type="button" title="将当前播放队列另存为自建歌单">另存为歌单</button>
+          <button class="tiny-pill-btn danger-pill" id="qdClearQueueBtn" type="button" title="清空当前播放队列">清空队列</button>
+        </div>
+      </div>
+      <div class="qd-list" id="qdQueueList"></div>
+    </aside>
+  </div>
 
   <!-- Modal: Import Bilibili Link -->
   <div class="modal-backdrop" id="importModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
@@ -501,33 +552,28 @@
     </div>
   </div>
 
-  <!-- Modal: Audio Quality & Hi-Res Cookie Settings -->
+  <!-- Modal: Application Settings -->
   <div class="modal-backdrop" id="settingsModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h3 id="settingsModalTitle">音质与无损设置</h3>
+        <h3 id="settingsModalTitle">设置</h3>
         <button class="tiny-icon-btn" id="closeSettingsModalBtn" title="关闭" aria-label="关闭设置窗口">
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body settings-body">
-        <div class="setting-block">
-          <div class="sb-title">原盘直通输出（无重采样）</div>
-          <div class="sb-desc">默认不经过 Web Audio 重采样，音频流直接送入系统声卡，保留通透的原盘动态。仅在沉浸页开启「声波频谱」或「音量均衡」时按需挂载处理链路。</div>
-        </div>
-        <div class="setting-block">
-          <div class="sb-title">解锁 B 站大会员 Hi-Res 无损 FLAC（可选）</div>
-          <div class="sb-desc">未登录时 B 站最高下发 192kbps AAC；如拥有 B 站大会员，可在浏览器开发者工具复制 <code>SESSDATA</code> 填入下方（桌面端经 Windows DPAPI 加密存本地，旧版 Python 模式存本地 <code>data/library.json</code>，绝不上传），即可直接获取 Hi-Res FLAC / 杜比音轨。</div>
-          <input type="password" id="sessdataInput" class="full-input" placeholder="粘贴 SESSDATA（留空则使用免登录 192k 高音质）" aria-label="输入 B 站 SESSDATA" />
-        </div>
-        <div class="setting-block">
-          <div class="sb-title">外部 <code>yt-dlp.exe</code> 路径（可选）</div>
-          <div class="sb-desc" id="ytDlpStatusHint">配置本机 <code>yt-dlp.exe</code> 可执行文件路径后，可解析 YouTube 等非 B 站外部链接（出于安全限制仅支持 <code>.exe</code>，留空表示未启用）。</div>
-          <input type="text" id="ytDlpPathInput" class="full-input" placeholder="例如：C:\Tools\yt-dlp.exe（留空禁用）" aria-label="外部 yt-dlp.exe 路径" autocomplete="off" />
+        <div class="setting-block row-between">
+          <div class="setting-copy">
+            <div class="sb-title">B 站账号</div>
+            <div class="sb-desc" id="settingsAccountStatus">未登录</div>
+          </div>
+          <div class="setting-actions-inline">
+            <button class="pill-action glass pill-sm" id="settingsManageLoginBtn" type="button">管理登录</button>
+          </div>
         </div>
         <div class="setting-block row-between">
           <div class="setting-copy">
-            <div class="sb-title">离线缓存空间</div>
+            <div class="sb-title">离线缓存</div>
             <div class="sb-desc" id="settingsCacheDesc">当前已缓存 0 首（0 MB）</div>
           </div>
           <div class="setting-actions-inline">
@@ -538,7 +584,7 @@
               <option value="1024">上限 1 GB</option>
               <option value="-1">不限制</option>
             </select>
-            <button class="pill-action glass pill-sm" id="settingsClearCacheBtn">清理</button>
+            <button class="pill-action glass pill-sm" id="settingsClearCacheBtn" type="button">清理</button>
           </div>
         </div>
         <div class="setting-block row-between" id="desktopTraySettingBlock" style="display:none;">
@@ -561,9 +607,17 @@
             <span class="toggle-slider" aria-hidden="true"></span>
           </label>
         </div>
+        <details class="settings-advanced-details" id="settingsAdvancedDetails">
+          <summary>高级选项</summary>
+          <div class="settings-advanced-body">
+            <div class="sb-title">外部 <code>yt-dlp.exe</code> 路径（可选）</div>
+            <div class="sb-desc" id="ytDlpStatusHint">配置本机 <code>yt-dlp.exe</code> 可执行文件路径后，可解析 YouTube 等非 B 站外部链接（出于安全限制仅支持 <code>.exe</code>，留空表示未启用）。</div>
+            <input type="text" id="ytDlpPathInput" class="full-input" placeholder="例如：C:\Tools\yt-dlp.exe（留空禁用）" aria-label="外部 yt-dlp.exe 路径" autocomplete="off" />
+          </div>
+        </details>
         <div class="modal-footer">
-          <button class="pill-action glass" id="cancelSettingsBtn">取消</button>
-          <button class="pill-action primary" id="saveSettingsBtn">保存设置</button>
+          <button class="pill-action glass" id="cancelSettingsBtn" type="button">取消</button>
+          <button class="pill-action primary" id="saveSettingsBtn" type="button">保存设置</button>
         </div>
       </div>
     </div>
@@ -743,6 +797,23 @@
           <p class="sb-desc">跨平台 B 站液态玻璃音乐播放器（共享 Rust 核心 + Windows Tauri v2 + Android 原生客户端）</p>
         </div>
 
+        <div class="setting-block about-update-block" id="aboutUpdateBlock" style="display:none;">
+          <div class="about-update-row">
+            <div class="setting-copy">
+              <div class="sb-title">应用更新</div>
+              <div class="sb-desc" id="aboutUpdateStatusText">检查 GitHub Releases 最新正式版本</div>
+            </div>
+            <button class="pill-action glass pill-sm" id="checkUpdateBtn" type="button">检查更新</button>
+          </div>
+          <div class="about-update-toggle-row">
+            <span class="sb-desc">启动时自动检查更新</span>
+            <label class="toggle-switch" title="切换启动时自动检查更新">
+              <input type="checkbox" id="autoCheckUpdateToggle" checked aria-label="启动时自动检查更新" />
+              <span class="toggle-slider" aria-hidden="true"></span>
+            </label>
+          </div>
+        </div>
+
         <div class="setting-block">
           <div class="sb-title">当前维护者（v2.x 跨平台重构）</div>
           <div class="sb-desc">维护者：<strong>Dongyurocket</strong>。使用 v2.x Windows 或 Android 版本遇到问题与功能建议，请统一前往 GitHub Issues 反馈。</div>
@@ -788,6 +859,44 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.</pre>
           </details>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Application Update (Desktop Tauri Only) -->
+  <div class="modal-backdrop" id="updateModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+    <div class="modal-card update-modal-card">
+      <div class="modal-head">
+        <h3 id="updateModalTitle">发现新版本</h3>
+        <button class="tiny-icon-btn" id="closeUpdateModalBtn" title="关闭" aria-label="关闭更新窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="modal-body update-modal-body">
+        <div class="update-version-header">
+          <div class="update-version-line" id="updateVersionLine">v2.1.0 → v2.2.0</div>
+          <div class="update-meta-line" id="updateMetaLine"></div>
+        </div>
+        <div class="update-notes-box">
+          <pre class="update-notes-pre" id="updateReleaseNotes"></pre>
+        </div>
+        <div class="update-progress-wrap" id="updateProgressWrap" style="display:none;">
+          <div class="update-progress-text" id="updateProgressText">准备下载更新包…</div>
+          <div class="update-progress-track">
+            <div class="update-progress-fill" id="updateProgressBarFill" style="width:0%;"></div>
+          </div>
+        </div>
+        <div class="update-ready-hint" id="updateReadyHint" style="display:none;"></div>
+        <div class="update-modal-footer">
+          <div class="update-footer-links">
+            <button class="link-btn" id="updateIgnoreBtn" type="button">忽略此版本</button>
+            <button class="link-btn" id="updateBrowserDownloadBtn" type="button">浏览器下载 ↗</button>
+          </div>
+          <div class="update-footer-actions">
+            <button class="pill-action glass pill-sm" id="updateLaterBtn" type="button">稍后提醒</button>
+            <button class="pill-action primary pill-sm" id="updateActionBtn" type="button">立即更新</button>
+          </div>
         </div>
       </div>
     </div>

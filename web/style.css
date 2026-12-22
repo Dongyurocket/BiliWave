@@ -2343,16 +2343,17 @@ body.page-hidden .skeleton-box::after {
   .app-shell { grid-template-columns: 194px 1fr; }
   .floating-dock { left: 194px; padding: 0 10px; bottom: 12px; }
   .dock-inner {
-    grid-template-columns: minmax(126px, 168px) minmax(218px, 1fr) auto;
+    grid-template-columns: minmax(118px, 156px) minmax(208px, 1fr) auto;
     padding: 0 10px;
     gap: 6px;
   }
   .hires-btn span { display: none; }
   .hires-btn { padding: 0 7px; }
-  .qn-trigger { max-width: 82px; overflow: hidden; text-overflow: ellipsis; }
-  .lufs-trigger { max-width: 70px; overflow: hidden; text-overflow: ellipsis; padding: 0 7px; }
-  .vol-slider { width: 46px; }
+  .qn-trigger { max-width: 78px; overflow: hidden; text-overflow: ellipsis; }
+  .lufs-trigger { max-width: 66px; overflow: hidden; text-overflow: ellipsis; padding: 0 7px; }
+  .vol-slider { width: 42px; }
   .quality-chip { font-size: 9px; padding: 1px 4px; }
+  .queue-drawer { width: min(360px, 92vw); }
 }
 
 @media (max-height: 700px) {
@@ -2559,4 +2560,462 @@ button:disabled {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+/* ================= Batch P4: Settings Simplification, 4-Mode Queue & Slide-Over Drawer ================= */
+
+/* Sidebar currently playing playlist highlight */
+.nav-btn.is-playing-source {
+  color: #fff;
+  background: rgba(250, 45, 72, 0.14);
+}
+.nav-btn.is-playing-source svg {
+  color: var(--accent);
+  opacity: 1;
+}
+.pl-playing-pill {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(250, 45, 72, 0.24);
+  color: #ff7a8d;
+  border: 1px solid rgba(250, 45, 72, 0.36);
+  line-height: 1.4;
+}
+
+/* Playlist header default play mode selector */
+.pl-mode-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 6px 0 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.pl-mode-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.pl-mode-select {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(20, 20, 28, 0.85);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* Settings Modal collapsible Advanced Options */
+.settings-advanced-details {
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.032);
+  padding: 10px 12px;
+}
+.settings-advanced-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.settings-advanced-details summary::-webkit-details-marker {
+  display: none;
+}
+.settings-advanced-details summary::after {
+  content: "▸";
+  font-size: 12px;
+  color: var(--text-3);
+  transition: transform 0.18s ease;
+}
+.settings-advanced-details[open] summary::after {
+  transform: rotate(90deg);
+}
+.settings-advanced-details[open] summary {
+  color: var(--text-1);
+}
+.settings-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+/* Queue Mode Pill & Action Pills (shared by Drawer and Immersive Sheet) */
+.queue-mode-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-1);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.queue-mode-pill:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.26);
+}
+.queue-mode-pill.is-special {
+  border-color: rgba(250, 45, 72, 0.45);
+  background: rgba(250, 45, 72, 0.16);
+}
+.queue-mode-pill .qmp-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+.queue-mode-pill .qmp-icon svg {
+  width: 15px;
+  height: 15px;
+}
+.queue-mode-pill em {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-3);
+  padding-left: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pill-btn.danger-pill:hover {
+  background: rgba(255, 105, 122, 0.22);
+  border-color: rgba(255, 105, 122, 0.45);
+  color: #ff8594;
+}
+
+/* Upgraded Immersive Sheet Queue Header & Rows */
+.sq-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.sq-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.sq-source-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-3);
+  max-width: 180px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sq-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sq-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.sq-item:hover { background: rgba(255, 255, 255, 0.08); }
+.sq-item.playing {
+  background: rgba(250, 45, 72, 0.16);
+}
+.sq-item.playing .sq-t {
+  color: #ff6b81;
+  font-weight: 600;
+}
+.sq-idx {
+  width: 22px;
+  flex-shrink: 0;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.sq-dur {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.sq-remove-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 15px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.sq-item:hover .sq-remove-btn,
+.sq-item:focus-within .sq-remove-btn {
+  opacity: 1;
+}
+.sq-remove-btn:hover {
+  background: rgba(255, 105, 122, 0.18);
+  color: #ff7a8d;
+}
+
+/* Slide-Over Full Play Queue Drawer */
+.queue-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  justify-content: flex-end;
+}
+.queue-drawer {
+  width: min(400px, 90vw);
+  height: 100%;
+  background: rgba(18, 18, 25, 0.94);
+  backdrop-filter: blur(32px) saturate(180%);
+  -webkit-backdrop-filter: blur(32px) saturate(180%);
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: -20px 0 56px rgba(0, 0, 0, 0.58);
+  display: flex;
+  flex-direction: column;
+  padding: 18px 16px 20px;
+  gap: 12px;
+  animation: drawerSlideIn 0.24s var(--spring);
+}
+@keyframes drawerSlideIn {
+  from { transform: translateX(28px); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
+.qd-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+  flex-shrink: 0;
+}
+.qd-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.qd-title-group h3 {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.qd-source-badge {
+  font-size: 11.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.qd-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.qd-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.qd-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 2px;
+}
+.queue-empty-tip {
+  margin: auto 8px;
+  padding: 20px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.queue-empty-tip p {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+@media (max-height: 700px) {
+  .queue-drawer { padding: 12px 14px 14px; gap: 9px; }
+  .pl-mode-select-wrap { height: 32px; }
+}
+
+/* ================= Batch U3: Desktop Application Updater UI ================= */
+.about-update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(250, 45, 72, 0.85);
+  flex-shrink: 0;
+}
+.about-update-block {
+  gap: 10px;
+}
+.about-update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.about-update-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+}
+
+.update-modal-card {
+  max-width: 500px;
+}
+.update-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.update-version-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.update-version-line {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-1);
+  letter-spacing: -0.015em;
+}
+.update-meta-line {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.update-notes-box {
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  padding: 10px 12px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.update-notes-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--text-2);
+}
+.update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.update-progress-text {
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.update-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #fa2d48, #2ec5ff);
+  transition: width 0.16s ease;
+}
+.update-ready-hint {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(48, 209, 88, 0.12);
+  border: 1px solid rgba(48, 209, 88, 0.28);
+  color: #a6f0b8;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.update-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 2px;
+}
+.update-footer-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.update-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }

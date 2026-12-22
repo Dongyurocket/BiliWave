@@ -778,6 +778,8 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -803,6 +805,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_biliwave_ffi_fn_constructor_biliwavefficore_new(`dataDir`: RustBuffer.ByValue,`cacheDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_check_update_json(`ptr`: Pointer,`currentVersion`: RustBuffer.ByValue,`target`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_clean_track_names(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_clear_cache_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -977,6 +981,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_biliwave_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_check_update_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_clean_track_names(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_clear_cache_json(
@@ -1058,6 +1064,9 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_check_update_json() != 8556.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_clean_track_names() != 61178.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1148,7 +1157,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_split_chapters_json() != 62637.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_update_playlist_json() != 23551.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_update_playlist_json() != 47991.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_constructor_biliwavefficore_new() != 51102.toShort()) {
@@ -1518,6 +1527,13 @@ private class JavaLangRefCleanable(
 public interface BiliWaveFfiCoreInterface {
     
     /**
+     * Checks GitHub Releases for a newer BiliWave version matching `target`
+     * (`"android_arm64"`, `"windows_installed"`, or `"windows_portable"`).
+     * Returns camelCase `UpdateCheckResult` JSON.
+     */
+    fun `checkUpdateJson`(`currentVersion`: kotlin.String, `target`: kotlin.String): kotlin.String
+    
+    /**
      * Runs `smart_clean_meta` across all library tracks and returns the number of cleaned tracks.
      */
     fun `cleanTrackNames`(): kotlin.UInt
@@ -1683,7 +1699,16 @@ public interface BiliWaveFfiCoreInterface {
     fun `splitChaptersJson`(`trackId`: kotlin.String): kotlin.String
     
     /**
-     * Updates a playlist's name and/or replaces its ordered track ID list.
+     * Updates a playlist's name, ordered track ID list, and/or optional `defaultPlayMode`.
+     *
+     * Preserves the exact UniFFI signature `(playlist_id, name, track_ids_json)` for Android
+     * Kotlin binding compatibility. `track_ids_json` accepts EITHER:
+     * - A legacy JSON array of track IDs: `["tr_1", "tr_2"]`; OR
+     * - A JSON patch object: `{ "name"?: string, "trackIds"?: string[], "addTrackId"?: string,
+     * "removeTrackId"?: string, "defaultPlayMode"?: "list_loop"|"shuffle"|"single"|"order_once"|"sequence"|"follow_global"|""|null }`.
+     * Explicit `name` argument takes precedence over `"name"` inside the JSON object.
+     * Passing `""`, `"follow_global"`, or explicit `null` for `defaultPlayMode` removes the key
+     * from `Playlist.extra` (follow global); invalid values fail atomically without mutating state.
      */
     fun `updatePlaylistJson`(`playlistId`: kotlin.String, `name`: kotlin.String?, `trackIdsJson`: kotlin.String?): kotlin.String
     
@@ -1783,6 +1808,24 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
             UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_clone_biliwavefficore(pointer!!, status)
         }
     }
+
+    
+    /**
+     * Checks GitHub Releases for a newer BiliWave version matching `target`
+     * (`"android_arm64"`, `"windows_installed"`, or `"windows_portable"`).
+     * Returns camelCase `UpdateCheckResult` JSON.
+     */
+    @Throws(FfiException::class)override fun `checkUpdateJson`(`currentVersion`: kotlin.String, `target`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_check_update_json(
+        it, FfiConverterString.lower(`currentVersion`),FfiConverterString.lower(`target`),_status)
+}
+    }
+    )
+    }
+    
 
     
     /**
@@ -2278,7 +2321,16 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Updates a playlist's name and/or replaces its ordered track ID list.
+     * Updates a playlist's name, ordered track ID list, and/or optional `defaultPlayMode`.
+     *
+     * Preserves the exact UniFFI signature `(playlist_id, name, track_ids_json)` for Android
+     * Kotlin binding compatibility. `track_ids_json` accepts EITHER:
+     * - A legacy JSON array of track IDs: `["tr_1", "tr_2"]`; OR
+     * - A JSON patch object: `{ "name"?: string, "trackIds"?: string[], "addTrackId"?: string,
+     * "removeTrackId"?: string, "defaultPlayMode"?: "list_loop"|"shuffle"|"single"|"order_once"|"sequence"|"follow_global"|""|null }`.
+     * Explicit `name` argument takes precedence over `"name"` inside the JSON object.
+     * Passing `""`, `"follow_global"`, or explicit `null` for `defaultPlayMode` removes the key
+     * from `Playlist.extra` (follow global); invalid values fail atomically without mutating state.
      */
     @Throws(FfiException::class)override fun `updatePlaylistJson`(`playlistId`: kotlin.String, `name`: kotlin.String?, `trackIdsJson`: kotlin.String?): kotlin.String {
             return FfiConverterString.lift(

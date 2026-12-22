@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoFixHigh
@@ -31,7 +32,11 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.LibraryAdd
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -40,6 +45,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -74,9 +80,14 @@ fun LibraryScreen(
     state: BiliWaveUiState,
     currentTrackId: String?,
     onPlayTrack: (TrackItem) -> Unit,
+    onPlayAllVisible: () -> Unit,
+    onShuffleAllVisible: () -> Unit,
+    onPlayNext: (TrackItem) -> Unit,
+    onAppendToQueue: (TrackItem) -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
     onDeleteTrack: (TrackItem) -> Unit,
     onAddTrackToPlaylist: (playlistId: String, trackId: String) -> Unit,
+    onCreatePlaylistAndAddTrack: (name: String, trackId: String) -> Unit,
     onCleanNames: () -> Unit,
     onToggleFavoritesOnly: () -> Unit,
     onToggleCachedOnly: () -> Unit,
@@ -102,6 +113,7 @@ fun LibraryScreen(
     }
 
     var trackPendingDelete by remember { mutableStateOf<TrackItem?>(null) }
+    var trackPendingAddPlaylist by remember { mutableStateOf<TrackItem?>(null) }
 
     val localAudioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -201,6 +213,32 @@ fun LibraryScreen(
             }
         }
 
+        if (visibleTracks.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilledTonalButton(
+                    onClick = onPlayAllVisible,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("播放全部 (${visibleTracks.size})")
+                }
+                OutlinedButton(
+                    onClick = onShuffleAllVisible,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("随机播放")
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(10.dp))
 
         if (visibleTracks.isEmpty()) {
@@ -238,11 +276,12 @@ fun LibraryScreen(
                         track = track,
                         isPlayingCurrent = track.id == currentTrackId,
                         isCached = isCached,
-                        playlists = state.playlists,
                         onPlay = { onPlayTrack(track) },
                         onToggleFavorite = { onToggleFavorite(track) },
+                        onPlayNext = { onPlayNext(track) },
+                        onAppendToQueue = { onAppendToQueue(track) },
+                        onRequestAddToPlaylist = { trackPendingAddPlaylist = track },
                         onRequestDelete = { trackPendingDelete = track },
-                        onAddToPlaylist = { plId -> onAddTrackToPlaylist(plId, track.id) },
                     )
                 }
             }
@@ -256,6 +295,22 @@ fun LibraryScreen(
             onInputChange = onUpdateImportInput,
             onResolve = onResolveImportUrl,
             onImport = onConfirmImport,
+        )
+    }
+
+    trackPendingAddPlaylist?.let { targetTrack ->
+        AddTrackToPlaylistDialog(
+            track = targetTrack,
+            playlists = state.playlists,
+            onDismiss = { trackPendingAddPlaylist = null },
+            onSelectPlaylist = { plId ->
+                onAddTrackToPlaylist(plId, targetTrack.id)
+                trackPendingAddPlaylist = null
+            },
+            onCreatePlaylistAndAdd = { name ->
+                onCreatePlaylistAndAddTrack(name, targetTrack.id)
+                trackPendingAddPlaylist = null
+            },
         )
     }
 
@@ -294,15 +349,16 @@ private fun TrackRowCard(
     track: TrackItem,
     isPlayingCurrent: Boolean,
     isCached: Boolean,
-    playlists: List<PlaylistItem>,
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAppendToQueue: () -> Unit,
+    onRequestAddToPlaylist: () -> Unit,
     onRequestDelete: () -> Unit,
-    onAddToPlaylist: (String) -> Unit,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
-    var showPlaylistMenu by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
 
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
@@ -313,7 +369,7 @@ private fun TrackRowCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ArtworkThumb(
@@ -362,45 +418,178 @@ private fun TrackRowCard(
             IconButton(onClick = onToggleFavorite) {
                 Icon(
                     imageVector = if (track.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                    contentDescription = "收藏",
+                    contentDescription = if (track.favorite) "取消收藏" else "收藏",
                     tint = if (track.favorite) palette.accentPink else colorScheme.onSurfaceVariant,
                 )
             }
             Box {
-                IconButton(onClick = { showPlaylistMenu = true }) {
+                IconButton(onClick = { showMoreMenu = true }) {
                     Icon(
-                        Icons.AutoMirrored.Rounded.PlaylistAdd,
-                        contentDescription = "加入歌单",
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "更多操作",
                         tint = colorScheme.onSurfaceVariant,
                     )
                 }
                 DropdownMenu(
-                    expanded = showPlaylistMenu,
-                    onDismissRequest = { showPlaylistMenu = false },
+                    expanded = showMoreMenu,
+                    onDismissRequest = { showMoreMenu = false },
                 ) {
-                    if (playlists.isEmpty()) {
-                        DropdownMenuItem(
-                            text = { Text("暂无歌单，请先在歌单页创建") },
-                            onClick = { showPlaylistMenu = false },
-                        )
-                    } else {
-                        playlists.forEach { pl ->
-                            DropdownMenuItem(
-                                text = { Text("加入「${pl.name}」") },
-                                onClick = {
-                                    showPlaylistMenu = false
-                                    onAddToPlaylist(pl.id)
-                                },
+                    DropdownMenuItem(
+                        text = { Text("下一首播放") },
+                        leadingIcon = {
+                            Icon(Icons.AutoMirrored.Rounded.PlaylistPlay, contentDescription = null)
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onPlayNext()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("加入播放队列") },
+                        leadingIcon = {
+                            Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null)
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onAppendToQueue()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("加入歌单…") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.LibraryAdd, contentDescription = null)
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onRequestAddToPlaylist()
+                        },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("从曲库删除", color = colorScheme.error) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = colorScheme.error,
                             )
-                        }
-                    }
+                        },
+                        onClick = {
+                            showMoreMenu = false
+                            onRequestDelete()
+                        },
+                    )
                 }
-            }
-            IconButton(onClick = onRequestDelete) {
-                Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = palette.textMuted)
             }
         }
     }
+}
+
+@Composable
+private fun AddTrackToPlaylistDialog(
+    track: TrackItem,
+    playlists: List<PlaylistItem>,
+    onDismiss: () -> Unit,
+    onSelectPlaylist: (String) -> Unit,
+    onCreatePlaylistAndAdd: (String) -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val palette = BiliWaveTheme.colors
+    var newName by rememberSaveable(track.id) { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("加入歌单") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = track.title,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (playlists.isNotEmpty()) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 200.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(
+                            items = playlists,
+                            key = { it.id },
+                        ) { pl ->
+                            val alreadyIn = pl.trackIds.contains(track.id)
+                            GlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                cornerRadius = 12.dp,
+                                onClick = { onSelectPlaylist(pl.id) },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = pl.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (alreadyIn) "已在歌单" else "${pl.trackIds.size} 首",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (alreadyIn) palette.accentCyan else colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "暂无歌单，可在下方直接新建并加入",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        label = { Text("新建歌单并加入") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            val clean = newName.trim()
+                            if (clean.isNotEmpty()) {
+                                onCreatePlaylistAndAdd(clean)
+                            }
+                        },
+                        enabled = newName.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Text("创建")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+    )
 }
 
 @Composable

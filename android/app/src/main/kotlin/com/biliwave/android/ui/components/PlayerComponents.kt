@@ -27,9 +27,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.TrendingFlat
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -51,11 +54,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -65,6 +71,8 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -108,6 +116,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
+fun playModeIcon(mode: PlayMode): ImageVector = when (mode) {
+    PlayMode.LIST_LOOP -> Icons.Rounded.Repeat
+    PlayMode.SHUFFLE -> Icons.Rounded.Shuffle
+    PlayMode.REPEAT_ONE -> Icons.Rounded.RepeatOne
+    PlayMode.ORDER_ONCE -> Icons.AutoMirrored.Rounded.TrendingFlat
+}
+
 @Composable
 fun MiniPlayerBar(
     playback: PlaybackUiState,
@@ -115,6 +130,7 @@ fun MiniPlayerBar(
     onExpand: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSkipNext: () -> Unit,
+    onOpenQueue: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val track = playback.currentTrack ?: return
@@ -131,7 +147,7 @@ fun MiniPlayerBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ArtworkThumb(
@@ -140,7 +156,7 @@ fun MiniPlayerBar(
                     cornerRadiusDp = 12,
                     contentDescription = track.title,
                 )
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = track.title,
@@ -161,7 +177,10 @@ fun MiniPlayerBar(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                IconButton(onClick = onTogglePlayPause) {
+                IconButton(
+                    onClick = onTogglePlayPause,
+                    modifier = Modifier.size(44.dp),
+                ) {
                     if (playback.isBuffering) {
                         CircularProgressIndicator(
                             strokeWidth = 2.dp,
@@ -176,10 +195,23 @@ fun MiniPlayerBar(
                         )
                     }
                 }
-                IconButton(onClick = onSkipNext) {
+                IconButton(
+                    onClick = onSkipNext,
+                    modifier = Modifier.size(44.dp),
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.SkipNext,
                         contentDescription = "下一首",
+                        tint = colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(
+                    onClick = onOpenQueue,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                        contentDescription = "播放队列",
                         tint = colorScheme.onSurfaceVariant,
                     )
                 }
@@ -222,8 +254,7 @@ fun FullNowPlayingSheet(
     onSeekTo: (Long) -> Unit,
     onCyclePlayMode: () -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
-    onSelectQueueIndex: (Int) -> Unit,
-    onRemoveQueueIndex: (Int) -> Unit,
+    onOpenQueue: () -> Unit,
     onSetPlaybackSpeed: (Float) -> Unit,
     onSetSleepTimer: (SleepTimerOption) -> Unit,
     onAdjustLyricOffset: (Double) -> Unit,
@@ -238,7 +269,6 @@ fun FullNowPlayingSheet(
     val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
 
-    var showQueueDialog by remember { mutableStateOf(false) }
     var showLyricsDialog by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
     var showSleepMenu by remember { mutableStateOf(false) }
@@ -247,7 +277,6 @@ fun FullNowPlayingSheet(
     // A-07: Intercept system back button / swipe-back so fullscreen player collapses cleanly.
     BackHandler(enabled = true) {
         when {
-            showQueueDialog -> showQueueDialog = false
             showLyricsDialog -> showLyricsDialog = false
             else -> onDismiss()
         }
@@ -549,15 +578,28 @@ fun FullNowPlayingSheet(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onCyclePlayMode) {
+                val playModeTint = when (playback.playMode) {
+                    PlayMode.LIST_LOOP -> palette.accentCyan
+                    PlayMode.SHUFFLE -> palette.accentPink
+                    PlayMode.REPEAT_ONE -> palette.accentCyan
+                    PlayMode.ORDER_ONCE -> colorScheme.onSurfaceVariant
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onCyclePlayMode)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                ) {
                     Icon(
-                        imageVector = when (playback.playMode) {
-                            PlayMode.SEQUENCE -> Icons.Rounded.Repeat
-                            PlayMode.REPEAT_ONE -> Icons.Rounded.RepeatOne
-                            PlayMode.SHUFFLE -> Icons.Rounded.Shuffle
-                        },
+                        imageVector = playModeIcon(playback.playMode),
                         contentDescription = playback.playMode.labelZh,
-                        tint = palette.accentCyan,
+                        tint = playModeTint,
+                    )
+                    Text(
+                        text = playback.playMode.labelZh,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = playModeTint,
                     )
                 }
                 IconButton(onClick = onSkipPrevious) {
@@ -599,8 +641,8 @@ fun FullNowPlayingSheet(
                         modifier = Modifier.size(34.dp),
                     )
                 }
-                // Queue Sheet Trigger (DEC-06)
-                IconButton(onClick = { showQueueDialog = true }) {
+                // Queue Sheet Trigger (shared ModalBottomSheet)
+                IconButton(onClick = onOpenQueue) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
                         contentDescription = "播放队列",
@@ -609,18 +651,6 @@ fun FullNowPlayingSheet(
                 }
             }
         }
-    }
-
-    if (showQueueDialog) {
-        PlaybackQueueDialog(
-            playback = playback,
-            onDismiss = { showQueueDialog = false },
-            onSelectIndex = { idx ->
-                onSelectQueueIndex(idx)
-                showQueueDialog = false
-            },
-            onRemoveIndex = onRemoveQueueIndex,
-        )
     }
 
     if (showLyricsDialog) {
@@ -793,27 +823,151 @@ private fun PlaybackProgressSection(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlaybackQueueDialog(
+fun PlaybackQueueBottomSheet(
     playback: PlaybackUiState,
     onDismiss: () -> Unit,
+    onCyclePlayMode: () -> Unit,
     onSelectIndex: (Int) -> Unit,
     onRemoveIndex: (Int) -> Unit,
+    onClearQueue: () -> Unit,
+    onSaveAsPlaylist: (String) -> Unit,
 ) {
     val items = playback.queue.items
+    val source = playback.queue.source
     val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val listState = rememberLazyListState()
+
+    var showSavePlaylistDialog by rememberSaveable { mutableStateOf(false) }
+    var savePlaylistName by rememberSaveable { mutableStateOf("") }
+    var showClearConfirmDialog by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val cur = playback.queue.currentIndex
+        if (cur in items.indices) {
+            listState.scrollToItem((cur - 1).coerceAtLeast(0))
+        }
+    }
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text("当前播放队列（${items.size} 首 · ${playback.playMode.labelZh}）") },
-        text = {
+        sheetState = sheetState,
+        containerColor = colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+        ) {
+            // Sheet header: clickable PlayMode pill + QueueSource subtitle + Save/Clear actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    val modeTint = when (playback.playMode) {
+                        PlayMode.LIST_LOOP -> palette.accentCyan
+                        PlayMode.SHUFFLE -> palette.accentPink
+                        PlayMode.REPEAT_ONE -> palette.accentCyan
+                        PlayMode.ORDER_ONCE -> colorScheme.onSurfaceVariant
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.subtleItemFill,
+                        onClick = onCyclePlayMode,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = playModeIcon(playback.playMode),
+                                contentDescription = playback.playMode.labelZh,
+                                tint = modeTint,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "${playback.playMode.labelZh} (${items.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colorScheme.onSurface,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = source.displayOrigin(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    TextButton(
+                        onClick = {
+                            savePlaylistName = source.label.removePrefix("歌单：").takeIf { it.isNotBlank() } ?: ""
+                            showSavePlaylistDialog = true
+                        },
+                        enabled = items.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("另存为歌单")
+                    }
+                    IconButton(
+                        onClick = { showClearConfirmDialog = true },
+                        enabled = items.isNotEmpty(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteSweep,
+                            contentDescription = "清空队列",
+                            tint = if (items.isNotEmpty()) colorScheme.onSurfaceVariant else palette.textMuted,
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            HorizontalDivider(color = palette.subtleItemFill)
+            Spacer(modifier = Modifier.height(8.dp))
+
             if (items.isEmpty()) {
-                Text("当前队列为空", color = palette.textMuted)
-            } else {
-                LazyColumn(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 360.dp),
+                        .padding(vertical = 36.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "当前播放队列为空，可在曲库或歌单中选择曲目播放或插队",
+                        color = palette.textMuted,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     itemsIndexed(
@@ -833,20 +987,39 @@ private fun PlaybackQueueDialog(
                         ) {
                             ArtworkThumb(
                                 coverUrl = item.cover,
-                                sizeDp = 36,
+                                sizeDp = 38,
                                 cornerRadiusDp = 8,
                                 contentDescription = item.title,
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.title,
-                                    color = if (isCurrent) palette.accentPink else colorScheme.onSurface,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = item.title,
+                                        color = if (isCurrent) palette.accentPink else colorScheme.onSurface,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (isCurrent) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = palette.accentPink.copy(alpha = 0.16f),
+                                        ) {
+                                            Text(
+                                                text = if (playback.isPlaying) "播放中" else "当前",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.accentPink,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = item.artist,
                                     color = colorScheme.onSurfaceVariant,
@@ -857,7 +1030,7 @@ private fun PlaybackQueueDialog(
                             }
                             IconButton(
                                 onClick = { onRemoveIndex(index) },
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(36.dp),
                             ) {
                                 Icon(
                                     Icons.Rounded.Close,
@@ -870,11 +1043,72 @@ private fun PlaybackQueueDialog(
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
-        },
-    )
+        }
+    }
+
+    if (showSavePlaylistDialog) {
+        AlertDialog(
+            onDismissRequest = { showSavePlaylistDialog = false },
+            title = { Text("另存当前队列为歌单") },
+            text = {
+                OutlinedTextField(
+                    value = savePlaylistName,
+                    onValueChange = { savePlaylistName = it },
+                    label = { Text("新歌单名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = savePlaylistName.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onSaveAsPlaylist(trimmed)
+                            showSavePlaylistDialog = false
+                            savePlaylistName = ""
+                        }
+                    },
+                    enabled = savePlaylistName.isNotBlank(),
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSavePlaylistDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    if (showClearConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirmDialog = false },
+            title = { Text("清空当前播放队列？") },
+            text = {
+                Text(
+                    text = "仅清空当前临时待播列表，不会删除曲库中的曲目或任何已保存的歌单。",
+                    color = colorScheme.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearConfirmDialog = false
+                        onClearQueue()
+                    },
+                ) {
+                    Text("确认清空")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirmDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
 }
 
 @Composable

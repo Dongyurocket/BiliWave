@@ -32,6 +32,8 @@ interface BiliWaveCoreGateway {
         playlistId: String,
         name: String? = null,
         trackIds: List<String>? = null,
+        defaultPlayMode: String? = null,
+        updateDefaultPlayMode: Boolean = false,
     ): PlaylistItem
     suspend fun deletePlaylist(playlistId: String)
 
@@ -66,4 +68,10 @@ interface BiliWaveCoreGateway {
     // Cross-platform sanitized library.json v1 export/import (ADR-002 & ADR-003)
     suspend fun exportSanitizedLibraryJson(): String
     suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot
+
+    // Application update check (GitHub Releases via biliwave-core::update)
+    suspend fun checkUpdate(
+        currentVersion: String,
+        target: String = "android_arm64",
+    ): UpdateCheckInfo
 }

@@ -2,11 +2,14 @@ package com.biliwave.android.playback
 
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.TrackItem
+import com.biliwave.android.ui.BiliWaveUiState
+import com.biliwave.android.ui.BiliWaveViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import kotlin.random.Random
 
@@ -19,24 +22,168 @@ class PlaybackQueueTest {
     )
 
     @Test
-    fun sequenceAndRepeatOneNavigationWorkCorrectly() {
-        val seq = PlaybackQueue(items = tracks, currentIndex = 0, playMode = PlayMode.SEQUENCE)
-        assertEquals(1, seq.nextIndex(isAutoAdvance = true))
-        assertEquals(2, seq.previousIndex())
+    fun fourModeCycleAndLegacySequenceCompatibilityWork() {
+        assertEquals(PlayMode.LIST_LOOP, PlayMode.fromWire("sequence"))
+        assertEquals(PlayMode.LIST_LOOP, PlayMode.fromWire("list_loop"))
+        assertEquals(PlayMode.LIST_LOOP, PlayMode.fromWire(null))
+        assertEquals(PlayMode.LIST_LOOP, PlayMode.fromWire("unknown_future_mode"))
+        assertEquals(PlayMode.SHUFFLE, PlayMode.fromWire("shuffle"))
+        assertEquals(PlayMode.REPEAT_ONE, PlayMode.fromWire("single"))
+        assertEquals(PlayMode.ORDER_ONCE, PlayMode.fromWire("order_once"))
 
-        val repeatOne = seq.copy(playMode = PlayMode.REPEAT_ONE)
-        assertEquals(0, repeatOne.nextIndex(isAutoAdvance = true))
-        assertEquals(1, repeatOne.nextIndex(isAutoAdvance = false))
+        // Cycle order: LIST_LOOP -> SHUFFLE -> REPEAT_ONE -> ORDER_ONCE -> LIST_LOOP
+        assertEquals(PlayMode.SHUFFLE, PlayMode.LIST_LOOP.next())
+        assertEquals(PlayMode.REPEAT_ONE, PlayMode.SHUFFLE.next())
+        assertEquals(PlayMode.ORDER_ONCE, PlayMode.REPEAT_ONE.next())
+        assertEquals(PlayMode.LIST_LOOP, PlayMode.ORDER_ONCE.next())
+
+        // Playlist defaultPlayMode wire normalization
+        assertEquals("list_loop", PlayMode.normalizePlaylistDefaultWire("sequence"))
+        assertEquals("order_once", PlayMode.normalizePlaylistDefaultWire("order_once"))
+        assertNull(PlayMode.normalizePlaylistDefaultWire(null))
+        assertNull(PlayMode.normalizePlaylistDefaultWire(""))
+        assertNull(PlayMode.normalizePlaylistDefaultWire("follow_global"))
+        try {
+            PlayMode.normalizePlaylistDefaultWire("bogus_mode")
+            fail("Expected IllegalArgumentException for invalid playlist defaultPlayMode")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
     }
 
     @Test
-    fun shuffleAvoidsImmediateRepeatWhenMultipleTracksExist() {
-        val shuffle = PlaybackQueue(items = tracks, currentIndex = 1, playMode = PlayMode.SHUFFLE)
-        val rng = Random(42)
-        repeat(20) {
-            val next = shuffle.nextIndex(isAutoAdvance = true, random = rng)
-            assertNotEquals(1, next)
+    fun listLoopRepeatOneAndOrderOnceNavigationWorkCorrectly() {
+        val loop = PlaybackQueue(items = tracks, currentIndex = 0, playMode = PlayMode.LIST_LOOP)
+        assertEquals(1, loop.nextIndex(isAutoAdvance = true))
+        assertEquals(2, loop.previousIndex())
+        assertEquals(0, loop.selectIndex(2).nextIndex(isAutoAdvance = true))
+
+        val repeatOne = loop.withPlayMode(PlayMode.REPEAT_ONE)
+        assertEquals(0, repeatOne.nextIndex(isAutoAdvance = true))
+        assertEquals(1, repeatOne.nextIndex(isAutoAdvance = false))
+
+        // ORDER_ONCE stops at the end instead of wrapping, and clamps at start for previousIndex
+        val orderOnce = loop.withPlayMode(PlayMode.ORDER_ONCE)
+        assertEquals(0, orderOnce.previousIndex())
+        assertEquals(1, orderOnce.nextIndex(isAutoAdvance = true))
+        val atEnd = orderOnce.selectIndex(2)
+        assertNull("ORDER_ONCE must return null at end on auto-advance", atEnd.nextIndex(isAutoAdvance = true))
+        assertNull("ORDER_ONCE must return null at end on manual next", atEnd.nextIndex(isAutoAdvance = false))
+        assertEquals(1, atEnd.previousIndex())
+    }
+
+    @Test
+    fun fisherYatesShuffleVisitsAllWithoutRepeatsPreservesHistoryAndReshufflesCleanly() {
+        val sixTracks = (1..6).map { i -> TrackItem(id = "t$i", title = "Track $i", duration = 180L) }
+        val rng = Random(12345)
+
+        val initial = PlaybackQueue(items = sixTracks, currentIndex = 2, playMode = PlayMode.LIST_LOOP)
+        val shuffled = initial.withPlayMode(PlayMode.SHUFFLE, random = rng)
+
+        // Anchors active track (t3) at index 0 and permutes all 6 tracks without duplicates
+        assertEquals(PlayMode.SHUFFLE, shuffled.playMode)
+        assertEquals(0, shuffled.currentIndex)
+        assertEquals("t3", shuffled.currentTrack?.id)
+        assertEquals(sixTracks.map { it.id }, shuffled.originalItems.map { it.id })
+        assertEquals(sixTracks.map { it.id }.toSet(), shuffled.items.map { it.id }.toSet())
+        assertEquals(6, shuffled.items.size)
+
+        // Walking forward through a full round visits every track exactly once
+        val round1Visited = mutableListOf(shuffled.currentTrack!!.id)
+        var cursor = shuffled
+        repeat(5) {
+            cursor = cursor.advanceNext(isAutoAdvance = true, random = rng)
+            round1Visited += cursor.currentTrack!!.id
         }
+        assertEquals(6, round1Visited.toSet().size)
+        assertEquals(5, cursor.currentIndex)
+
+        // Stepping backwards walks exact shuffled history (true history, not random!)
+        val prevFrom5 = cursor.advancePrevious()
+        assertEquals(4, prevFrom5.currentIndex)
+        assertEquals(round1Visited[4], prevFrom5.currentTrack?.id)
+        val prevFrom4 = prevFrom5.advancePrevious()
+        assertEquals(3, prevFrom4.currentIndex)
+        assertEquals(round1Visited[3], prevFrom4.currentTrack?.id)
+
+        // Finishing the full shuffled round reshuffles and avoids repeating the last track as first
+        val lastOfRound1 = cursor.currentTrack!!.id
+        repeat(10) {
+            val nextRound = cursor.advanceNext(isAutoAdvance = true, random = Random(it + 99))
+            assertEquals(0, nextRound.currentIndex)
+            assertNotEquals(
+                "New shuffled round must not immediately repeat last track of previous round",
+                lastOfRound1,
+                nextRound.currentTrack?.id,
+            )
+            assertEquals(sixTracks.map { t -> t.id }.toSet(), nextRound.items.map { t -> t.id }.toSet())
+        }
+    }
+
+    @Test
+    fun togglingShuffleBackToOriginalRestoresOrderAndCurrentTrackIndex() {
+        val sixTracks = (1..6).map { i -> TrackItem(id = "t$i", title = "Track $i", duration = 180L) }
+        val shuffled = PlaybackQueue(items = sixTracks, currentIndex = 0, playMode = PlayMode.LIST_LOOP)
+            .withPlayMode(PlayMode.SHUFFLE, random = Random(77))
+            .selectIndex(3)
+
+        val activeId = shuffled.currentTrack!!.id
+        val restored = shuffled.withPlayMode(PlayMode.LIST_LOOP)
+
+        assertEquals(PlayMode.LIST_LOOP, restored.playMode)
+        assertEquals(sixTracks.map { it.id }, restored.items.map { it.id })
+        assertEquals(activeId, restored.currentTrack?.id)
+        assertEquals(sixTracks.indexOfFirst { it.id == activeId }, restored.currentIndex)
+    }
+
+    @Test
+    fun insertNextAppendToEndAndClearBehaveCorrectlyInNormalAndShuffleModes() {
+        val extra = TrackItem(id = "t4", title = "Four", duration = 190L)
+        val extra2 = TrackItem(id = "t5", title = "Five", duration = 210L)
+
+        // Normal mode insertNext + moving existing track from before currentIndex
+        val normal = PlaybackQueue(items = tracks, currentIndex = 1, playMode = PlayMode.LIST_LOOP)
+        val afterInsert = normal.insertNext(extra)
+        assertEquals(listOf("t1", "t2", "t4", "t3"), afterInsert.items.map { it.id })
+        assertEquals(1, afterInsert.currentIndex)
+        assertEquals("t2", afterInsert.currentTrack?.id)
+
+        val movedT1Next = afterInsert.insertNext(tracks[0])
+        assertEquals(listOf("t2", "t1", "t4", "t3"), movedT1Next.items.map { it.id })
+        assertEquals(0, movedT1Next.currentIndex)
+        assertEquals("t2", movedT1Next.currentTrack?.id)
+
+        // Shuffle mode insertNext places track strictly at currentIndex + 1
+        val shuffled = PlaybackQueue(items = tracks, currentIndex = 0, playMode = PlayMode.LIST_LOOP)
+            .withPlayMode(PlayMode.SHUFFLE, random = Random(5))
+        val shuffleInserted = shuffled.insertNext(extra)
+        assertEquals(0, shuffleInserted.currentIndex)
+        assertEquals("t4", shuffleInserted.items[1].id)
+        assertTrue(shuffleInserted.originalItems.any { it.id == "t4" })
+
+        // appendToEnd deduplicates already-present tracks
+        val appended = normal.appendToEnd(listOf(tracks[0], extra, extra2))
+        assertEquals(listOf("t1", "t2", "t3", "t4", "t5"), appended.items.map { it.id })
+        assertEquals(listOf("t1", "t2", "t3", "t4", "t5"), appended.originalItems.map { it.id })
+
+        // clear empties items & source while preserving playMode
+        val cleared = appended.copy(source = QueueSource.playlist("pl_1", "夜听")).clear()
+        assertTrue(cleared.isEmpty())
+        assertTrue(cleared.originalItems.isEmpty())
+        assertEquals(-1, cleared.currentIndex)
+        assertEquals(QueueSource.NONE, cleared.source)
+        assertEquals(PlayMode.LIST_LOOP, cleared.playMode)
+    }
+
+    @Test
+    fun libraryQueueSourceTagsActiveFilterAccurately() {
+        assertEquals("全部曲库", BiliWaveViewModel.resolveLibraryQueueSource(BiliWaveUiState()).label)
+        assertEquals("我喜欢", BiliWaveViewModel.resolveLibraryQueueSource(BiliWaveUiState(favoritesOnly = true)).label)
+        assertEquals("离线已缓存", BiliWaveViewModel.resolveLibraryQueueSource(BiliWaveUiState(cachedOnly = true)).label)
+        assertEquals(
+            "曲库搜索：夜航星",
+            BiliWaveViewModel.resolveLibraryQueueSource(BiliWaveUiState(librarySearchQuery = "夜航星")).label,
+        )
     }
 
     @Test
@@ -115,7 +262,7 @@ class PlaybackQueueTest {
 
     @Test
     fun queueRemovalAdjustsCurrentIndexCleanly() {
-        val initial = PlaybackQueue(items = tracks, currentIndex = 1, playMode = PlayMode.SEQUENCE)
+        val initial = PlaybackQueue(items = tracks, currentIndex = 1, playMode = PlayMode.LIST_LOOP)
         // Removing item before current shifts currentIndex left
         val afterRemove0 = initial.removeAt(0)
         assertEquals(2, afterRemove0.items.size)

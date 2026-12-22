@@ -5,11 +5,15 @@ import com.biliwave.android.core.BiliWaveCoreGateway
 import com.biliwave.android.core.LocalDemoCoreGateway
 import com.biliwave.android.core.LyricDocument
 import com.biliwave.android.core.LyricLineItem
+import com.biliwave.android.core.PlayMode
+import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.ResolvedStream
 import com.biliwave.android.core.TrackItem
+import kotlin.random.Random
 import com.biliwave.android.security.AndroidKeystoreCredentialStore
 import com.biliwave.android.security.InMemoryAesGcmCipherBackend
 import com.biliwave.android.security.InMemoryEncryptedStorage
+import com.biliwave.android.ui.BiliWaveViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -277,6 +281,286 @@ class PlaybackControllerTest {
 
             uiCollectJob.cancel()
             progCollectJob.cancel()
+        } finally {
+            controller.release()
+        }
+    }
+
+    private class InMemoryPlaybackStateStorage : PlaybackStateStorage {
+        var latest: PersistedPlaybackSnapshot? = null
+        override fun save(snapshot: PersistedPlaybackSnapshot) {
+            latest = snapshot
+        }
+
+        override fun load(): PersistedPlaybackSnapshot? = latest
+    }
+
+    @Test
+    fun orderOnceStopsAtLastTrackAndPublishesCompletionNotice() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val baseGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false)
+        val stubGateway = object : BiliWaveCoreGateway by baseGateway {
+            override suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(trackId = trackId, url = "https://upos-sz-mirrorcos.bilivideo.com/$trackId.m4s", qualityLabel = "192K AAC")
+
+            override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument =
+                LyricDocument(trackId = trackId)
+        }
+
+        val controller = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+        )
+        try {
+            val q = listOf(
+                TrackItem(id = "t1", title = "Track 1", duration = 180L),
+                TrackItem(id = "t2", title = "Track 2", duration = 200L),
+            )
+            controller.playQueue(
+                tracks = q,
+                startIndex = 0,
+                source = QueueSource.playlist("pl_sleep", "睡前助眠"),
+                playModeOverride = PlayMode.ORDER_ONCE,
+            )
+            advanceUntilIdle()
+            assertEquals(PlayMode.ORDER_ONCE, controller.state.value.playMode)
+            assertEquals("t1", controller.state.value.currentTrack?.id)
+
+            // Advance from 0 -> 1
+            controller.skipNext(isAutoAdvance = true)
+            advanceUntilIdle()
+            assertEquals("t2", controller.state.value.currentTrack?.id)
+            assertTrue(controller.state.value.isPlaying)
+
+            // Auto-advance at last track in ORDER_ONCE stops playback instead of wrapping
+            controller.skipNext(isAutoAdvance = true)
+            advanceUntilIdle()
+            assertEquals("t2", controller.state.value.currentTrack?.id)
+            assertFalse("ORDER_ONCE must stop at end of queue", controller.state.value.isPlaying)
+            assertEquals(PlaybackController.ORDER_ONCE_FINISHED_NOTICE, controller.state.value.statusNotice)
+            assertFalse(controller.state.value.isErrorNotice)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun coldStartRestoreLoadsPersistedQueuePausedAndRespectsPlaylistDefaultMode() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val baseGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false)
+        val stubGateway = object : BiliWaveCoreGateway by baseGateway {
+            override suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(trackId = trackId, url = "https://upos-sz-mirrorcos.bilivideo.com/$trackId.m4s", qualityLabel = "Hi-Res FLAC")
+
+            override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument =
+                LyricDocument(trackId = trackId)
+        }
+
+        val storage = InMemoryPlaybackStateStorage()
+        val libraryTracks = listOf(
+            TrackItem(id = "t1", title = "One", duration = 180L, quality = "Hi-Res"),
+            TrackItem(id = "t2", title = "Two", duration = 200L, quality = "Hi-Res"),
+            TrackItem(id = "t3", title = "Three", duration = 220L, quality = "192K"),
+        )
+        val playlistWithOverride = PlaylistItem(
+            id = "pl_night",
+            name = "夜听",
+            trackIds = listOf("t1", "t2", "t3"),
+            defaultPlayMode = "order_once",
+        )
+        val playlistFollowGlobal = PlaylistItem(
+            id = "pl_follow",
+            name = "随缘",
+            trackIds = listOf("t1", "t2"),
+            defaultPlayMode = null,
+        )
+
+        // Session 1: play playlist with defaultPlayMode override & persist snapshot
+        val session1 = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+            stateStorage = storage,
+        )
+        try {
+            // Follow-global playlist keeps current global mode (LIST_LOOP)
+            session1.playQueue(
+                tracks = libraryTracks.take(2),
+                startIndex = 0,
+                source = QueueSource.playlist(playlistFollowGlobal.id, playlistFollowGlobal.name),
+                playModeOverride = playlistFollowGlobal.resolvedDefaultPlayMode,
+            )
+            advanceUntilIdle()
+            assertEquals(PlayMode.LIST_LOOP, session1.state.value.playMode)
+
+            // Playlist with explicit defaultPlayMode overrides to ORDER_ONCE
+            session1.playQueue(
+                tracks = libraryTracks,
+                startIndex = 1,
+                source = QueueSource.playlist(playlistWithOverride.id, playlistWithOverride.name),
+                playModeOverride = playlistWithOverride.resolvedDefaultPlayMode,
+            )
+            advanceUntilIdle()
+            assertEquals(PlayMode.ORDER_ONCE, session1.state.value.playMode)
+            assertEquals("t2", session1.state.value.currentTrack?.id)
+            assertEquals("pl_night", storage.latest?.sourceId)
+            assertEquals("歌单：夜听", storage.latest?.sourceLabel)
+            assertEquals("playlist", storage.latest?.sourceType)
+        } finally {
+            session1.release()
+        }
+
+        // Session 2: cold start restores queue into PAUSED state, skipping deleted track t1 while keeping t2 active
+        val session2 = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+            stateStorage = storage,
+        )
+        try {
+            val remainingTracks = libraryTracks.filterNot { it.id == "t1" }
+            val restored = session2.restorePersistedQueueIfEmpty(remainingTracks, fallbackPlayMode = PlayMode.LIST_LOOP)
+            advanceUntilIdle()
+
+            assertTrue("Should restore persisted queue on cold start", restored)
+            assertFalse("Restored queue MUST start in paused state (no surprise auto-play)", session2.state.value.isPlaying)
+            assertEquals(listOf("t2", "t3"), session2.state.value.queue.items.map { it.id })
+            assertEquals("t2", session2.state.value.currentTrack?.id)
+            assertEquals(0, session2.state.value.queue.currentIndex)
+            assertEquals(PlayMode.ORDER_ONCE, session2.state.value.playMode)
+            assertEquals("歌单：夜听", session2.state.value.queue.source.label)
+            assertEquals("pl_night", session2.state.value.queue.source.id)
+
+            // Second restore call is a no-op because live queue is already non-empty
+            assertFalse(session2.restorePersistedQueueIfEmpty(remainingTracks, fallbackPlayMode = PlayMode.LIST_LOOP))
+
+            // Queue mutations: insertNext & appendToQueue & toggle shuffle back to original preserving current track
+            val extra = TrackItem(id = "t4", title = "Four", duration = 210L)
+            session2.insertNext(extra)
+            assertEquals(listOf("t2", "t4", "t3"), session2.state.value.queue.items.map { it.id })
+
+            session2.setPlayMode(PlayMode.SHUFFLE, random = Random(9))
+            assertEquals(PlayMode.SHUFFLE, session2.state.value.playMode)
+            assertEquals("t2", session2.state.value.currentTrack?.id)
+
+            session2.setPlayMode(PlayMode.LIST_LOOP)
+            assertEquals(PlayMode.LIST_LOOP, session2.state.value.playMode)
+            assertEquals("t2", session2.state.value.currentTrack?.id)
+
+            // Clearing queue clears persisted snapshot so next cold start stays empty
+            session2.clearQueue()
+            assertTrue(session2.state.value.queue.isEmpty())
+            assertTrue(storage.latest?.queueIds.isNullOrEmpty())
+        } finally {
+            session2.release()
+        }
+    }
+
+    @Test
+    fun playlistDefaultPlayModeOverrideRevertsToGlobalWhenSwitchingToFollowGlobalOrLibrary() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val baseGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false)
+        val stubGateway = object : BiliWaveCoreGateway by baseGateway {
+            override suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(trackId = trackId, url = "https://upos-sz-mirrorcos.bilivideo.com/$trackId.m4s", qualityLabel = "Hi-Res FLAC")
+
+            override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument =
+                LyricDocument(trackId = trackId)
+        }
+
+        val controller = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+        )
+        try {
+            val globalMode = PlayMode.LIST_LOOP
+            var overrideActive = false
+            val tracks = listOf(
+                TrackItem(id = "t1", title = "One", duration = 180L),
+                TrackItem(id = "t2", title = "Two", duration = 200L),
+            )
+            val sleepPlaylist = PlaylistItem(id = "pl_sleep", name = "助眠", trackIds = listOf("t1", "t2"), defaultPlayMode = "order_once")
+            val normalPlaylist = PlaylistItem(id = "pl_normal", name = "常听", trackIds = listOf("t1", "t2"), defaultPlayMode = null)
+
+            controller.setPlayMode(globalMode)
+            assertEquals(PlayMode.LIST_LOOP, controller.state.value.playMode)
+
+            // 1. Play playlist with ORDER_ONCE override -> switches to ORDER_ONCE and marks override active
+            val step1 = BiliWaveViewModel.resolveEffectiveModeForQueueStart(
+                playlistDefaultMode = sleepPlaylist.resolvedDefaultPlayMode,
+                globalPlayMode = globalMode,
+                wasOverrideActive = overrideActive,
+            )
+            overrideActive = step1.nextOverrideActive
+            assertTrue(overrideActive)
+            assertEquals(PlayMode.ORDER_ONCE, step1.playModeOverride)
+            controller.playQueue(
+                tracks = tracks,
+                startIndex = 0,
+                source = QueueSource.playlist(sleepPlaylist.id, sleepPlaylist.name),
+                playModeOverride = step1.playModeOverride,
+            )
+            advanceUntilIdle()
+            assertEquals(PlayMode.ORDER_ONCE, controller.state.value.playMode)
+
+            // 2. Switch to follow-global playlist -> reverts cleanly to global LIST_LOOP and clears override
+            val step2 = BiliWaveViewModel.resolveEffectiveModeForQueueStart(
+                playlistDefaultMode = normalPlaylist.resolvedDefaultPlayMode,
+                globalPlayMode = globalMode,
+                wasOverrideActive = overrideActive,
+            )
+            overrideActive = step2.nextOverrideActive
+            assertFalse(overrideActive)
+            assertEquals(PlayMode.LIST_LOOP, step2.playModeOverride)
+            controller.playQueue(
+                tracks = tracks,
+                startIndex = 0,
+                source = QueueSource.playlist(normalPlaylist.id, normalPlaylist.name),
+                playModeOverride = step2.playModeOverride,
+            )
+            advanceUntilIdle()
+            assertEquals(PlayMode.LIST_LOOP, controller.state.value.playMode)
+
+            // 3. Play override playlist again, then switch to Library -> also reverts cleanly to global LIST_LOOP
+            val step3 = BiliWaveViewModel.resolveEffectiveModeForQueueStart(
+                playlistDefaultMode = sleepPlaylist.resolvedDefaultPlayMode,
+                globalPlayMode = globalMode,
+                wasOverrideActive = overrideActive,
+            )
+            overrideActive = step3.nextOverrideActive
+            controller.playQueue(tracks, 0, QueueSource.playlist(sleepPlaylist.id, sleepPlaylist.name), step3.playModeOverride)
+            advanceUntilIdle()
+            assertEquals(PlayMode.ORDER_ONCE, controller.state.value.playMode)
+
+            val step4 = BiliWaveViewModel.resolveEffectiveModeForQueueStart(
+                playlistDefaultMode = null,
+                globalPlayMode = globalMode,
+                wasOverrideActive = overrideActive,
+            )
+            overrideActive = step4.nextOverrideActive
+            assertFalse(overrideActive)
+            assertEquals(PlayMode.LIST_LOOP, step4.playModeOverride)
+            controller.playQueue(tracks, 0, QueueSource.libraryAll(), step4.playModeOverride)
+            advanceUntilIdle()
+            assertEquals(PlayMode.LIST_LOOP, controller.state.value.playMode)
         } finally {
             controller.release()
         }

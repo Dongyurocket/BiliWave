@@ -1,5 +1,7 @@
 package com.biliwave.android.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -7,11 +9,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Explore
@@ -19,32 +27,46 @@ import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.biliwave.android.CoreInitState
+import com.biliwave.android.core.UpdateCheckInfo
+import com.biliwave.android.playback.QueueSourceType
+import com.biliwave.android.ui.components.BiliWaveToastBanner
 import com.biliwave.android.ui.components.FullNowPlayingSheet
 import com.biliwave.android.ui.components.MiniPlayerBar
+import com.biliwave.android.ui.components.PlaybackQueueBottomSheet
+import com.biliwave.android.ui.components.ToastNoticePolicy
 import com.biliwave.android.ui.screens.DiscoverScreen
 import com.biliwave.android.ui.screens.LibraryScreen
 import com.biliwave.android.ui.screens.PlaylistsScreen
 import com.biliwave.android.ui.screens.SettingsScreen
 import com.biliwave.android.ui.theme.BiliWaveTheme
+import com.biliwave.android.update.UpdateDownloadState
+import com.biliwave.android.update.UpdateManager
+import kotlinx.coroutines.delay
 
 @Composable
 fun BiliWaveApp(viewModel: BiliWaveViewModel) {
@@ -54,14 +76,14 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     // flow via `viewModel.playbackProgress` directly into localized progress/lyric sub-composables.
     val playback by viewModel.playbackState.collectAsStateWithLifecycle()
     val themePref by viewModel.themePreference.collectAsStateWithLifecycle()
-    val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
     val palette = BiliWaveTheme.colors
     val colorScheme = MaterialTheme.colorScheme
 
-    LaunchedEffect(state.snackbarMessage) {
-        val msg = state.snackbarMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.clearSnackbar()
+    LaunchedEffect(state.toastNotice?.id) {
+        val notice = state.toastNotice ?: return@LaunchedEffect
+        delay(ToastNoticePolicy.durationMs(notice.tone))
+        viewModel.dismissToast(notice.id)
     }
 
     Box(
@@ -122,6 +144,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                     onExpand = { viewModel.openNowPlaying(true) },
                                     onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
                                     onSkipNext = { viewModel.playbackController.skipNext() },
+                                    onOpenQueue = { viewModel.openQueueSheet(true) },
                                 )
                             }
                             NavigationBar(containerColor = palette.navBarContainer) {
@@ -157,9 +180,14 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 state = state,
                                 currentTrackId = playback.currentTrack?.id,
                                 onPlayTrack = viewModel::playTrack,
+                                onPlayAllVisible = { viewModel.playVisibleLibraryTracks(shuffle = false) },
+                                onShuffleAllVisible = { viewModel.playVisibleLibraryTracks(shuffle = true) },
+                                onPlayNext = viewModel::playNextInQueue,
+                                onAppendToQueue = viewModel::appendTrackToQueue,
                                 onToggleFavorite = viewModel::toggleFavorite,
                                 onDeleteTrack = viewModel::deleteTrack,
                                 onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
+                                onCreatePlaylistAndAddTrack = viewModel::createPlaylistAndAddTrack,
                                 onCleanNames = viewModel::cleanTrackNames,
                                 onToggleFavoritesOnly = viewModel::toggleFavoritesFilter,
                                 onToggleCachedOnly = viewModel::toggleCachedFilter,
@@ -194,12 +222,21 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                             )
                             MainTab.PLAYLISTS -> PlaylistsScreen(
                                 state = state,
+                                activeQueueSourceId = playback.queue.source
+                                    .takeIf { it.type == QueueSourceType.PLAYLIST }
+                                    ?.id,
+                                currentTrackId = playback.currentTrack?.id,
                                 onCreatePlaylist = viewModel::createPlaylist,
                                 onRenamePlaylist = viewModel::renamePlaylist,
-                                onPlayPlaylist = viewModel::playPlaylist,
+                                onSetPlaylistDefaultPlayMode = viewModel::setPlaylistDefaultPlayMode,
+                                onPlayPlaylist = { pl -> viewModel.playPlaylist(pl, forceShuffle = false) },
+                                onShufflePlaylist = { pl -> viewModel.playPlaylist(pl, forceShuffle = true) },
+                                onAppendPlaylistToQueue = viewModel::appendPlaylistToQueue,
                                 onDeletePlaylist = viewModel::deletePlaylist,
                                 onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
                                 onPlayTrackInPlaylist = viewModel::playTrackInPlaylist,
+                                onPlayNextTrack = viewModel::playNextInQueue,
+                                onAppendTrackToQueue = viewModel::appendTrackToQueue,
                             )
                             MainTab.SETTINGS -> SettingsScreen(
                                 state = state,
@@ -223,6 +260,9 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onExportLibraryToUri = viewModel::exportLibraryToUri,
                                 onImportLibraryFromUri = viewModel::importLibraryFromUri,
                                 onShowMessage = viewModel::postMessage,
+                                onCheckUpdates = viewModel::checkForUpdatesManual,
+                                onToggleAutoCheckUpdate = viewModel::setAutoCheckUpdate,
+                                onOpenUpdateDialog = viewModel::openUpdateDialog,
                             )
                         }
                     }
@@ -243,10 +283,9 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         onSkipPrevious = { viewModel.playbackController.skipPrevious() },
                         onSkipNext = { viewModel.playbackController.skipNext() },
                         onSeekTo = { viewModel.playbackController.seekTo(it) },
-                        onCyclePlayMode = viewModel::cyclePlayMode,
+                        onCyclePlayMode = { viewModel.cyclePlayMode(silent = false) },
                         onToggleFavorite = { track -> viewModel.toggleFavorite(track) },
-                        onSelectQueueIndex = { idx -> viewModel.playbackController.playQueueIndex(idx) },
-                        onRemoveQueueIndex = { idx -> viewModel.playbackController.removeFromQueue(idx) },
+                        onOpenQueue = { viewModel.openQueueSheet(true) },
                         onSetPlaybackSpeed = viewModel::setPlaybackSpeed,
                         onSetSleepTimer = viewModel::setSleepTimer,
                         onAdjustLyricOffset = { viewModel.playbackController.adjustLyricOffset(it) },
@@ -258,19 +297,292 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         onRetry = { viewModel.playbackController.retryCurrentTrack(forceRefresh = true) },
                     )
                 }
+
+                if (state.showQueueSheet) {
+                    PlaybackQueueBottomSheet(
+                        playback = playback,
+                        onDismiss = { viewModel.openQueueSheet(false) },
+                        onCyclePlayMode = { viewModel.cyclePlayMode(silent = true) },
+                        onSelectIndex = { idx ->
+                            viewModel.playbackController.playQueueIndex(idx)
+                            viewModel.openQueueSheet(false)
+                        },
+                        onRemoveIndex = { idx -> viewModel.playbackController.removeFromQueue(idx) },
+                        onClearQueue = viewModel::clearPlaybackQueue,
+                        onSaveAsPlaylist = viewModel::saveCurrentQueueAsPlaylist,
+                    )
+                }
+
+                val pendingUpdate = state.availableUpdate
+                if (state.showUpdateDialog && pendingUpdate != null) {
+                    AppUpdateBottomSheet(
+                        update = pendingUpdate,
+                        downloadState = state.updateDownloadState,
+                        onDownloadAndInstall = { viewModel.downloadAndInstallUpdate(pendingUpdate) },
+                        onRetryInstall = viewModel::retryInstallDownloadedUpdate,
+                        onCancelDownload = viewModel::cancelUpdateDownload,
+                        onDismiss = viewModel::dismissUpdateDialog,
+                        onIgnoreVersion = { viewModel.ignoreUpdateVersion(pendingUpdate.latestVersion) },
+                        onOpenInBrowser = {
+                            val targetUrl = pendingUpdate.releaseUrl.ifBlank {
+                                "https://github.com/Dongyurocket/BiliWave/releases"
+                            }
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            }.onFailure {
+                                viewModel.postError("无法打开浏览器，请检查浏览器应用")
+                            }
+                        },
+                    )
+                }
             }
         }
 
-        // A-07: Top-level SnackbarHost sits above both BottomNav/MiniPlayer AND FullNowPlayingSheet.
-        SnackbarHost(
-            hostState = snackbarHostState,
+        // DEC-1 Option 1: Liquid-glass floating pill centered above MiniPlayer / BottomNav (or bottom controls in NowPlaying).
+        val toastBottomPadding = when {
+            state.showNowPlayingSheet -> 96.dp
+            playback.currentTrack != null -> 164.dp
+            else -> 92.dp
+        }
+        BiliWaveToastBanner(
+            notice = state.toastNotice,
+            onDismiss = viewModel::clearToast,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(
-                    horizontal = 12.dp,
-                    vertical = if (state.showNowPlayingSheet) 16.dp else 96.dp,
-                ),
+                .padding(horizontal = 24.dp)
+                .padding(bottom = toastBottomPadding),
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AppUpdateBottomSheet(
+    update: UpdateCheckInfo,
+    downloadState: UpdateDownloadState,
+    onDownloadAndInstall: () -> Unit,
+    onRetryInstall: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onDismiss: () -> Unit,
+    onIgnoreVersion: () -> Unit,
+    onOpenInBrowser: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val colorScheme = MaterialTheme.colorScheme
+    val palette = BiliWaveTheme.colors
+    val currentVer = update.currentVersion.removePrefix("v")
+    val latestVer = update.latestVersion.removePrefix("v")
+    val sizeText = UpdateManager.formatFileSize(update.assetSizeBytes)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "发现新版本",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colorScheme.onSurface,
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = "v$currentVer → v$latestVer",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            if (sizeText.isNotEmpty()) {
+                Text(
+                    text = "安装包大小：$sizeText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.subtleItemFill,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = update.releaseNotes.trim().ifBlank { "本次更新包含体验优化与问题修复。" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            when (downloadState) {
+                UpdateDownloadState.Idle -> Unit
+                is UpdateDownloadState.Downloading -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val hasTotal = downloadState.totalBytes > 0L
+                        val fraction = if (hasTotal) {
+                            (downloadState.downloadedBytes.toFloat() / downloadState.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        if (hasTotal) {
+                            LinearProgressIndicator(
+                                progress = { fraction },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        val dlText = UpdateManager.formatFileSize(downloadState.downloadedBytes).ifEmpty { "0 KB" }
+                        val totalText = UpdateManager.formatFileSize(downloadState.totalBytes)
+                        val progressLabel = if (hasTotal && totalText.isNotEmpty()) {
+                            "正在下载安装包… $dlText / $totalText（${(fraction * 100).toInt()}%）"
+                        } else {
+                            "正在下载安装包… $dlText"
+                        }
+                        Text(
+                            text = progressLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                UpdateDownloadState.Verifying -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = "正在校验安装包完整性…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                is UpdateDownloadState.ReadyToInstall -> {
+                    Text(
+                        text = "安装包已准备就绪，点击下方按钮立即安装。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.accentSuccess,
+                    )
+                }
+                is UpdateDownloadState.NeedsInstallPermission -> {
+                    Text(
+                        text = "请在系统设置中允许 BiliWave 安装应用更新，授权完成后返回点击「继续安装」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.primary,
+                    )
+                }
+                is UpdateDownloadState.Error -> {
+                    Text(
+                        text = downloadState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.error,
+                    )
+                }
+            }
+
+            when (downloadState) {
+                is UpdateDownloadState.Downloading, UpdateDownloadState.Verifying -> {
+                    OutlinedButton(
+                        onClick = onCancelDownload,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("取消下载")
+                    }
+                }
+                is UpdateDownloadState.NeedsInstallPermission -> {
+                    Button(
+                        onClick = onRetryInstall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("继续安装", fontWeight = FontWeight.Medium)
+                    }
+                }
+                is UpdateDownloadState.ReadyToInstall -> {
+                    Button(
+                        onClick = onRetryInstall,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("安装更新", fontWeight = FontWeight.Medium)
+                    }
+                }
+                UpdateDownloadState.Idle, is UpdateDownloadState.Error -> {
+                    val canDirectDownload = !update.downloadUrl.isNullOrBlank()
+                    Button(
+                        onClick = if (canDirectDownload) onDownloadAndInstall else onOpenInBrowser,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = if (canDirectDownload) "下载并安装" else "前往下载",
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("稍后提醒", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onOpenInBrowser,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("浏览器下载", maxLines = 1)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                TextButton(onClick = onIgnoreVersion) {
+                    Text(
+                        text = "忽略此版本",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
     }
 }

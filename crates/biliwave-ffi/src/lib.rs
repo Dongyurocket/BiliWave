@@ -14,7 +14,8 @@ use biliwave_core::{
     build_default_http_client, build_request_headers, clear_login_settings, default_priority_ups,
     extract_bili_cookie_fields, parse_library_json, resolve_managed_local_path, BiliClient,
     BiliEndpoints, BiliUserProfile, CacheManager, CoreError, LibraryStore, LyricsEndpoints,
-    LyricsService, Playlist, Settings, TrackImportItem, WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
+    LyricsService, Playlist, Settings, TrackImportItem, UpdateClient, UpdateEndpoints,
+    UpdateTarget, WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
 };
 use serde_json::{json, Map, Value};
 use tokio::runtime::Runtime;
@@ -82,6 +83,7 @@ pub struct BiliWaveFfiCore {
     cache: CacheManager,
     bili: BiliClient,
     lyrics: LyricsService,
+    updater: UpdateClient,
     library_file: PathBuf,
     local_audio_dir: PathBuf,
 }
@@ -347,38 +349,62 @@ impl BiliWaveFfiCore {
         to_json_string(&created)
     }
 
-    /// Updates a playlist's name and/or replaces its ordered track ID list.
+    /// Updates a playlist's name, ordered track ID list, and/or optional `defaultPlayMode`.
+    ///
+    /// Preserves the exact UniFFI signature `(playlist_id, name, track_ids_json)` for Android
+    /// Kotlin binding compatibility. `track_ids_json` accepts EITHER:
+    /// - A legacy JSON array of track IDs: `["tr_1", "tr_2"]`; OR
+    /// - A JSON patch object: `{ "name"?: string, "trackIds"?: string[], "addTrackId"?: string,
+    ///   "removeTrackId"?: string, "defaultPlayMode"?: "list_loop"|"shuffle"|"single"|"order_once"|"sequence"|"follow_global"|""|null }`.
+    ///   Explicit `name` argument takes precedence over `"name"` inside the JSON object.
+    ///   Passing `""`, `"follow_global"`, or explicit `null` for `defaultPlayMode` removes the key
+    ///   from `Playlist.extra` (follow global); invalid values fail atomically without mutating state.
     pub fn update_playlist_json(
         &self,
         playlist_id: String,
         name: Option<String>,
         track_ids_json: Option<String>,
     ) -> Result<String, FfiError> {
-        let mut store = self.lock_store()?;
-        if let Some(new_name) = name {
-            store.patch_playlist(&playlist_id, json!({ "name": new_name }))?;
-        }
-        if let Some(ids_raw) = track_ids_json {
-            let new_ids: Vec<String> = serde_json::from_str(&ids_raw)?;
-            let idx = store
-                .document()
-                .playlists
-                .iter()
-                .position(|p| p.id == playlist_id)
-                .ok_or_else(|| CoreError::not_found("歌单不存在"))?;
-            let mut deduped = Vec::with_capacity(new_ids.len());
-            for id in new_ids {
-                if !deduped.contains(&id) {
-                    deduped.push(id);
+        let mut patch_map = Map::new();
+        let mut has_patch = false;
+
+        if let Some(raw) = track_ids_json {
+            let parsed: Value = serde_json::from_str(&raw)?;
+            match parsed {
+                Value::Array(items) => {
+                    patch_map.insert("trackIds".to_string(), Value::Array(items));
+                    has_patch = true;
+                }
+                Value::Object(obj) => {
+                    for (key, value) in obj {
+                        patch_map.insert(key, value);
+                    }
+                    has_patch = true;
+                }
+                _ => {
+                    return Err(FfiError::Core {
+                        detail: "track_ids_json 必须是曲目 ID 数组或歌单补丁对象".to_string(),
+                    });
                 }
             }
-            store.document_mut().playlists[idx].track_ids = deduped;
-            self.save_sanitized_locked(&mut store)?;
         }
-        let updated = store
-            .get_playlist(&playlist_id)
-            .cloned()
-            .ok_or_else(|| CoreError::not_found("歌单不存在"))?;
+        if let Some(new_name) = name {
+            patch_map.insert("name".to_string(), Value::String(new_name));
+            has_patch = true;
+        }
+
+        let mut store = self.lock_store()?;
+        let updated = if has_patch {
+            // Ensure credentials remain stripped from on-disk library.json before atomic save.
+            store.document_mut().settings.sessdata.clear();
+            store.document_mut().settings.bili_jct.clear();
+            store.patch_playlist(&playlist_id, Value::Object(patch_map))?
+        } else {
+            store
+                .get_playlist(&playlist_id)
+                .cloned()
+                .ok_or_else(|| CoreError::not_found("歌单不存在"))?
+        };
         to_json_string(&updated)
     }
 
@@ -907,6 +933,21 @@ impl BiliWaveFfiCore {
         self.save_sanitized_locked(&mut store)?;
         self.snapshot_json_locked(&store)
     }
+
+    /// Checks GitHub Releases for a newer BiliWave version matching `target`
+    /// (`"android_arm64"`, `"windows_installed"`, or `"windows_portable"`).
+    /// Returns camelCase `UpdateCheckResult` JSON.
+    pub fn check_update_json(
+        &self,
+        current_version: String,
+        target: String,
+    ) -> Result<String, FfiError> {
+        let parsed_target = UpdateTarget::parse(&target)?;
+        let result = self
+            .runtime
+            .block_on(self.updater.check_latest_release(&current_version, parsed_target))?;
+        to_json_string(&result)
+    }
 }
 
 impl BiliWaveFfiCore {
@@ -914,6 +955,15 @@ impl BiliWaveFfiCore {
         data_dir: String,
         cache_dir: String,
         endpoints: BiliEndpoints,
+    ) -> Result<Arc<Self>, FfiError> {
+        Self::new_with_all_endpoints(data_dir, cache_dir, endpoints, UpdateEndpoints::default())
+    }
+
+    fn new_with_all_endpoints(
+        data_dir: String,
+        cache_dir: String,
+        endpoints: BiliEndpoints,
+        update_endpoints: UpdateEndpoints,
     ) -> Result<Arc<Self>, FfiError> {
         let data_path = PathBuf::from(data_dir.trim());
         let cache_path = PathBuf::from(cache_dir.trim());
@@ -965,9 +1015,10 @@ impl BiliWaveFfiCore {
         let lyrics = LyricsService::from_shared(
             cache.lyric_dir(),
             LyricsEndpoints::default(),
-            shared_http,
+            shared_http.clone(),
             shared_wbi,
         );
+        let updater = UpdateClient::from_shared(shared_http, update_endpoints);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -983,6 +1034,7 @@ impl BiliWaveFfiCore {
             cache,
             bili,
             lyrics,
+            updater,
             library_file,
             local_audio_dir,
         }))
@@ -2260,5 +2312,244 @@ mod tests {
             !shared_cache.exists(),
             "deleting last track referencing shared cache_key must remove cache file"
         );
+    }
+
+    #[test]
+    fn update_playlist_json_supports_default_play_mode_patch_normalize_clear_and_legacy_array() {
+        let dirs = TestDirs::new("p2-playlist-default-mode");
+        let core = BiliWaveFfiCore::new(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        let created: Value = serde_json::from_str(
+            &core
+                .create_playlist_json("通勤歌单".to_string(), json!(["tr_1"]).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        let pid = created["id"].as_str().unwrap().to_string();
+        assert!(created.get("defaultPlayMode").is_none());
+
+        // 1. Set defaultPlayMode via patch object without altering name or trackIds.
+        let set_shuffle: Value = serde_json::from_str(
+            &core
+                .update_playlist_json(
+                    pid.clone(),
+                    None,
+                    Some(json!({ "defaultPlayMode": "shuffle" }).to_string()),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set_shuffle["name"], "通勤歌单");
+        assert_eq!(set_shuffle["trackIds"], json!(["tr_1"]));
+        assert_eq!(set_shuffle["defaultPlayMode"], "shuffle");
+
+        // 2. Legacy array argument still replaces trackIds and preserves defaultPlayMode.
+        let legacy_arr: Value = serde_json::from_str(
+            &core
+                .update_playlist_json(
+                    pid.clone(),
+                    Some("早晚通勤".to_string()),
+                    Some(json!(["tr_1", "tr_2", "tr_1"]).to_string()),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(legacy_arr["name"], "早晚通勤");
+        assert_eq!(legacy_arr["trackIds"], json!(["tr_1", "tr_2"]));
+        assert_eq!(legacy_arr["defaultPlayMode"], "shuffle");
+
+        // 3. Normalize legacy "sequence" -> "list_loop" alongside explicit null optional fields.
+        let normalized: Value = serde_json::from_str(
+            &core
+                .update_playlist_json(
+                    pid.clone(),
+                    None,
+                    Some(
+                        json!({
+                            "name": null,
+                            "trackIds": null,
+                            "defaultPlayMode": "sequence"
+                        })
+                        .to_string(),
+                    ),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(normalized["name"], "早晚通勤");
+        assert_eq!(normalized["trackIds"], json!(["tr_1", "tr_2"]));
+        assert_eq!(normalized["defaultPlayMode"], "list_loop");
+
+        // 4. Combined patch with explicit name arg overriding object name + trackIds + order_once.
+        let combined: Value = serde_json::from_str(
+            &core
+                .update_playlist_json(
+                    pid.clone(),
+                    Some("睡前专辑".to_string()),
+                    Some(
+                        json!({
+                            "name": "被覆盖名",
+                            "trackIds": ["tr_3", "tr_4"],
+                            "defaultPlayMode": "order_once"
+                        })
+                        .to_string(),
+                    ),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(combined["name"], "睡前专辑");
+        assert_eq!(combined["trackIds"], json!(["tr_3", "tr_4"]));
+        assert_eq!(combined["defaultPlayMode"], "order_once");
+
+        // 5. Invalid mode fails atomically without mutating name or trackIds.
+        assert!(core
+            .update_playlist_json(
+                pid.clone(),
+                Some("不应改名".to_string()),
+                Some(json!({ "trackIds": ["tr_bad"], "defaultPlayMode": "bogus_mode" }).to_string()),
+            )
+            .is_err());
+        let snapshot: Value = serde_json::from_str(&core.load_library_json().unwrap()).unwrap();
+        assert_eq!(snapshot["playlists"][0]["name"], "睡前专辑");
+        assert_eq!(snapshot["playlists"][0]["trackIds"], json!(["tr_3", "tr_4"]));
+        assert_eq!(snapshot["playlists"][0]["defaultPlayMode"], "order_once");
+
+        // 6. Explicit null, empty string, and "follow_global" all clear defaultPlayMode from JSON & disk.
+        for clear_payload in [
+            json!({ "defaultPlayMode": null }),
+            json!({ "defaultPlayMode": "" }),
+            json!({ "defaultPlayMode": "follow_global" }),
+        ] {
+            core.update_playlist_json(
+                pid.clone(),
+                None,
+                Some(json!({ "defaultPlayMode": "single" }).to_string()),
+            )
+            .unwrap();
+
+            let cleared: Value = serde_json::from_str(
+                &core
+                    .update_playlist_json(pid.clone(), None, Some(clear_payload.to_string()))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                cleared.get("defaultPlayMode").is_none(),
+                "cleared response must omit defaultPlayMode: {cleared}"
+            );
+            let disk: Value = serde_json::from_str(
+                &fs::read_to_string(dirs.data.join("library.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                disk["playlists"][0].get("defaultPlayMode").is_none(),
+                "cleared disk library.json must omit defaultPlayMode"
+            );
+        }
+
+        // 7. Reloading from disk preserves persisted defaultPlayMode and keeps v1 clean.
+        core.update_playlist_json(
+            pid.clone(),
+            None,
+            Some(json!({ "defaultPlayMode": "order_once" }).to_string()),
+        )
+        .unwrap();
+        let reloaded = BiliWaveFfiCore::new(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        let reloaded_snap: Value =
+            serde_json::from_str(&reloaded.load_library_json().unwrap()).unwrap();
+        assert_eq!(reloaded_snap["playlists"][0]["defaultPlayMode"], "order_once");
+    }
+
+    #[test]
+    fn check_update_json_detects_newer_release_parses_sha256_and_rejects_invalid_target() {
+        let expected_sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let sums = format!("{expected_sha}  BiliWave_2.2.0_android-arm64.apk\n");
+        let base_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let base_for_handler = Arc::clone(&base_slot);
+        let sums_for_handler = sums.clone();
+
+        let mock = MiniMockServer::start(move |req| {
+            let base = base_for_handler.lock().unwrap().clone();
+            match req.path.as_str() {
+                "/releases/latest" => (
+                    200,
+                    json!({
+                        "tag_name": "v2.2.0",
+                        "html_url": "https://github.com/Dongyurocket/BiliWave/releases/tag/v2.2.0",
+                        "body": "- 修复与优化\n- 应用内检查更新",
+                        "published_at": "2026-12-22T15:00:00Z",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "BiliWave_2.2.0_android-arm64.apk",
+                                "size": 8_500_000,
+                                "browser_download_url": format!("{base}/dl/BiliWave_2.2.0_android-arm64.apk")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "size": sums_for_handler.len(),
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ),
+                "/dl/SHA256SUMS.txt" => (200, sums_for_handler.clone()),
+                _ => (404, json!({"error": "not found"}).to_string()),
+            }
+        });
+        *base_slot.lock().unwrap() = mock.base_url.clone();
+
+        let dirs = TestDirs::new("u2-check-update");
+        let update_endpoints =
+            UpdateEndpoints::for_local_mock(format!("{}/releases/latest", mock.base_url));
+        let core = BiliWaveFfiCore::new_with_all_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            BiliEndpoints::default(),
+            update_endpoints,
+        )
+        .unwrap();
+
+        let newer: Value = serde_json::from_str(
+            &core
+                .check_update_json("2.1.0".to_string(), "android_arm64".to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(newer["currentVersion"], "2.1.0");
+        assert_eq!(newer["latestVersion"], "2.2.0");
+        assert_eq!(newer["tagName"], "v2.2.0");
+        assert_eq!(newer["hasUpdate"], true);
+        assert_eq!(newer["publishedAt"], "2026-12-22T15:00:00Z");
+        assert_eq!(
+            newer["releaseUrl"],
+            "https://github.com/Dongyurocket/BiliWave/releases/tag/v2.2.0"
+        );
+        assert_eq!(newer["assetName"], "BiliWave_2.2.0_android-arm64.apk");
+        assert_eq!(newer["assetSizeBytes"], 8_500_000);
+        assert_eq!(newer["expectedSha256"], expected_sha);
+
+        let same: Value = serde_json::from_str(
+            &core
+                .check_update_json("2.2.0".to_string(), "android_arm64".to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(same["hasUpdate"], false);
+
+        assert!(core
+            .check_update_json("2.1.0".to_string(), "unknown_target".to_string())
+            .is_err());
     }
 }

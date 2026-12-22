@@ -684,7 +684,9 @@ pub(crate) async fn create_playlist(
     json_response(json!({ "playlist": playlist }))
 }
 
-/// `PATCH /api/playlists/{id}`：重命名或增删曲目引用。
+/// `PATCH /api/playlists/{id}`：重命名、增删曲目引用或设置歌单级可选 `defaultPlayMode`
+/// （支持 `list_loop` / `shuffle` / `single` / `order_once`、`sequence` 归一化为 `list_loop`，
+/// 传入 `""` / `"follow_global"` / `null` 清除该字段；非法值返回 400）。
 pub(crate) async fn patch_playlist(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,

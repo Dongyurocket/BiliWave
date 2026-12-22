@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.biliwave.android.BiliWaveApplication
+import com.biliwave.android.BuildConfig
 import com.biliwave.android.CoreInitState
 import com.biliwave.android.core.BiliWaveCoreGateway
 import com.biliwave.android.core.CacheStatsData
@@ -25,15 +26,25 @@ import com.biliwave.android.core.TrackImportInput
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.core.TrackPatch
 import com.biliwave.android.core.UniffiCoreGateway
+import com.biliwave.android.core.UpdateCheckInfo
 import com.biliwave.android.playback.MediaCacheManager
 import com.biliwave.android.playback.PlaybackController
 import com.biliwave.android.playback.PlaybackProgressState
 import com.biliwave.android.playback.PlaybackUiState
+import com.biliwave.android.playback.QueueSource
+import com.biliwave.android.playback.QueueSourceType
 import com.biliwave.android.playback.SleepTimerOption
 import com.biliwave.android.playback.StreamHeaderRegistry
 import com.biliwave.android.playback.StreamResolutionRegistry
+import com.biliwave.android.ui.components.NoticeTone
+import com.biliwave.android.ui.components.ToastNotice
+import com.biliwave.android.ui.components.ToastNoticePolicy
 import com.biliwave.android.ui.theme.AppThemeMode
 import com.biliwave.android.ui.theme.ThemePreferenceState
+import com.biliwave.android.update.UpdateDownloadResult
+import com.biliwave.android.update.UpdateDownloadState
+import com.biliwave.android.update.UpdateInstallLaunchResult
+import com.biliwave.android.update.UpdateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -107,10 +118,17 @@ data class BiliWaveUiState(
     // Library JSON export/import modal
     val showExportImportDialog: Boolean = false,
     val exportedLibraryJson: String = "",
-    // Fullscreen player
+    // Fullscreen player & shared queue sheet
     val showNowPlayingSheet: Boolean = false,
-    // User feedback
-    val snackbarMessage: String? = null,
+    val showQueueSheet: Boolean = false,
+    // In-app update check & APK download state (Batch U3)
+    val autoCheckUpdate: Boolean = true,
+    val isCheckingUpdate: Boolean = false,
+    val availableUpdate: UpdateCheckInfo? = null,
+    val showUpdateDialog: Boolean = false,
+    val updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
+    // Tiered liquid-glass toast feedback (replaces default dark Material 3 Snackbar)
+    val toastNotice: ToastNotice? = null,
 )
 
 class BiliWaveViewModel(application: Application) : AndroidViewModel(application) {
@@ -119,6 +137,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     val gateway: BiliWaveCoreGateway get() = app.gateway
     val playbackController: PlaybackController get() = app.playbackController
     private val mediaCacheManager: MediaCacheManager get() = app.mediaCacheManager
+    private val updateManager: UpdateManager by lazy { UpdateManager(app) }
 
     val initState: StateFlow<CoreInitState> = app.initState
     val playbackState: StateFlow<PlaybackUiState> get() = playbackController.state
@@ -142,10 +161,17 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     private var favJob: Job? = null
     private var resolveJob: Job? = null
     private var lyricSearchJob: Job? = null
+    private var autoUpdateJob: Job? = null
+    private var updateDownloadJob: Job? = null
     private var pendingShareText: String? = null
     private var hasLoadedInitialData = false
+    private var playlistModeOverrideActive = false
 
     init {
+        _uiState.update { it.copy(autoCheckUpdate = updateManager.isAutoCheckEnabled()) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { updateManager.cleanupStaleApks() }
+        }
         viewModelScope.launch {
             mediaCacheManager.stats.collect { stats ->
                 _uiState.update { it.copy(cacheStats = stats) }
@@ -163,6 +189,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     _uiState.update { it.copy(backendName = state.backendName) }
                     playbackController.connect()
                     refreshAll()
+                    scheduleAutoUpdateCheck()
                     pendingShareText?.let { pending ->
                         pendingShareText = null
                         handleIncomingShareText(pending)
@@ -186,7 +213,16 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     maxCacheMB = snapshot.settings.maxCacheMB,
                 )
                 val realCacheStats = withContext(Dispatchers.IO) { mediaCacheManager.refreshStats() }
-                playbackController.setPlayMode(PlayMode.fromWire(snapshot.settings.playMode))
+                val globalPlayMode = PlayMode.fromWire(snapshot.settings.playMode)
+                if (playbackController.state.value.queue.isEmpty()) {
+                    val restored = playbackController.restorePersistedQueueIfEmpty(
+                        tracks = snapshot.tracks,
+                        fallbackPlayMode = globalPlayMode,
+                    )
+                    if (!restored) {
+                        playbackController.setPlayMode(globalPlayMode)
+                    }
+                }
                 playbackController.syncLibraryTracks(snapshot.tracks)
                 _uiState.update {
                     it.copy(
@@ -198,7 +234,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }.onFailure { err ->
-                postMessage("加载曲库失败：${err.message ?: "未知错误"}")
+                postError("加载曲库失败：${err.message ?: "未知错误"}")
             }
 
             refreshDiscover(silent = true)
@@ -231,13 +267,35 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(showNowPlayingSheet = open) }
     }
 
-    fun clearSnackbar() {
-        _uiState.update { it.copy(snackbarMessage = null) }
+    fun openQueueSheet(open: Boolean) {
+        _uiState.update { it.copy(showQueueSheet = open) }
+    }
+
+    fun clearToast() {
+        _uiState.update { it.copy(toastNotice = null) }
+    }
+
+    fun dismissToast(noticeId: Long) {
+        _uiState.update { st ->
+            if (st.toastNotice?.id == noticeId) st.copy(toastNotice = null) else st
+        }
     }
 
     fun postMessage(message: String) {
-        _uiState.update { it.copy(snackbarMessage = message) }
+        postMessage(message, ToastNoticePolicy.inferTone(message))
     }
+
+    fun postMessage(message: String, tone: NoticeTone) {
+        _uiState.update { st ->
+            val replacement = ToastNoticePolicy.createReplacement(st.toastNotice, message, tone)
+                ?: return@update st
+            st.copy(toastNotice = replacement)
+        }
+    }
+
+    fun postSuccess(message: String) = postMessage(message, NoticeTone.SUCCESS)
+
+    fun postError(message: String) = postMessage(message, NoticeTone.ERROR)
 
     // --- Share Intent & Bilibili URL Import ---
 
@@ -282,7 +340,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun resolveImportUrl(rawInput: String = _uiState.value.importInputText) {
         val query = rawInput.trim()
         if (query.isEmpty()) {
-            postMessage("请粘贴 B 站视频链接或 BV 号")
+            postError("请粘贴 B 站视频链接或 BV 号")
             return
         }
         resolveJob?.cancel()
@@ -294,7 +352,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isResolving = false) }
-                    postMessage("解析失败：${err.message ?: "未知错误"}")
+                    postError("解析失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -305,7 +363,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         autoPlay: Boolean = true,
     ) {
         if (selectedCandidates.isEmpty()) {
-            postMessage("请至少勾选 1 首曲目")
+            postError("请至少勾选 1 首曲目")
             return
         }
         viewModelScope.launch {
@@ -337,12 +395,18 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 if (autoPlay && added.isNotEmpty()) {
-                    playbackController.playQueue(added, 0)
+                    val createdPl = cleanPlaylistName?.let { name ->
+                        snapshot.playlists.firstOrNull { it.name == name }
+                    }
+                    val source = createdPl?.let { QueueSource.playlist(it.id, it.name) }
+                        ?: QueueSource.imported()
+                    val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
+                    playbackController.playQueue(added, 0, source = source, playModeOverride = modeOverride)
                 }
                 val plSuffix = cleanPlaylistName?.let { "并创建歌单「$it」" }.orEmpty()
-                postMessage("已导入 ${added.size} 首曲目$plSuffix")
+                postSuccess("已导入 ${added.size} 首曲目$plSuffix")
             }.onFailure { err ->
-                postMessage("导入失败：${err.message ?: "未知错误"}")
+                postError("导入失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -399,7 +463,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     inputs
                 }
                 if (importedInputs.isEmpty()) {
-                    postMessage("未读取到有效的本地音频文件")
+                    postError("未读取到有效的本地音频文件")
                     return@runCatching
                 }
                 val added = gateway.importTracks(importedInputs)
@@ -407,11 +471,17 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 playbackController.syncLibraryTracks(snapshot.tracks)
                 _uiState.update { it.copy(tracks = snapshot.tracks, playlists = snapshot.playlists) }
                 if (added.isNotEmpty()) {
-                    playbackController.playTrack(added.first(), snapshot.tracks)
+                    val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
+                    playbackController.playTrack(
+                        added.first(),
+                        snapshot.tracks,
+                        source = QueueSource.libraryAll(),
+                        playModeOverride = modeOverride,
+                    )
                 }
-                postMessage("已导入 ${added.size} 首本地音频")
+                postSuccess("已导入 ${added.size} 首本地音频")
             }.onFailure { err ->
-                postMessage("导入本地音频失败：${err.message ?: "未知错误"}")
+                postError("导入本地音频失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -450,33 +520,147 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 playbackController.syncLibraryTracks(snapshot.tracks)
                 _uiState.update { it.copy(tracks = snapshot.tracks, playlists = snapshot.playlists) }
                 if (autoPlay && added.isNotEmpty()) {
-                    playbackController.playTrack(added.first(), snapshot.tracks)
+                    val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
+                    playbackController.playTrack(
+                        added.first(),
+                        snapshot.tracks,
+                        source = QueueSource.libraryAll(),
+                        playModeOverride = modeOverride,
+                    )
                 }
-                postMessage(if (autoPlay) "正在播放：${item.title}" else "已加入曲库：${item.title}")
+                if (ToastNoticePolicy.shouldEmitForDiscoverImport(autoPlay)) {
+                    postSuccess("已加入曲库：${item.title}")
+                }
             }.onFailure { err ->
-                postMessage("操作失败：${err.message ?: "未知错误"}")
+                postError("操作失败：${err.message ?: "未知错误"}")
             }
         }
     }
 
-    // --- Track Actions ---
+    // --- Track & Queue Actions ---
+
+    private fun consumeQueueStartModeOverride(playlistDefaultMode: PlayMode?): PlayMode? {
+        val globalMode = PlayMode.fromWire(_uiState.value.settings.playMode)
+        val resolution = resolveEffectiveModeForQueueStart(
+            playlistDefaultMode = playlistDefaultMode,
+            globalPlayMode = globalMode,
+            wasOverrideActive = playlistModeOverrideActive,
+        )
+        playlistModeOverrideActive = resolution.nextOverrideActive
+        return resolution.playModeOverride
+    }
 
     fun playTrack(track: TrackItem) {
         val current = _uiState.value
         val list = filterLibraryTracks(current)
-        val queueList = if (list.any { it.id == track.id }) list else current.tracks
-        playbackController.playTrack(track, queueList)
+        val inFiltered = list.any { it.id == track.id }
+        val queueList = if (inFiltered) list else current.tracks
+        val source = if (inFiltered) resolveLibraryQueueSource(current) else QueueSource.libraryAll()
+        val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
+        playbackController.playTrack(track, queueList, source = source, playModeOverride = modeOverride)
+    }
+
+    fun playVisibleLibraryTracks(shuffle: Boolean = false) {
+        val current = _uiState.value
+        val list = filterLibraryTracks(current)
+        if (list.isEmpty()) {
+            postMessage("当前筛选下暂无可播放曲目", NoticeTone.INFO)
+            return
+        }
+        val source = resolveLibraryQueueSource(current)
+        if (shuffle) {
+            playlistModeOverrideActive = true
+            playbackController.playQueueShuffled(list, source = source)
+        } else {
+            val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
+            playbackController.playQueue(list, startIndex = 0, source = source, playModeOverride = modeOverride)
+        }
+    }
+
+    fun playNextInQueue(track: TrackItem) {
+        if (playbackController.state.value.currentTrack?.id == track.id) {
+            postMessage("「${track.title}」正在播放中", NoticeTone.INFO)
+            return
+        }
+        playbackController.insertNext(track)
+        postSuccess("已设为下一首播放")
+    }
+
+    fun appendTrackToQueue(track: TrackItem) {
+        val added = playbackController.appendToQueue(
+            tracks = listOf(track),
+            sourceIfEmpty = resolveLibraryQueueSource(_uiState.value),
+        )
+        if (added > 0) {
+            postSuccess("已加入播放队列")
+        } else {
+            postMessage("已在当前播放队列中", NoticeTone.INFO)
+        }
+    }
+
+    fun appendPlaylistToQueue(playlist: PlaylistItem) {
+        val trackMap = _uiState.value.tracks.associateBy { it.id }
+        val ordered = playlist.trackIds.mapNotNull { trackMap[it] }
+        if (ordered.isEmpty()) {
+            postMessage("歌单暂无可播放曲目", NoticeTone.INFO)
+            return
+        }
+        val added = playbackController.appendToQueue(
+            tracks = ordered,
+            sourceIfEmpty = QueueSource.playlist(playlist.id, playlist.name),
+        )
+        if (added > 0) {
+            postSuccess("已将 $added 首曲目加入队列")
+        } else {
+            postMessage("歌单曲目已在播放队列中", NoticeTone.INFO)
+        }
+    }
+
+    fun clearPlaybackQueue() {
+        playlistModeOverrideActive = false
+        playbackController.clearQueue()
+        _uiState.update { it.copy(showQueueSheet = false, showNowPlayingSheet = false) }
+        postSuccess("已清空播放队列")
+    }
+
+    fun saveCurrentQueueAsPlaylist(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) {
+            postError("歌单名称不能为空")
+            return
+        }
+        val queueTrackIds = playbackController.state.value.queue.items.map { it.id }.distinct()
+        if (queueTrackIds.isEmpty()) {
+            postMessage("当前播放队列为空", NoticeTone.INFO)
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                gateway.createPlaylist(clean, queueTrackIds)
+                val snapshot = gateway.loadLibrary()
+                _uiState.update { it.copy(playlists = snapshot.playlists) }
+                postSuccess("已另存为歌单「$clean」")
+            }.onFailure { err ->
+                postError("保存歌单失败：${err.message ?: "未知错误"}")
+            }
+        }
     }
 
     fun playTrackInPlaylist(playlist: PlaylistItem, track: TrackItem) {
         val trackMap = _uiState.value.tracks.associateBy { it.id }
         val ordered = playlist.trackIds.mapNotNull { trackMap[it] }
         if (ordered.isEmpty()) {
-            postMessage("歌单暂无可播放曲目")
+            postMessage("歌单暂无可播放曲目", NoticeTone.INFO)
             return
         }
         val idx = ordered.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
-        playbackController.playQueue(ordered, idx)
+        val source = QueueSource.playlist(playlist.id, playlist.name)
+        val preferredMode = playlist.resolvedDefaultPlayMode
+        val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = preferredMode)
+        playbackController.playQueue(ordered, idx, source = source, playModeOverride = modeOverride)
+        if (preferredMode != null) {
+            postMessage("已按歌单偏好切换为：${preferredMode.labelZh}", NoticeTone.INFO)
+        }
     }
 
     fun toggleFavorite(track: TrackItem) {
@@ -487,7 +671,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 val snapshot = gateway.loadLibrary()
                 _uiState.update { it.copy(tracks = snapshot.tracks) }
             }.onFailure { err ->
-                postMessage("更新收藏状态失败：${err.message ?: "未知错误"}")
+                postError("更新收藏状态失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -508,9 +692,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 val snapshot = gateway.loadLibrary()
                 playbackController.syncLibraryTracks(snapshot.tracks)
                 _uiState.update { it.copy(tracks = snapshot.tracks, playlists = snapshot.playlists) }
-                postMessage("已删除：${track.title}")
+                postSuccess("已删除：${track.title}")
             }.onFailure { err ->
-                postMessage("删除失败：${err.message ?: "未知错误"}")
+                postError("删除失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -522,39 +706,35 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 val snapshot = gateway.loadLibrary()
                 playbackController.syncLibraryTracks(snapshot.tracks)
                 _uiState.update { it.copy(tracks = snapshot.tracks) }
-                postMessage(if (count > 0) "已智能整理 $count 首曲目标题" else "曲目标题已很干净")
+                postSuccess(if (count > 0) "已整理 $count 首曲目标题" else "曲目标题已很干净")
             }.onFailure { err ->
-                postMessage("整理歌名失败：${err.message ?: "未知错误"}")
+                postError("整理歌名失败：${err.message ?: "未知错误"}")
             }
         }
     }
 
-    fun cyclePlayMode() {
+    fun cyclePlayMode(silent: Boolean = false) {
+        playlistModeOverrideActive = false
         val mode = playbackController.cyclePlayMode()
         viewModelScope.launch {
             runCatching {
                 val updated = gateway.patchSettings(SettingsPatch(playMode = mode.wireValue))
                 _uiState.update { it.copy(settings = updated) }
             }.onFailure { err ->
-                postMessage("保存播放模式失败：${err.message ?: "未知错误"}")
+                postError("保存播放模式失败：${err.message ?: "未知错误"}")
             }
         }
-        postMessage("播放模式：${mode.labelZh}")
+        if (ToastNoticePolicy.shouldEmitForPlayModeCycle(silent)) {
+            postMessage(mode.labelZh, NoticeTone.INFO)
+        }
     }
 
     fun setPlaybackSpeed(speed: Float) {
         playbackController.setPlaybackSpeed(speed)
-        postMessage("倍速：${speed}x")
     }
 
     fun setSleepTimer(option: SleepTimerOption) {
         playbackController.setSleepTimer(option)
-        val msg = when (option) {
-            SleepTimerOption.OFF -> "已关闭定时停止"
-            SleepTimerOption.AFTER_CURRENT_TRACK -> "定时关闭：播完本首后暂停"
-            else -> "定时关闭：${option.labelZh}后暂停"
-        }
-        postMessage(msg)
     }
 
     // --- Lyrics Closure (Search / Apply / Paste / Delete+Refresh) ---
@@ -569,12 +749,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 .onSuccess { results ->
                     _uiState.update { it.copy(isSearchingLyrics = false, lyricSearchResults = results) }
                     if (results.isEmpty()) {
-                        postMessage("未搜索到匹配歌词，可尝试简化关键词")
+                        postMessage("未找到匹配歌词，可尝试简化关键词", NoticeTone.INFO)
                     }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isSearchingLyrics = false) }
-                    postMessage("搜索歌词失败：${err.message ?: "未知错误"}")
+                    postError("搜索歌词失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -587,10 +767,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             runCatching { gateway.saveLyrics(track.id, payload, offset) }
                 .onSuccess { doc ->
                     playbackController.applySavedLyrics(doc)
-                    postMessage("已切换歌词：${candidate.title}")
+                    postSuccess("已切换歌词")
                 }
                 .onFailure { err ->
-                    postMessage("应用歌词失败：${err.message ?: "未知错误"}")
+                    postError("应用歌词失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -599,7 +779,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         val track = playbackController.state.value.currentTrack ?: return
         val clean = rawText.trim()
         if (clean.isEmpty()) {
-            postMessage("歌词内容不能为空")
+            postError("歌词内容不能为空")
             return
         }
         val offset = playbackController.state.value.lyricOffsetSec
@@ -607,10 +787,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             runCatching { gateway.saveLyrics(track.id, clean, offset) }
                 .onSuccess { doc ->
                     playbackController.applySavedLyrics(doc)
-                    postMessage("已保存自定义歌词（共 ${doc.lines.size} 行）")
+                    postSuccess("已保存自定义歌词（${doc.lines.size} 行）")
                 }
                 .onFailure { err ->
-                    postMessage("保存歌词失败：${err.message ?: "未知错误"}")
+                    postError("保存歌词失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -622,9 +802,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 gateway.deleteLyrics(track.id)
                 val fresh = gateway.getLyrics(track.id, refresh = true)
                 playbackController.applySavedLyrics(fresh)
-                postMessage(if (fresh.lines.isNotEmpty()) "已重置并重新拉取歌词" else "已清除自定义歌词")
+                postSuccess(if (fresh.lines.isNotEmpty()) "已重新匹配歌词" else "已清除自定义歌词")
             }.onFailure { err ->
-                postMessage("重刷歌词失败：${err.message ?: "未知错误"}")
+                postError("重刷歌词失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -637,9 +817,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 gateway.createPlaylist(name)
                 val snapshot = gateway.loadLibrary()
                 _uiState.update { it.copy(playlists = snapshot.playlists) }
-                postMessage("已创建歌单：$name")
+                postSuccess("已创建歌单「$name」")
             }.onFailure { err ->
-                postMessage("创建歌单失败：${err.message ?: "未知错误"}")
+                postError("创建歌单失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -647,7 +827,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun renamePlaylist(playlistId: String, newName: String) {
         val clean = newName.trim()
         if (clean.isEmpty()) {
-            postMessage("歌单名称不能为空")
+            postError("歌单名称不能为空")
             return
         }
         viewModelScope.launch {
@@ -655,9 +835,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 gateway.updatePlaylist(playlistId, name = clean)
                 val snapshot = gateway.loadLibrary()
                 _uiState.update { it.copy(playlists = snapshot.playlists) }
-                postMessage("已重命名歌单为「$clean」")
+                postSuccess("已重命名为「$clean」")
             }.onFailure { err ->
-                postMessage("重命名失败：${err.message ?: "未知错误"}")
+                postError("重命名失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -669,9 +849,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 gateway.updatePlaylist(playlistId, trackIds = (playlist.trackIds + trackId).distinct())
                 val snapshot = gateway.loadLibrary()
                 _uiState.update { it.copy(playlists = snapshot.playlists) }
-                postMessage("已添加到歌单「${playlist.name}」")
+                postSuccess("已加入歌单「${playlist.name}」")
             }.onFailure { err ->
-                postMessage("添加到歌单失败：${err.message ?: "未知错误"}")
+                postError("添加到歌单失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -684,7 +864,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 val snapshot = gateway.loadLibrary()
                 _uiState.update { it.copy(playlists = snapshot.playlists) }
             }.onFailure { err ->
-                postMessage("移出歌单失败：${err.message ?: "未知错误"}")
+                postError("移出歌单失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -695,21 +875,69 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 gateway.deletePlaylist(playlist.id)
                 val snapshot = gateway.loadLibrary()
                 _uiState.update { it.copy(playlists = snapshot.playlists) }
-                postMessage("已删除歌单「${playlist.name}」")
+                postSuccess("已删除歌单「${playlist.name}」")
             }.onFailure { err ->
-                postMessage("删除歌单失败：${err.message ?: "未知错误"}")
+                postError("删除歌单失败：${err.message ?: "未知错误"}")
             }
         }
     }
 
-    fun playPlaylist(playlist: PlaylistItem) {
+    fun createPlaylistAndAddTrack(name: String, trackId: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) {
+            postError("歌单名称不能为空")
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                gateway.createPlaylist(clean, listOf(trackId))
+                val snapshot = gateway.loadLibrary()
+                _uiState.update { it.copy(playlists = snapshot.playlists) }
+                postSuccess("已创建并加入歌单「$clean」")
+            }.onFailure { err ->
+                postError("创建歌单失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun setPlaylistDefaultPlayMode(playlistId: String, mode: PlayMode?) {
+        viewModelScope.launch {
+            runCatching {
+                gateway.updatePlaylist(
+                    playlistId = playlistId,
+                    defaultPlayMode = mode?.wireValue,
+                    updateDefaultPlayMode = true,
+                )
+                val snapshot = gateway.loadLibrary()
+                _uiState.update { it.copy(playlists = snapshot.playlists) }
+                postSuccess(
+                    if (mode == null) "歌单默认模式：跟随全局" else "歌单默认模式：${mode.labelZh}",
+                )
+            }.onFailure { err ->
+                postError("更新歌单默认播放模式失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun playPlaylist(playlist: PlaylistItem, forceShuffle: Boolean = false) {
         val trackMap = _uiState.value.tracks.associateBy { it.id }
         val ordered = playlist.trackIds.mapNotNull { trackMap[it] }
         if (ordered.isEmpty()) {
-            postMessage("歌单暂无可播放曲目")
+            postMessage("歌单暂无可播放曲目", NoticeTone.INFO)
             return
         }
-        playbackController.playQueue(ordered, 0)
+        val source = QueueSource.playlist(playlist.id, playlist.name)
+        if (forceShuffle) {
+            playlistModeOverrideActive = true
+            playbackController.playQueueShuffled(ordered, source = source)
+            return
+        }
+        val preferredMode = playlist.resolvedDefaultPlayMode
+        val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = preferredMode)
+        playbackController.playQueue(ordered, 0, source = source, playModeOverride = modeOverride)
+        if (preferredMode != null) {
+            postMessage("已按歌单偏好切换为：${preferredMode.labelZh}", NoticeTone.INFO)
+        }
     }
 
     // --- Discover / Search / Favorites (with Refresh & Pagination) ---
@@ -740,7 +968,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 .onFailure { err ->
                     val detail = err.message ?: "网络连接失败，请稍后重试"
                     _uiState.update { it.copy(isLoadingDiscover = false, discoverError = detail) }
-                    if (!silent) postMessage("刷新推荐失败：$detail")
+                    if (!silent) postError("刷新推荐失败：$detail")
                 }
         }
     }
@@ -767,7 +995,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isLoadingDiscover = false) }
-                    postMessage("加载更多推荐失败：${err.message ?: "未知错误"}")
+                    postError("加载更多推荐失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -779,7 +1007,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun runSearch() {
         val q = _uiState.value.searchQuery.trim()
         if (q.isEmpty()) {
-            postMessage("请输入搜索关键词")
+            postError("请输入搜索关键词")
             return
         }
         searchJob?.cancel()
@@ -807,7 +1035,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             searchError = detail,
                         )
                     }
-                    postMessage("搜索失败：$detail")
+                    postError("搜索失败：$detail")
                 }
         }
     }
@@ -835,7 +1063,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isSearching = false) }
-                    postMessage("加载更多搜索结果失败：${err.message ?: "未知错误"}")
+                    postError("加载更多搜索结果失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -870,7 +1098,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 .onFailure { err ->
                     val detail = err.message ?: "网络连接失败，请稍后重试"
                     _uiState.update { it.copy(isLoadingFav = false, favError = if (silent && !it.settings.hasCookie) null else detail) }
-                    if (!silent) postMessage("加载收藏夹失败：$detail")
+                    if (!silent) postError("加载收藏夹失败：$detail")
                 }
         }
     }
@@ -894,7 +1122,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 .onFailure { err ->
                     val detail = err.message ?: "加载收藏夹内容失败"
                     _uiState.update { it.copy(isLoadingFav = false, favItems = emptyList(), hasMoreFav = false, favError = detail) }
-                    postMessage("加载收藏夹内容失败：$detail")
+                    postError("加载收藏夹内容失败：$detail")
                 }
         }
     }
@@ -922,7 +1150,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isLoadingFav = false) }
-                    postMessage("加载更多收藏失败：${err.message ?: "未知错误"}")
+                    postError("加载更多收藏失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -936,7 +1164,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 StreamResolutionRegistry.clear()
                 _uiState.update { it.copy(settings = updated) }
             }.onFailure { err ->
-                postMessage("更新音质设置失败：${err.message ?: "未知错误"}")
+                postError("更新音质设置失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -950,7 +1178,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 _uiState.update { it.copy(settings = updated) }
             }.onFailure { err ->
-                postMessage("更新缓存开关失败：${err.message ?: "未知错误"}")
+                postError("更新缓存开关失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -964,9 +1192,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     mediaCacheManager.refreshStats()
                 }
                 _uiState.update { it.copy(settings = updated, cacheStats = stats) }
-                postMessage("缓存上限已设为 ${MediaCacheManager.formatCacheLimitLabel(limitMb)}")
             }.onFailure { err ->
-                postMessage("更新缓存上限失败：${err.message ?: "未知错误"}")
+                postError("更新缓存上限失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -979,9 +1206,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     mediaCacheManager.clearAll()
                 }
                 _uiState.update { it.copy(cacheStats = stats, cachedTrackKeys = emptySet()) }
-                postMessage("已清空本地音频缓存")
+                postSuccess("已清理本地音频缓存")
             }.onFailure { err ->
-                postMessage("清理缓存失败：${err.message ?: "未知错误"}")
+                postError("清理缓存失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -995,7 +1222,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     startQrAutoPolling()
                 }
                 .onFailure { err ->
-                    postMessage("创建二维码失败：${err.message ?: "未知错误"}")
+                    postError("创建二维码失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -1047,7 +1274,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         stopQrAutoPolling()
                         _uiState.update { it.copy(showQrDialog = false) }
                         refreshAll()
-                        postMessage("B 站扫码登录成功")
+                        postSuccess("B 站扫码登录成功")
                     }
                     QrLoginStatus.EXPIRED, QrLoginStatus.ERROR -> {
                         stopQrAutoPolling()
@@ -1083,9 +1310,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 val updated = gateway.loginWithCookie(sessdata, biliJct, dedeUserId)
                 _uiState.update { it.copy(settings = updated, showCookieDialog = false) }
                 refreshFavorites(silent = true)
-                postMessage("Cookie 校验通过并已加密保存")
+                postSuccess("登录成功")
             }.onFailure { err ->
-                postMessage("登录失败：${err.message ?: "Cookie 无效或已过期"}")
+                postError("登录失败：${err.message ?: "Cookie 无效或已过期"}")
             }
         }
     }
@@ -1107,9 +1334,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         favError = null,
                     )
                 }
-                postMessage("已退出登录并清除加密凭据")
+                postSuccess("已退出登录")
             }.onFailure { err ->
-                postMessage("退出登录失败：${err.message ?: "未知错误"}")
+                postError("退出登录失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -1123,7 +1350,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 .onFailure { err ->
-                    postMessage("导出失败：${err.message ?: "未知错误"}")
+                    postError("导出失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -1145,10 +1372,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             showExportImportDialog = false,
                         )
                     }
-                    postMessage("已导入脱敏曲库（共 ${snapshot.tracks.size} 首曲目）")
+                    postSuccess("已导入曲库（共 ${snapshot.tracks.size} 首）")
                 }
                 .onFailure { err ->
-                    postMessage("导入失败：${err.message ?: "未知错误"}")
+                    postError("导入失败：${err.message ?: "未知错误"}")
                 }
         }
     }
@@ -1162,9 +1389,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         out.write(json.toByteArray(Charsets.UTF_8))
                     } ?: throw IllegalStateException("无法写入所选文件")
                 }
-                postMessage("已导出脱敏 library.json 到文件")
+                postSuccess("已导出曲库备份文件")
             }.onFailure { err ->
-                postMessage("导出文件失败：${err.message ?: "未知错误"}")
+                postError("导出文件失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -1186,9 +1413,201 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         showExportImportDialog = false,
                     )
                 }
-                postMessage("已从文件导入脱敏曲库（共 ${snapshot.tracks.size} 首曲目）")
+                postSuccess("已导入曲库（共 ${snapshot.tracks.size} 首）")
             }.onFailure { err ->
-                postMessage("导入文件失败：${err.message ?: "未知错误"}")
+                postError("导入文件失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    // --- In-App Update Check, Download & Install (Batch U3) ---
+
+    private fun scheduleAutoUpdateCheck() {
+        autoUpdateJob?.cancel()
+        autoUpdateJob = viewModelScope.launch {
+            delay(UpdateManager.AUTO_CHECK_STARTUP_DELAY_MS)
+            val nowMs = System.currentTimeMillis()
+            if (!UpdateManager.shouldAutoCheck(
+                    autoEnabled = updateManager.isAutoCheckEnabled(),
+                    lastCheckMs = updateManager.lastCheckEpochMs(),
+                    nowMs = nowMs,
+                )
+            ) {
+                return@launch
+            }
+            runCatching {
+                gateway.checkUpdate(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    target = UpdateManager.TARGET_ANDROID_ARM64,
+                )
+            }.onSuccess { info ->
+                updateManager.recordLastCheckEpochMs(System.currentTimeMillis())
+                if (info.hasUpdate) {
+                    val shouldPrompt = UpdateManager.shouldPromptUpdate(
+                        info = info,
+                        ignoredVersion = updateManager.ignoredVersion(),
+                        isManual = false,
+                    )
+                    _uiState.update { st ->
+                        st.copy(
+                            availableUpdate = info,
+                            showUpdateDialog = st.showUpdateDialog || shouldPrompt,
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(availableUpdate = null) }
+                }
+            }
+            // Silent on network/check error during automatic startup check (zero toast).
+        }
+    }
+
+    fun checkForUpdatesManual() {
+        if (_uiState.value.isCheckingUpdate) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingUpdate = true) }
+            runCatching {
+                gateway.checkUpdate(
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    target = UpdateManager.TARGET_ANDROID_ARM64,
+                )
+            }.onSuccess { info ->
+                updateManager.recordLastCheckEpochMs(System.currentTimeMillis())
+                val shouldPrompt = UpdateManager.shouldPromptUpdate(
+                    info = info,
+                    ignoredVersion = updateManager.ignoredVersion(),
+                    isManual = true,
+                )
+                if (shouldPrompt) {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = info,
+                            showUpdateDialog = true,
+                            updateDownloadState = UpdateDownloadState.Idle,
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(isCheckingUpdate = false, availableUpdate = null) }
+                    postSuccess("已是最新版本 v${BuildConfig.VERSION_NAME}")
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isCheckingUpdate = false) }
+                postError("检查更新失败：${err.message ?: "请检查网络后重试"}")
+            }
+        }
+    }
+
+    fun setAutoCheckUpdate(enabled: Boolean) {
+        updateManager.setAutoCheckEnabled(enabled)
+        _uiState.update { it.copy(autoCheckUpdate = enabled) }
+    }
+
+    fun openUpdateDialog() {
+        if (_uiState.value.availableUpdate != null) {
+            _uiState.update { it.copy(showUpdateDialog = true) }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update { it.copy(showUpdateDialog = false) }
+    }
+
+    fun ignoreUpdateVersion(version: String) {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        updateManager.setIgnoredVersion(version)
+        _uiState.update {
+            it.copy(
+                showUpdateDialog = false,
+                updateDownloadState = UpdateDownloadState.Idle,
+            )
+        }
+        val clean = UpdateManager.normalizeVersion(version)
+        if (clean.isNotEmpty()) {
+            postMessage("已忽略版本 v$clean", NoticeTone.INFO)
+        }
+    }
+
+    fun downloadAndInstallUpdate(info: UpdateCheckInfo) {
+        val currentState = _uiState.value.updateDownloadState
+        if (currentState is UpdateDownloadState.ReadyToInstall && currentState.apkFile.exists()) {
+            launchInstallerForApk(currentState.apkFile)
+            return
+        }
+        if (currentState is UpdateDownloadState.NeedsInstallPermission && currentState.apkFile.exists()) {
+            launchInstallerForApk(currentState.apkFile)
+            return
+        }
+
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    updateDownloadState = UpdateDownloadState.Downloading(
+                        downloadedBytes = 0L,
+                        totalBytes = info.assetSizeBytes ?: -1L,
+                    ),
+                )
+            }
+            when (
+                val result = updateManager.downloadApk(
+                    info = info,
+                    onProgress = { downloaded, total ->
+                        _uiState.update {
+                            it.copy(
+                                updateDownloadState = UpdateDownloadState.Downloading(downloaded, total),
+                            )
+                        }
+                    },
+                    onVerifying = {
+                        _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Verifying) }
+                    },
+                )
+            ) {
+                is UpdateDownloadResult.ReadyToInstall -> {
+                    launchInstallerForApk(result.apkFile)
+                }
+                is UpdateDownloadResult.Failed -> {
+                    _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Error(result.message)) }
+                    postError(result.message)
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Idle) }
+    }
+
+    fun retryInstallDownloadedUpdate() {
+        val apkFile = when (val st = _uiState.value.updateDownloadState) {
+            is UpdateDownloadState.ReadyToInstall -> st.apkFile
+            is UpdateDownloadState.NeedsInstallPermission -> st.apkFile
+            else -> null
+        } ?: return
+        launchInstallerForApk(apkFile)
+    }
+
+    private fun launchInstallerForApk(apkFile: File) {
+        when (val result = updateManager.launchApkInstaller(app, apkFile)) {
+            UpdateInstallLaunchResult.Launched -> {
+                _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.ReadyToInstall(apkFile)) }
+            }
+            UpdateInstallLaunchResult.PermissionRequired -> {
+                _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.NeedsInstallPermission(apkFile)) }
+                val opened = updateManager.openUnknownAppSourcesSettings(app)
+                if (opened) {
+                    postMessage("请开启「允许安装未知应用」后返回继续安装", NoticeTone.INFO)
+                } else {
+                    postError("请在系统设置中允许 BiliWave 安装应用更新")
+                }
+            }
+            is UpdateInstallLaunchResult.Failed -> {
+                _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Error(result.message)) }
+                postError(result.message)
             }
         }
     }
@@ -1200,17 +1619,66 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         favJob?.cancel()
         resolveJob?.cancel()
         lyricSearchJob?.cancel()
+        autoUpdateJob?.cancel()
+        updateDownloadJob?.cancel()
         // NOTE (A-02): Do NOT release `playbackController` here — it is process-scoped in BiliWaveApplication!
         super.onCleared()
     }
 
+    data class QueueModeResolution(
+        val playModeOverride: PlayMode?,
+        val nextOverrideActive: Boolean,
+    )
+
     companion object {
         private const val QR_POLL_INTERVAL_MS = 2_000L
+
+        /**
+         * Resolves the effective [PlayMode] override when starting a queue from a Playlist or Library.
+         *
+         * - If the target playlist specifies a `defaultPlayMode`, applies it and marks temporary override active.
+         * - If a temporary override was active and the user switches to a follow-global playlist or Library view,
+         *   reverts cleanly back to [globalPlayMode] and clears the temporary override flag.
+         * - Otherwise leaves the current active mode unchanged (`playModeOverride = null`).
+         */
+        fun resolveEffectiveModeForQueueStart(
+            playlistDefaultMode: PlayMode?,
+            globalPlayMode: PlayMode,
+            wasOverrideActive: Boolean,
+        ): QueueModeResolution = when {
+            playlistDefaultMode != null -> QueueModeResolution(
+                playModeOverride = playlistDefaultMode,
+                nextOverrideActive = true,
+            )
+            wasOverrideActive -> QueueModeResolution(
+                playModeOverride = globalPlayMode,
+                nextOverrideActive = false,
+            )
+            else -> QueueModeResolution(
+                playModeOverride = null,
+                nextOverrideActive = false,
+            )
+        }
 
         fun isTrackCachedForUi(track: TrackItem, cachedTrackKeys: Set<String>): Boolean {
             if (!track.localPath.isNullOrBlank()) return true
             if (track.cached) return true
             return cachedTrackKeys.contains(MediaCacheManager.cacheKeyForTrack(track))
+        }
+
+        fun resolveLibraryQueueSource(state: BiliWaveUiState): QueueSource {
+            val query = state.librarySearchQuery.trim()
+            return when {
+                query.isNotEmpty() -> QueueSource.librarySearch(query)
+                state.favoritesOnly && state.cachedOnly -> QueueSource(
+                    type = QueueSourceType.LIBRARY_FAVORITES,
+                    id = "library_favorites_cached",
+                    label = "我喜欢 · 离线已缓存",
+                )
+                state.favoritesOnly -> QueueSource.libraryFavorites()
+                state.cachedOnly -> QueueSource.libraryCached()
+                else -> QueueSource.libraryAll()
+            }
         }
 
         fun filterLibraryTracks(state: BiliWaveUiState): List<TrackItem> {

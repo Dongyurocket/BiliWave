@@ -423,6 +423,40 @@ impl Deref for EnrichedTrack {
     }
 }
 
+/// 歌单级默认播放模式扩展键名（仅在非跟随全局时持久化到 `Playlist.extra`）。
+pub const PLAYLIST_DEFAULT_PLAY_MODE_KEY: &str = "defaultPlayMode";
+
+/// 校验并归一化歌单级 `defaultPlayMode` 字符串：
+/// - `""` 与 `"follow_global"` 返回 `Ok(None)`（清除，恢复跟随全局）；
+/// - `"sequence"` 与 `"list_loop"` 归一化为 `Ok(Some("list_loop"))`；
+/// - `"shuffle"` / `"single"` / `"order_once"` 原样保留；
+/// - 其他值返回 `CoreError::InvalidArgument`。
+pub fn normalize_playlist_default_play_mode(raw: &str) -> Result<Option<&'static str>, CoreError> {
+    match raw.trim() {
+        "" | "follow_global" => Ok(None),
+        "sequence" | "list_loop" => Ok(Some("list_loop")),
+        "shuffle" => Ok(Some("shuffle")),
+        "single" => Ok(Some("single")),
+        "order_once" => Ok(Some("order_once")),
+        other => Err(CoreError::InvalidArgument(format!(
+            "字段 `defaultPlayMode` 无效：{other}（仅支持 list_loop、shuffle、single、order_once、follow_global 或空值）"
+        ))),
+    }
+}
+
+/// 从 JSON 值解析歌单级 `defaultPlayMode`：支持 `null`（清除）或合法模式字符串。
+pub fn parse_playlist_default_play_mode_value(
+    value: &Value,
+) -> Result<Option<&'static str>, CoreError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => normalize_playlist_default_play_mode(text),
+        _ => Err(CoreError::InvalidArgument(
+            "字段 `defaultPlayMode` 必须是字符串或 null".to_string(),
+        )),
+    }
+}
+
 /// 歌单：由 id、名称、曲目引用与创建时间组成。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -440,6 +474,56 @@ pub struct Playlist {
     /// 未知/未来扩展字段，原样保留。
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl Playlist {
+    /// 读取歌单级可选默认播放模式（归一化旧值 `"sequence"` → `"list_loop"`；
+    /// 未设置或无效时返回 `None`，表示跟随全局播放模式）。
+    pub fn default_play_mode(&self) -> Option<&'static str> {
+        self.extra
+            .get(PLAYLIST_DEFAULT_PLAY_MODE_KEY)
+            .and_then(Value::as_str)
+            .and_then(|raw| normalize_playlist_default_play_mode(raw).ok().flatten())
+    }
+
+    /// 设置或清除歌单级可选默认播放模式：
+    /// - 合法模式写入 `extra["defaultPlayMode"]`（`"sequence"` 归一化为 `"list_loop"`）；
+    /// - `None`、`Some("")` 或 `Some("follow_global")` 从 `extra` 移除该键以保持 v1 JSON 干净；
+    /// - 非法模式字符串返回 `CoreError::InvalidArgument` 且不改动 `extra`。
+    pub fn set_default_play_mode(&mut self, mode: Option<&str>) -> Result<(), CoreError> {
+        let normalized = match mode {
+            None => None,
+            Some(raw) => normalize_playlist_default_play_mode(raw)?,
+        };
+        match normalized {
+            Some(canonical) => {
+                self.extra.insert(
+                    PLAYLIST_DEFAULT_PLAY_MODE_KEY.to_string(),
+                    Value::String(canonical.to_string()),
+                );
+            }
+            None => {
+                self.extra.remove(PLAYLIST_DEFAULT_PLAY_MODE_KEY);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 歌单更新补丁（支持重命名、替换有序曲目列表、单条增删与可选 `defaultPlayMode`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaylistPatch {
+    /// 新歌单名（去空白后非空才生效）。
+    pub name: Option<String>,
+    /// 整体替换有序曲目 id 列表（过滤空串并去重，先于 `add_track_id` / `remove_track_id` 应用）。
+    pub track_ids: Option<Vec<String>>,
+    /// 追加单条曲目 id（若已存在则不重复追加）。
+    pub add_track_id: Option<String>,
+    /// 移除单条曲目 id。
+    pub remove_track_id: Option<String>,
+    /// 歌单级默认播放模式更新：`None` 保持不变；`Some(None)` 清除（恢复跟随全局）；
+    /// `Some(Some(raw))` 校验并设置（`""` / `"follow_global"` 同样清除）。
+    pub default_play_mode: Option<Option<String>>,
 }
 
 /// `library.json` v1 文档。
@@ -1236,11 +1320,13 @@ impl LibraryStore {
         Ok(playlist)
     }
 
-    /// 更新歌单：支持重命名、去重追加 `addTrackId`、移除 `removeTrackId`。
-    pub fn patch_playlist<P: PatchSource>(
+    /// 以类型化补丁原子更新歌单（名称、有序曲目列表、单条增删与可选 `defaultPlayMode`）并落盘。
+    ///
+    /// 若校验失败（如非法 `defaultPlayMode`），不会改动内存文档或落盘。
+    pub fn update_playlist(
         &mut self,
         playlist_id: &str,
-        patch: P,
+        patch: &PlaylistPatch,
     ) -> Result<Playlist, CoreError> {
         let index = self
             .document
@@ -1248,40 +1334,93 @@ impl LibraryStore {
             .iter()
             .position(|playlist| playlist.id == playlist_id)
             .ok_or_else(|| CoreError::not_found("歌单不存在"))?;
-        let entries = patch.to_patch_entries()?;
-
-        let mut name_patch: Option<String> = None;
-        let mut add_track_id: Option<String> = None;
-        let mut remove_track_id: Option<String> = None;
-        for (key, value) in entries {
-            match key.as_str() {
-                "name" => name_patch = Some(json_value_to_string(&key, &value)?),
-                "addTrackId" => add_track_id = Some(json_value_to_string(&key, &value)?),
-                "removeTrackId" => remove_track_id = Some(json_value_to_string(&key, &value)?),
-                _ => {}
-            }
-        }
 
         let mut playlist = self.document.playlists[index].clone();
-        // 与基线一致：固定按 name → addTrackId → removeTrackId 顺序应用。
-        if let Some(raw_name) = name_patch {
+        // 与基线一致：固定按 name → trackIds → addTrackId → removeTrackId → defaultPlayMode 顺序应用。
+        if let Some(raw_name) = &patch.name {
             let trimmed = raw_name.trim();
             if !trimmed.is_empty() {
                 playlist.name = trimmed.to_string();
             }
         }
-        if let Some(track_id) = add_track_id {
-            if !playlist.track_ids.iter().any(|id| id == &track_id) {
-                playlist.track_ids.push(track_id);
+        if let Some(new_ids) = &patch.track_ids {
+            let mut deduped = Vec::with_capacity(new_ids.len());
+            for id in new_ids {
+                if !id.is_empty() && !deduped.contains(id) {
+                    deduped.push(id.clone());
+                }
+            }
+            playlist.track_ids = deduped;
+        }
+        if let Some(track_id) = &patch.add_track_id {
+            if !playlist.track_ids.iter().any(|id| id == track_id) {
+                playlist.track_ids.push(track_id.clone());
             }
         }
-        if let Some(track_id) = remove_track_id {
-            playlist.track_ids.retain(|id| id != &track_id);
+        if let Some(track_id) = &patch.remove_track_id {
+            playlist.track_ids.retain(|id| id != track_id);
+        }
+        if let Some(mode_update) = &patch.default_play_mode {
+            playlist.set_default_play_mode(mode_update.as_deref())?;
         }
 
         self.document.playlists[index] = playlist.clone();
         self.save()?;
         Ok(playlist)
+    }
+
+    /// 更新歌单：支持重命名、替换 `trackIds`、去重追加 `addTrackId`、移除 `removeTrackId`
+    /// 以及可选歌单级 `defaultPlayMode`（传入 `""`、`"follow_global"` 或 `null` 时清除）。
+    pub fn patch_playlist<P: PatchSource>(
+        &mut self,
+        playlist_id: &str,
+        patch: P,
+    ) -> Result<Playlist, CoreError> {
+        // 先校验歌单是否存在，保持缺失歌单固定返回 NotFound 的既有语义。
+        if self.get_playlist(playlist_id).is_none() {
+            return Err(CoreError::not_found("歌单不存在"));
+        }
+        let entries = patch.to_patch_entries()?;
+
+        let mut typed = PlaylistPatch::default();
+        for (key, value) in entries {
+            match key.as_str() {
+                "name" => {
+                    if !value.is_null() {
+                        typed.name = Some(json_value_to_string(&key, &value)?);
+                    }
+                }
+                "trackIds" => {
+                    if !value.is_null() {
+                        let arr = value.as_array().ok_or_else(|| {
+                            CoreError::InvalidArgument("字段 `trackIds` 必须是字符串数组".to_string())
+                        })?;
+                        let mut ids = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            ids.push(json_value_to_string("trackIds[]", item)?);
+                        }
+                        typed.track_ids = Some(ids);
+                    }
+                }
+                "addTrackId" => {
+                    if !value.is_null() {
+                        typed.add_track_id = Some(json_value_to_string(&key, &value)?);
+                    }
+                }
+                "removeTrackId" => {
+                    if !value.is_null() {
+                        typed.remove_track_id = Some(json_value_to_string(&key, &value)?);
+                    }
+                }
+                "defaultPlayMode" => {
+                    let normalized = parse_playlist_default_play_mode_value(&value)?;
+                    typed.default_play_mode = Some(normalized.map(str::to_string));
+                }
+                _ => {}
+            }
+        }
+
+        self.update_playlist(playlist_id, &typed)
     }
 
     /// 幂等删除歌单（不存在也视为成功）。
@@ -3062,5 +3201,141 @@ mod tests {
         let stats = store.delete_track(&ch2_id, &cache).unwrap();
         assert!(!shared_audio.exists(), "删除最后一章后应清理共享缓存");
         assert_eq!(stats.cached_count, 0);
+    }
+
+    #[test]
+    fn settings_play_mode_keeps_sequence_default_and_accepts_four_state_modes() {
+        let (_tmp, paths, cache, mut store) = new_store("library-settings-playmode");
+        assert_eq!(Settings::default().play_mode, "sequence");
+        assert_eq!(store.settings().play_mode, "sequence");
+
+        for mode in ["list_loop", "shuffle", "single", "order_once", "sequence"] {
+            let result = store
+                .patch_settings(serde_json::json!({ "playMode": mode }), &cache)
+                .unwrap();
+            assert_eq!(result.settings.play_mode, mode);
+            assert_eq!(store.settings_view().play_mode, mode);
+
+            let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
+            assert_eq!(reloaded.settings().play_mode, mode);
+        }
+    }
+
+    #[test]
+    fn playlist_default_play_mode_set_normalize_clear_reject_and_round_trip() {
+        let (_tmp, paths, _cache, mut store) = new_store("library-playlist-default-mode");
+        let created = store.create_playlist("助眠歌单").unwrap();
+        let pid = created.id.clone();
+
+        // 默认歌单不写入 defaultPlayMode，保持干净的 v1 JSON。
+        assert_eq!(created.default_play_mode(), None);
+        assert!(!created.extra.contains_key(PLAYLIST_DEFAULT_PLAY_MODE_KEY));
+        let disk_initial = read_json(&paths.library_file);
+        assert!(disk_initial["playlists"][0].get("defaultPlayMode").is_none());
+
+        // 合法 4 态设置与持久化往返。
+        for mode in ["list_loop", "shuffle", "single", "order_once"] {
+            let updated = store
+                .patch_playlist(&pid, serde_json::json!({ "defaultPlayMode": mode }))
+                .unwrap();
+            assert_eq!(updated.default_play_mode(), Some(mode));
+            assert_eq!(
+                updated.extra.get(PLAYLIST_DEFAULT_PLAY_MODE_KEY),
+                Some(&serde_json::json!(mode))
+            );
+            let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
+            assert_eq!(
+                reloaded.get_playlist(&pid).unwrap().default_play_mode(),
+                Some(mode)
+            );
+            let disk = read_json(&paths.library_file);
+            assert_eq!(disk["playlists"][0]["defaultPlayMode"], mode);
+        }
+
+        // 旧值 "sequence" 归一化为 "list_loop"。
+        let normalized = store
+            .update_playlist(
+                &pid,
+                &PlaylistPatch {
+                    default_play_mode: Some(Some("sequence".to_string())),
+                    ..PlaylistPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(normalized.default_play_mode(), Some("list_loop"));
+        assert_eq!(
+            read_json(&paths.library_file)["playlists"][0]["defaultPlayMode"],
+            "list_loop"
+        );
+
+        // 未携带 defaultPlayMode 的普通更新不覆盖既有模式。
+        let renamed = store
+            .patch_playlist(
+                &pid,
+                serde_json::json!({ "name": "睡前纯音乐", "addTrackId": "tr_001" }),
+            )
+            .unwrap();
+        assert_eq!(renamed.name, "睡前纯音乐");
+        assert_eq!(renamed.track_ids, vec!["tr_001".to_string()]);
+        assert_eq!(renamed.default_play_mode(), Some("list_loop"));
+
+        // 非法模式字符串或非字符串类型返回 InvalidArgument，且不破坏既有状态。
+        let err_str = store
+            .patch_playlist(
+                &pid,
+                serde_json::json!({ "name": "不应生效", "defaultPlayMode": "random_invalid" }),
+            )
+            .unwrap_err();
+        assert!(matches!(err_str, CoreError::InvalidArgument(_)));
+        let err_type = store
+            .patch_playlist(&pid, serde_json::json!({ "defaultPlayMode": 42 }))
+            .unwrap_err();
+        assert!(matches!(err_type, CoreError::InvalidArgument(_)));
+        let current = store.get_playlist(&pid).unwrap();
+        assert_eq!(current.name, "睡前纯音乐");
+        assert_eq!(current.default_play_mode(), Some("list_loop"));
+
+        // 通过 ""、"follow_global"、null 均可清除，且从 extra 与磁盘 JSON 中彻底移除键。
+        for clear_val in [
+            serde_json::json!(""),
+            serde_json::json!("follow_global"),
+            serde_json::Value::Null,
+        ] {
+            store
+                .patch_playlist(&pid, serde_json::json!({ "defaultPlayMode": "shuffle" }))
+                .unwrap();
+            assert_eq!(
+                store.get_playlist(&pid).unwrap().default_play_mode(),
+                Some("shuffle")
+            );
+
+            let cleared = store
+                .patch_playlist(&pid, serde_json::json!({ "defaultPlayMode": clear_val }))
+                .unwrap();
+            assert_eq!(cleared.default_play_mode(), None);
+            assert!(!cleared.extra.contains_key(PLAYLIST_DEFAULT_PLAY_MODE_KEY));
+
+            let disk = read_json(&paths.library_file);
+            assert!(
+                disk["playlists"][0].get("defaultPlayMode").is_none(),
+                "清除后磁盘 v1 JSON 不应残留 defaultPlayMode 键"
+            );
+            let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
+            assert_eq!(reloaded.get_playlist(&pid).unwrap().default_play_mode(), None);
+        }
+
+        // 手工写入旧值 "sequence" 的 library.json 在读取时自动归一化为 "list_loop"。
+        let mut disk = read_json(&paths.library_file);
+        disk["playlists"][0]["defaultPlayMode"] = serde_json::json!("sequence");
+        fs::write(
+            &paths.library_file,
+            serde_json::to_string_pretty(&disk).unwrap(),
+        )
+        .unwrap();
+        let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
+        assert_eq!(
+            reloaded.get_playlist(&pid).unwrap().default_play_mode(),
+            Some("list_loop")
+        );
     }
 }

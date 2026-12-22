@@ -104,7 +104,7 @@ class DynamicLruCacheEvictor(
  *
  * - Stores streamed Bilibili audio chunks under deterministic per-track cache keys
  *   (`bw_track_<cacheKeyOrTrackId>`), so CDN URL rotation never invalidates cached tracks.
- * - Supports live `autoCache` toggle, dynamic `maxCacheMB` limit (0 = unlimited),
+ * - Supports live `autoCache` toggle, dynamic `maxCacheMB` limit (-1 = unlimited, 0 = disabled),
  *   accurate disk usage & cached-track inventory, and one-click cache wipe.
  */
 @OptIn(UnstableApi::class)
@@ -142,7 +142,7 @@ class MediaCacheManager(
 
     fun updateSettings(autoCache: Boolean, maxCacheMB: Long) {
         autoCacheEnabled = autoCache
-        maxCacheMb = maxCacheMB.coerceAtLeast(0L)
+        maxCacheMb = if (maxCacheMB < 0L) UNLIMITED_CACHE_MB else maxCacheMB
         evictor.setMaxBytes(mbToBytes(maxCacheMb))
         runCatching {
             evictor.enforceLimit(cache)
@@ -253,14 +253,23 @@ class MediaCacheManager(
         const val CACHE_DIR_NAME = "media3_audio_cache"
         const val CACHE_KEY_PREFIX = "bw_track_"
         const val DEFAULT_MAX_CACHE_MB = 500L
+        const val UNLIMITED_CACHE_MB = -1L
 
-        val CACHE_LIMIT_OPTIONS_MB: List<Long> = listOf(300L, 500L, 1024L, 2048L, 0L)
+        /**
+         * Active cache limit presets shown when auto-cache is enabled.
+         * Uses [UNLIMITED_CACHE_MB] (-1) for "不限制" to match `biliwave-core`
+         * (`0` disables auto-cache; negative means unlimited).
+         */
+        val CACHE_LIMIT_OPTIONS_MB: List<Long> = listOf(300L, 500L, 1024L, UNLIMITED_CACHE_MB)
 
         fun formatCacheLimitLabel(mb: Long): String = when {
-            mb <= 0L -> "不限"
+            mb < 0L -> "不限制"
+            mb == 0L -> "不缓存"
             mb >= 1024L && mb % 1024L == 0L -> "${mb / 1024L} GB"
             else -> "$mb MB"
         }
+
+        fun effectiveActiveCacheLimitMb(mb: Long): Long = if (mb <= 0L) UNLIMITED_CACHE_MB else mb
 
         fun cacheKeyForTrack(track: TrackItem): String {
             val logicalId = track.cacheKey?.takeIf { it.isNotBlank() } ?: track.id

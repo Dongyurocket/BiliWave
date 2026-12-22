@@ -228,15 +228,24 @@ class LocalDemoCoreGateway(
         playlistId: String,
         name: String?,
         trackIds: List<String>?,
+        defaultPlayMode: String?,
+        updateDefaultPlayMode: Boolean,
     ): PlaylistItem = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureInitialized()
             val idx = document.playlists.indexOfFirst { it.id == playlistId }
             require(idx >= 0) { "未找到歌单：$playlistId" }
             val current = document.playlists[idx]
+            val shouldUpdateMode = updateDefaultPlayMode || defaultPlayMode != null
+            val nextDefaultPlayMode = if (shouldUpdateMode) {
+                PlayMode.normalizePlaylistDefaultWire(defaultPlayMode)
+            } else {
+                current.defaultPlayMode
+            }
             val updated = current.copy(
                 name = name?.trim()?.takeIf { it.isNotEmpty() } ?: current.name,
                 trackIds = trackIds?.distinct() ?: current.trackIds,
+                defaultPlayMode = nextDefaultPlayMode,
             )
             val next = document.playlists.toMutableList().apply { set(idx, updated) }
             document = document.copy(playlists = next)
@@ -549,6 +558,17 @@ class LocalDemoCoreGateway(
             snapshotUnlocked()
         }
     }
+
+    override suspend fun checkUpdate(
+        currentVersion: String,
+        target: String,
+    ): UpdateCheckInfo = UpdateCheckInfo(
+        currentVersion = currentVersion,
+        latestVersion = currentVersion,
+        tagName = if (currentVersion.startsWith("v", ignoreCase = true)) currentVersion else "v$currentVersion",
+        hasUpdate = false,
+        releaseUrl = "https://github.com/Dongyurocket/BiliWave/releases",
+    )
 
     private fun ensureInitialized() {
         if (!initialized) {

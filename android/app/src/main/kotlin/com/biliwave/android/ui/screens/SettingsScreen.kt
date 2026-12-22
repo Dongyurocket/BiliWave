@@ -9,31 +9,50 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,11 +63,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.biliwave.android.BuildConfig
+import com.biliwave.android.core.BiliUserInfo
 import com.biliwave.android.core.QrLoginStatus
 import com.biliwave.android.playback.MediaCacheManager
 import com.biliwave.android.ui.BiliWaveUiState
@@ -59,6 +81,119 @@ import com.biliwave.android.ui.theme.BiliWaveTheme
 import com.biliwave.android.ui.theme.GlassCard
 import com.biliwave.android.ui.theme.ThemePreferenceState
 
+internal object SettingsCopy {
+    const val PAGE_TITLE = "设置"
+
+    // Account top card (level-1)
+    const val ACCOUNT_LOGGED_OUT_TITLE = "登录 B 站账号"
+    const val ACCOUNT_LOGGED_OUT_SUBTITLE = "解锁 Hi-Res 音质与个人收藏夹"
+    const val ACCOUNT_LOGGED_IN_SUBTITLE = "本地安全保存，仅用于音频与收藏夹"
+    const val ACCOUNT_LOGIN_ACTION = "登录"
+
+    // Section headers (level-1)
+    const val SECTION_PLAYBACK_CACHE = "播放与缓存"
+    const val SECTION_APPEARANCE = "外观"
+    const val SECTION_DATA_ABOUT = "数据与关于"
+
+    // Playback & cache (level-1)
+    const val HIRES_TITLE = "优先无损音质"
+    const val HIRES_SUBTITLE = "自动选择最高可用音质（Hi-Res 需大会员）"
+    const val AUTO_CACHE_TITLE = "边播边缓存"
+    const val AUTO_CACHE_SUBTITLE = "播放过的歌曲自动存本地，断网可听"
+    const val CACHE_LIMIT_TITLE = "缓存上限"
+    const val CACHE_LIMIT_SUBTITLE = "超出后自动清理较久未听的歌曲"
+    const val CACHE_USAGE_TITLE = "已占用缓存"
+    const val CACHE_CLEAR_ACTION = "清理"
+
+    // Appearance (level-1)
+    const val THEME_MODE_TITLE = "主题模式"
+    const val DYNAMIC_COLOR_TITLE = "壁纸动态取色"
+    const val DYNAMIC_COLOR_SUBTITLE = "跟随系统壁纸调整界面强调色"
+
+    // Data & About (level-1)
+    const val BACKUP_TITLE = "曲库备份与迁移"
+    const val BACKUP_SUBTITLE = "与桌面端互通歌单，不含账号凭据"
+    const val BATTERY_PROTECTION_TITLE = "后台播放保护"
+    const val BATTERY_PROTECTION_SUBTITLE = "防止息屏被系统清理中断"
+    const val ABOUT_TITLE = "关于 BiliWave"
+    const val UPDATE_BADGE_PREFIX = "新版本 v"
+
+    // About & MIT attribution (level-2 bottom sheet)
+    const val GITHUB_REPO_URL = "https://github.com/Dongyurocket/BiliWave"
+    const val GITHUB_ISSUES_URL = "https://github.com/Dongyurocket/BiliWave/issues"
+    const val ORIGINAL_AUTHOR_BILI_URL = "https://space.bilibili.com/512412890"
+    const val MAINTAINER_COPY = "当前维护者（v2.x 跨平台重构）：Dongyurocket。使用中遇到问题或功能建议，欢迎在 GitHub Issues 反馈。"
+    const val ORIGINAL_AUTHOR_COPY = "原作者致谢：基于 BiliWave v1.0.0 重构，衷心感谢原作者 sunyiming122-ai（B 站：极其极其极其Cat）。"
+    const val MIT_COPYRIGHT_COPY = "开源协议：本项目严格延续 MIT License 开源（Copyright (c) 2026 BiliWave Contributors & Dongyurocket）。"
+    const val LICENSE_ASSET_NAME = "LICENSE"
+    const val NOTICE_ASSET_NAME = "NOTICE"
+
+    val THEME_MODE_ORDER: List<AppThemeMode> = listOf(
+        AppThemeMode.SYSTEM,
+        AppThemeMode.LIGHT,
+        AppThemeMode.DARK,
+    )
+
+    fun allLevelOneStrings(): List<String> = listOf(
+        PAGE_TITLE,
+        ACCOUNT_LOGGED_OUT_TITLE,
+        ACCOUNT_LOGGED_OUT_SUBTITLE,
+        ACCOUNT_LOGGED_IN_SUBTITLE,
+        ACCOUNT_LOGIN_ACTION,
+        SECTION_PLAYBACK_CACHE,
+        SECTION_APPEARANCE,
+        SECTION_DATA_ABOUT,
+        HIRES_TITLE,
+        HIRES_SUBTITLE,
+        AUTO_CACHE_TITLE,
+        AUTO_CACHE_SUBTITLE,
+        CACHE_LIMIT_TITLE,
+        CACHE_LIMIT_SUBTITLE,
+        CACHE_USAGE_TITLE,
+        CACHE_CLEAR_ACTION,
+        THEME_MODE_TITLE,
+        DYNAMIC_COLOR_TITLE,
+        DYNAMIC_COLOR_SUBTITLE,
+        BACKUP_TITLE,
+        BACKUP_SUBTITLE,
+        BATTERY_PROTECTION_TITLE,
+        BATTERY_PROTECTION_SUBTITLE,
+        ABOUT_TITLE,
+        UPDATE_BADGE_PREFIX,
+    ) + THEME_MODE_ORDER.map { it.labelZh }
+}
+
+internal fun shouldShowCacheLimitRow(autoCache: Boolean): Boolean = autoCache
+
+internal fun buildAccountDisplayTitle(hasCookie: Boolean, user: BiliUserInfo?): String {
+    if (!hasCookie) return SettingsCopy.ACCOUNT_LOGGED_OUT_TITLE
+    val baseName = user?.uname?.ifBlank { "B 站账号" } ?: "B 站账号"
+    val badgeSuffix = buildString {
+        if (user != null) {
+            if (user.vipLabel.isNotBlank()) {
+                append(" · ")
+                append(user.vipLabel)
+            } else if (user.vipType > 0) {
+                append(" · 大会员")
+            }
+            if (user.level > 0) {
+                append(" · Lv.")
+                append(user.level)
+            }
+        }
+    }
+    return "$baseName$badgeSuffix"
+}
+
+internal fun buildAccountDisplaySubtitle(hasCookie: Boolean): String =
+    if (hasCookie) SettingsCopy.ACCOUNT_LOGGED_IN_SUBTITLE else SettingsCopy.ACCOUNT_LOGGED_OUT_SUBTITLE
+
+internal fun formatCacheUsageSummary(cachedCount: Int, cachedBytes: Long): String {
+    val sizeMb = cachedBytes / (1024.0 * 1024.0)
+    return "$cachedCount 首 · ${"%.2f".format(sizeMb)} MB"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     state: BiliWaveUiState,
@@ -82,15 +217,22 @@ fun SettingsScreen(
     onExportLibraryToUri: (Uri) -> Unit,
     onImportLibraryFromUri: (Uri) -> Unit,
     onShowMessage: (String) -> Unit,
+    onCheckUpdates: () -> Unit = {},
+    onToggleAutoCheckUpdate: (Boolean) -> Unit = {},
+    onOpenUpdateDialog: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
 
+    var showAccountSheet by remember { mutableStateOf(false) }
+    var showCacheLimitSheet by remember { mutableStateOf(false) }
+    var showBackupSheet by remember { mutableStateOf(false) }
+    var showAboutSheet by remember { mutableStateOf(false) }
     var legalDocDialogTitle by remember { mutableStateOf<String?>(null) }
     var legalDocDialogContent by remember { mutableStateOf("") }
 
-    // A-09 & DEC-06: SAF document launchers for sanitized library.json v1 backup export/import
+    // SAF document launchers for sanitized library backup export/import
     val exportLibraryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
@@ -114,6 +256,18 @@ fun SettingsScreen(
         }
     }
 
+    fun openBatteryOptimizationSettings() {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                },
+            )
+        }.onFailure {
+            onShowMessage("无法打开系统电池优化设置，请在系统设置中将 BiliWave 设为无限制")
+        }
+    }
+
     fun openAssetLegalDoc(title: String, assetName: String) {
         val text = runCatching {
             context.assets.open(assetName).bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -124,294 +278,658 @@ fun SettingsScreen(
         legalDocDialogContent = text
     }
 
+    val effectiveCacheLimitMb = MediaCacheManager.effectiveActiveCacheLimitMb(state.settings.maxCacheMB)
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        // Level-1 header: title only, no filler subtitle
         item(key = "settings_header", contentType = "header") {
-            Text("设置", style = MaterialTheme.typography.headlineMedium, color = colorScheme.onBackground)
             Text(
-                text = "账号安全、外观主题、音质缓存与双端歌单互通",
-                style = MaterialTheme.typography.bodyMedium,
-                color = colorScheme.onSurfaceVariant,
+                text = SettingsCopy.PAGE_TITLE,
+                style = MaterialTheme.typography.headlineMedium,
+                color = colorScheme.onBackground,
             )
         }
 
-        // Bilibili account card with real user avatar (A-06)
-        item(key = "settings_account", contentType = "settings_card") {
+        // Compact single-row top account summary card
+        item(key = "settings_account", contentType = "account_card") {
             val user = state.settings.user
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val title = buildAccountDisplayTitle(state.settings.hasCookie, user)
+            val subtitle = buildAccountDisplaySubtitle(state.settings.hasCookie)
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { showAccountSheet = true },
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 68.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    UserAvatar(
+                        faceUrl = if (state.settings.hasCookie) user?.face else null,
+                        displayName = user?.uname?.ifBlank { "B" } ?: "B",
+                        sizeDp = 44,
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                            color = if (state.settings.hasCookie) palette.accentSuccess else colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    if (state.settings.hasCookie) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "管理账号",
+                            tint = colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        FilledTonalButton(
+                            onClick = { showAccountSheet = true },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text(SettingsCopy.ACCOUNT_LOGIN_ACTION, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Group 1: 播放与缓存
+        item(key = "settings_group_playback_cache", contentType = "settings_group") {
+            SettingsGroupSection(title = SettingsCopy.SECTION_PLAYBACK_CACHE) {
+                SettingSwitchRow(
+                    title = SettingsCopy.HIRES_TITLE,
+                    subtitle = SettingsCopy.HIRES_SUBTITLE,
+                    checked = state.settings.enableHiRes,
+                    onCheckedChange = onToggleHiRes,
+                )
+                SettingsRowDivider()
+                SettingSwitchRow(
+                    title = SettingsCopy.AUTO_CACHE_TITLE,
+                    subtitle = SettingsCopy.AUTO_CACHE_SUBTITLE,
+                    checked = state.settings.autoCache,
+                    onCheckedChange = onToggleAutoCache,
+                )
+                AnimatedVisibility(visible = shouldShowCacheLimitRow(state.settings.autoCache)) {
+                    Column {
+                        SettingsRowDivider()
+                        SettingNavigationRow(
+                            title = SettingsCopy.CACHE_LIMIT_TITLE,
+                            subtitle = SettingsCopy.CACHE_LIMIT_SUBTITLE,
+                            trailingText = MediaCacheManager.formatCacheLimitLabel(effectiveCacheLimitMb),
+                            onClick = { showCacheLimitSheet = true },
+                        )
+                    }
+                }
+                SettingsRowDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = SettingsCopy.CACHE_USAGE_TITLE,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colorScheme.onSurface,
+                        )
+                        Text(
+                            text = formatCacheUsageSummary(
+                                cachedCount = state.cacheStats.cachedCount,
+                                cachedBytes = state.cacheStats.cachedBytes,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = onClearCache) {
+                        Text(SettingsCopy.CACHE_CLEAR_ACTION)
+                    }
+                }
+            }
+        }
+
+        // Group 2: 外观
+        item(key = "settings_group_appearance", contentType = "settings_group") {
+            SettingsGroupSection(title = SettingsCopy.SECTION_APPEARANCE) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
-                        text = "哔哩哔哩账号（Android Keystore 加密存储）",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = SettingsCopy.THEME_MODE_TITLE,
+                        style = MaterialTheme.typography.bodyLarge,
                         color = colorScheme.onSurface,
                     )
+                    val modes = SettingsCopy.THEME_MODE_ORDER
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        modes.forEachIndexed { index, mode ->
+                            SegmentedButton(
+                                selected = themePreference.mode == mode,
+                                onClick = { onSelectThemeMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size),
+                                label = {
+                                    Text(
+                                        text = mode.labelZh,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    SettingsRowDivider()
+                    SettingSwitchRow(
+                        title = SettingsCopy.DYNAMIC_COLOR_TITLE,
+                        subtitle = SettingsCopy.DYNAMIC_COLOR_SUBTITLE,
+                        checked = themePreference.dynamicColor,
+                        onCheckedChange = onToggleDynamicColor,
+                    )
+                }
+            }
+        }
+
+        // Group 3: 数据与关于
+        item(key = "settings_group_data_about", contentType = "settings_group") {
+            SettingsGroupSection(title = SettingsCopy.SECTION_DATA_ABOUT) {
+                SettingNavigationRow(
+                    title = SettingsCopy.BACKUP_TITLE,
+                    subtitle = SettingsCopy.BACKUP_SUBTITLE,
+                    onClick = { showBackupSheet = true },
+                )
+                SettingsRowDivider()
+                SettingNavigationRow(
+                    title = SettingsCopy.BATTERY_PROTECTION_TITLE,
+                    subtitle = SettingsCopy.BATTERY_PROTECTION_SUBTITLE,
+                    onClick = ::openBatteryOptimizationSettings,
+                )
+                SettingsRowDivider()
+                val pendingUpdate = state.availableUpdate
+                SettingNavigationRow(
+                    title = SettingsCopy.ABOUT_TITLE,
+                    trailingText = if (pendingUpdate == null) "v${BuildConfig.VERSION_NAME}" else null,
+                    trailingBadgeText = pendingUpdate?.let {
+                        "${SettingsCopy.UPDATE_BADGE_PREFIX}${it.latestVersion.removePrefix("v")}"
+                    },
+                    onClick = { showAboutSheet = true },
+                )
+            }
+        }
+    }
+
+    // Account ModalBottomSheet (DEC-C)
+    if (showAccountSheet) {
+        val accountSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var showCookieOption by remember { mutableStateOf(false) }
+        val user = state.settings.user
+        ModalBottomSheet(
+            onDismissRequest = { showAccountSheet = false },
+            sheetState = accountSheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (state.settings.hasCookie) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         UserAvatar(
-                            faceUrl = if (state.settings.hasCookie) user?.face else null,
+                            faceUrl = user?.face,
                             displayName = user?.uname?.ifBlank { "B" } ?: "B",
-                            sizeDp = 50,
+                            sizeDp = 48,
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            if (state.settings.hasCookie) {
-                                val badgeSuffix = buildString {
-                                    if (user != null) {
-                                        if (user.vipLabel.isNotBlank()) {
-                                            append(" · ")
-                                            append(user.vipLabel)
-                                        } else if (user.vipType > 0) {
-                                            append(" · 大会员")
-                                        }
-                                        if (user.level > 0) {
-                                            append(" · Lv.${user.level}")
-                                        }
-                                    }
-                                }
-                                Text(
-                                    text = "${user?.uname?.ifBlank { "B 站账号" } ?: "B 站账号"}$badgeSuffix",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = palette.accentSuccess,
-                                )
-                                Text(
-                                    text = "敏感 Cookie 经 AES-GCM 加密，不入日志、云备份与导出",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                Text(
-                                    text = "未登录",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = colorScheme.onSurface,
-                                )
-                                Text(
-                                    text = "登录后可解锁 Hi-Res 无损音质与个人收藏夹",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = onStartQrLogin) {
-                            Text("扫码登录")
-                        }
-                        OutlinedButton(onClick = { onOpenCookieDialog(true) }) {
-                            Text("Cookie 登录")
-                        }
-                        if (state.settings.hasCookie) {
-                            TextButton(onClick = onLogout) {
-                                Text("退出登录")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Appearance & Material 3 Light/Dark/Dynamic theme card (A-12)
-        item(key = "settings_appearance", contentType = "settings_card") {
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("外观与主题", style = MaterialTheme.typography.titleMedium, color = colorScheme.onSurface)
-                    Text(
-                        text = "支持亮/暗色语义主题与系统栏图标自适应对比度",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurfaceVariant,
-                    )
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(
-                            items = AppThemeMode.entries,
-                            key = { it.wireValue },
-                            contentType = { "theme_mode_chip" },
-                        ) { mode ->
-                            FilterChip(
-                                selected = themePreference.mode == mode,
-                                onClick = { onSelectThemeMode(mode) },
-                                label = { Text(mode.labelZh) },
+                            Text(
+                                text = buildAccountDisplayTitle(hasCookie = true, user = user),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = palette.accentSuccess,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = SettingsCopy.ACCOUNT_LOGGED_IN_SUBTITLE,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant,
                             )
                         }
                     }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        SettingSwitchRow(
-                            title = "Material You 动态取色",
-                            subtitle = "从系统壁纸提取强调色（Android 12+）",
-                            checked = themePreference.dynamicColor,
-                            onCheckedChange = onToggleDynamicColor,
-                        )
+                    Button(
+                        onClick = {
+                            showAccountSheet = false
+                            onStartQrLogin()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("扫码切换账号")
                     }
-                }
-            }
-        }
-
-        // Audio quality & Real Media3 SimpleCache card (A-05 / DEC-03 Plan A)
-        item(key = "settings_audio_cache", contentType = "settings_card") {
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            showAccountSheet = false
+                            onLogout()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("退出登录", color = colorScheme.error)
+                    }
+                } else {
                     Text(
-                        text = "音质与离线缓存（Media3 SimpleCache）",
+                        text = SettingsCopy.ACCOUNT_LOGGED_OUT_TITLE,
                         style = MaterialTheme.typography.titleMedium,
                         color = colorScheme.onSurface,
                     )
-                    SettingSwitchRow(
-                        title = "优先 Hi-Res / Dolby 无损流",
-                        subtitle = "开启后优先请求最高可用 B 站 DASH 音质",
-                        checked = state.settings.enableHiRes,
-                        onCheckedChange = onToggleHiRes,
-                    )
-                    SettingSwitchRow(
-                        title = "边播边缓存",
-                        subtitle = "当前上限：${MediaCacheManager.formatCacheLimitLabel(state.settings.maxCacheMB)}（支持断网离线重播）",
-                        checked = state.settings.autoCache,
-                        onCheckedChange = onToggleAutoCache,
-                    )
                     Text(
-                        text = "缓存容量上限（LRU 自动淘汰）",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = "推荐直接使用哔哩哔哩 App 扫码登录，安全快捷。",
+                        style = MaterialTheme.typography.bodySmall,
                         color = colorScheme.onSurfaceVariant,
                     )
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(
-                            items = MediaCacheManager.CACHE_LIMIT_OPTIONS_MB,
-                            key = { it },
-                            contentType = { "cache_limit_chip" },
-                        ) { limitMb ->
-                            FilterChip(
-                                selected = state.settings.maxCacheMB == limitMb,
-                                onClick = { onSelectMaxCacheMB(limitMb) },
-                                label = { Text(MediaCacheManager.formatCacheLimitLabel(limitMb)) },
-                            )
+                    Button(
+                        onClick = {
+                            showAccountSheet = false
+                            onStartQrLogin()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                    ) {
+                        Text("扫码登录")
+                    }
+                }
+
+                HorizontalDivider(color = colorScheme.outlineVariant)
+                ExpandableSheetRow(
+                    title = "其他方式：Cookie 登录",
+                    expanded = showCookieOption,
+                    onToggle = { showCookieOption = !showCookieOption },
+                )
+                AnimatedVisibility(visible = showCookieOption) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "若当前设备不方便扫码，可手动输入浏览器登录凭据。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                showAccountSheet = false
+                                onOpenCookieDialog(true)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Text(if (state.settings.hasCookie) "使用 Cookie 切换账号" else "输入 Cookie 登录")
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Cache Limit selector ModalBottomSheet
+    if (showCacheLimitSheet) {
+        val cacheSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showCacheLimitSheet = false },
+            sheetState = cacheSheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 20.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = SettingsCopy.CACHE_LIMIT_TITLE,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "达到上限后会自动清理较久未播放的缓存文件。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                MediaCacheManager.CACHE_LIMIT_OPTIONS_MB.forEachIndexed { index, limitMb ->
+                    val selected = effectiveCacheLimitMb == limitMb
+                    if (index > 0) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                            color = colorScheme.outlineVariant,
+                        )
+                    }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable {
+                                showCacheLimitSheet = false
+                                onSelectMaxCacheMB(limitMb)
+                            }
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val sizeMb = state.cacheStats.cachedBytes / (1024.0 * 1024.0)
                         Text(
-                            text = "已缓存 ${state.cacheStats.cachedCount} 首 · ${"%.2f".format(sizeMb)} MB",
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = MediaCacheManager.formatCacheLimitLabel(limitMb),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (selected) colorScheme.primary else colorScheme.onSurface,
+                        )
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "已选中",
+                                tint = colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Library Backup & Migration ModalBottomSheet (DEC-C)
+    if (showBackupSheet) {
+        val backupSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var showAdvancedJson by remember { mutableStateOf(false) }
+        ModalBottomSheet(
+            onDismissRequest = { showBackupSheet = false },
+            sheetState = backupSheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = SettingsCopy.BACKUP_TITLE,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colorScheme.onSurface,
+                )
+                Text(
+                    text = "可与桌面端互导曲库与歌单；导出与导入均自动去除登录凭据，保护账号安全。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant,
+                )
+                FilledTonalButton(
+                    onClick = {
+                        showBackupSheet = false
+                        exportLibraryLauncher.launch("biliwave-library.json")
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text("导出备份文件")
+                }
+                OutlinedButton(
+                    onClick = {
+                        showBackupSheet = false
+                        importLibraryLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    Text("导入备份文件")
+                }
+                HorizontalDivider(color = colorScheme.outlineVariant)
+                ExpandableSheetRow(
+                    title = "高级：JSON 文本",
+                    expanded = showAdvancedJson,
+                    onToggle = { showAdvancedJson = !showAdvancedJson },
+                )
+                AnimatedVisibility(visible = showAdvancedJson) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "适合手动复制或粘贴脱敏曲库 JSON 文本进行迁移。",
+                            style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant,
                         )
-                        OutlinedButton(onClick = onClearCache) {
-                            Text("清理缓存")
+                        OutlinedButton(
+                            onClick = {
+                                showBackupSheet = false
+                                onOpenExportImport()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Text("查看 / 粘贴 JSON 文本")
                         }
                     }
                 }
             }
         }
+    }
 
-        // Cross-platform sanitized library.json SAF export/import
-        item(key = "settings_library_interop", contentType = "settings_card") {
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "跨端曲库互通（library.json v1）",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "与 Windows 桌面端共享同一 v1 数据格式；导出与导入均自动脱敏清除 SESSDATA / biliJct。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurfaceVariant,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { exportLibraryLauncher.launch("biliwave-library.json") }) {
-                            Text("导出到文件")
+    // About BiliWave & MIT Compliance ModalBottomSheet (DEC-C)
+    if (showAboutSheet) {
+        val aboutSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showAboutSheet = false },
+            sheetState = aboutSheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = SettingsCopy.ABOUT_TITLE,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colorScheme.onSurface,
+                )
+                Text(
+                    text = "版本：v${BuildConfig.VERSION_NAME} · ${state.backendName}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.accentCyan,
+                )
+                val sheetUpdate = state.availableUpdate
+                if (sheetUpdate != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        onClick = {
+                            showAboutSheet = false
+                            onOpenUpdateDialog()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "发现新版本 v${sheetUpdate.latestVersion.removePrefix("v")}",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = colorScheme.onPrimaryContainer,
+                            )
+                            Text(
+                                text = "查看更新 ›",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colorScheme.primary,
+                            )
                         }
-                        OutlinedButton(onClick = { importLibraryLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }) {
-                            Text("从文件导入")
-                        }
-                    }
-                    TextButton(onClick = onOpenExportImport) {
-                        Text("查看 / 粘贴脱敏 JSON 文本", color = palette.accentCyan)
                     }
                 }
-            }
-        }
-
-        // Background survival / battery optimization hint
-        item(key = "settings_background", contentType = "settings_card") {
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "后台与锁屏不断流提示",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colorScheme.onSurface,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilledTonalButton(
+                        onClick = onCheckUpdates,
+                        enabled = !state.isCheckingUpdate,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                    ) {
+                        if (state.isCheckingUpdate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("正在检查更新…")
+                        } else {
+                            Text("检查更新")
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { onToggleAutoCheckUpdate(!state.autoCheckUpdate) }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "自动检查更新",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "应用启动后在后台静默检查新版本",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = state.autoCheckUpdate,
+                        onCheckedChange = onToggleAutoCheckUpdate,
                     )
-                    Text(
-                        text = "BiliWave 使用 AndroidX Media3 前台媒体服务保活。在部分国产 ROM 上，建议将本应用设为「无限制电池优化」以防止息屏后系统强杀。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurfaceVariant,
-                    )
+                }
+                HorizontalDivider(color = colorScheme.outlineVariant)
+                Text(
+                    text = SettingsCopy.MAINTAINER_COPY,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = { openExternalUrl(SettingsCopy.GITHUB_REPO_URL) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("GitHub 仓库", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { openExternalUrl(SettingsCopy.GITHUB_ISSUES_URL) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("问题反馈", maxLines = 1)
+                    }
+                }
+                HorizontalDivider(color = colorScheme.outlineVariant)
+                Text(
+                    text = SettingsCopy.ORIGINAL_AUTHOR_COPY,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = { openExternalUrl(SettingsCopy.ORIGINAL_AUTHOR_BILI_URL) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("原作者 B 站主页")
+                }
+                HorizontalDivider(color = colorScheme.outlineVariant)
+                Text(
+                    text = SettingsCopy.MIT_COPYRIGHT_COPY,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textMuted,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            openAssetLegalDoc("MIT License（LICENSE）", SettingsCopy.LICENSE_ASSET_NAME)
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("查看 LICENSE", maxLines = 1)
+                    }
                     OutlinedButton(
                         onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                    },
-                                )
-                            }
+                            openAssetLegalDoc("致谢与声明（NOTICE）", SettingsCopy.NOTICE_ASSET_NAME)
                         },
+                        modifier = Modifier.weight(1f),
                     ) {
-                        Text("前往系统电池优化设置")
-                    }
-                }
-            }
-        }
-
-        // About BiliWave, Attribution & MIT License card
-        item(key = "settings_about", contentType = "settings_card") {
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("关于 BiliWave", style = MaterialTheme.typography.titleMedium, color = colorScheme.onSurface)
-                    Text(
-                        text = "版本：v${BuildConfig.VERSION_NAME} · ${state.backendName} · Android Media3 + Compose",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.accentCyan,
-                    )
-                    Text(
-                        text = "当前维护者（v2.x 跨平台重构）：Dongyurocket。使用中遇到问题或功能建议，欢迎在 GitHub Issues 反馈。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurfaceVariant,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { openExternalUrl("https://github.com/Dongyurocket/BiliWave") }) {
-                            Text("GitHub 仓库")
-                        }
-                        OutlinedButton(onClick = { openExternalUrl("https://github.com/Dongyurocket/BiliWave/issues") }) {
-                            Text("问题反馈 (Issues)")
-                        }
-                    }
-                    Text(
-                        text = "原作者致谢：基于 BiliWave v1.0.0 重构，衷心感谢原作者 sunyiming122-ai（B 站：极其极其极其Cat）。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedButton(onClick = { openExternalUrl("https://space.bilibili.com/512412890") }) {
-                        Text("原作者 B 站主页")
-                    }
-                    Text(
-                        text = "开源协议：本项目严格延续 MIT License 开源（Copyright (c) 2026 BiliWave Contributors & Dongyurocket）。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.textMuted,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { openAssetLegalDoc("MIT License（LICENSE）", "LICENSE") }) {
-                            Text("查看 LICENSE")
-                        }
-                        OutlinedButton(onClick = { openAssetLegalDoc("致谢与声明（NOTICE）", "NOTICE") }) {
-                            Text("查看 NOTICE")
-                        }
+                        Text("查看 NOTICE", maxLines = 1)
                     }
                 }
             }
@@ -634,6 +1152,36 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun SettingsGroupSection(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelMedium,
+            color = colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 6.dp),
+        )
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                content = content,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsRowDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(horizontal = 16.dp),
+        color = MaterialTheme.colorScheme.outlineVariant,
+    )
+}
+
+@Composable
 private fun SettingSwitchRow(
     title: String,
     subtitle: String,
@@ -642,7 +1190,11 @@ private fun SettingSwitchRow(
 ) {
     val colorScheme = MaterialTheme.colorScheme
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -650,10 +1202,103 @@ private fun SettingSwitchRow(
             modifier = Modifier
                 .weight(1f)
                 .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(title, style = MaterialTheme.typography.bodyLarge, color = colorScheme.onSurface)
-            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colorScheme.onSurfaceVariant)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurfaceVariant)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SettingNavigationRow(
+    title: String,
+    subtitle: String? = null,
+    trailingText: String? = null,
+    trailingBadgeText: String? = null,
+    onClick: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = colorScheme.onSurface)
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurfaceVariant)
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (!trailingBadgeText.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = trailingBadgeText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            } else if (!trailingText.isNullOrBlank()) {
+                Text(
+                    text = trailingText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant,
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExpandableSheetRow(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(onClick = onToggle)
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyLarge,
+            color = colorScheme.onSurfaceVariant,
+        )
+        Icon(
+            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+            contentDescription = if (expanded) "收起" else "展开",
+            tint = colorScheme.onSurfaceVariant,
+        )
     }
 }

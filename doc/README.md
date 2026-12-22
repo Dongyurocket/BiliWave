@@ -1,29 +1,40 @@
 # BiliWave 项目文档导航
 
-本目录用于维护 BiliWave 跨平台工程（共享 Rust 核心 + 独立 Windows 桌面应用 `.exe` + Android 原生应用 `.apk`）过程中的规划方案、架构决策记录与变更文档。
+本索引区分**现行规范**、**架构决策与交付记录**以及**专题规划（进行中 / 已完成归档）**，便于开发者与 AI 协作者按需检索。
 
-## 根目录核心文档
+## 现行规范（唯一真相源）
 
-- [README.md](../README.md) — 项目介绍、快速构建指南、快捷键、致谢与开源协议
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.0.0` → `v2.0.1` → `[Unreleased]`）
-- [GLOSSARY.md](../GLOSSARY.md) — Windows 与 Android 双端共享领域术语表
-- [AGENTS.md](../AGENTS.md) — 仓库架构边界、工程纪律与全量检查命令
+- [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
+- [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
+- [GLOSSARY.md](../GLOSSARY.md) — Windows 与 Android 双端共享领域术语表（含三列表与 4 态播放模式定义）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.2.0` → `[Unreleased]`）
 
-## `doc/` 目录结构
+## 架构决策（ADR）与交付记录
 
-- `doc/plan/` — 分阶段规划方案、架构审阅、实施路线与验收标准：
-  - [2026-12-21-desktop-exe-plan.md](plan/2026-12-21-desktop-exe-plan.md)：BiliWave 独立桌面应用（`.exe`）与安卓端跨端二次开发计划方案（路线 B，Phase 0–5 已验收完成）
-  - [2026-12-22-architecture-ux-attribution-improvement-plan.md](plan/2026-12-22-architecture-ux-attribution-improvement-plan.md)：BiliWave 全端架构、单端交互体验、视觉外观与开源署名合规改进计划（Batch 0–4 已验收通过，Batch 5 收口验收中）
-- `doc/adr/` — 关键架构决策记录：
-  - [ADR-001-route-b-shared-rust-core.md](adr/ADR-001-route-b-shared-rust-core.md)
-  - [ADR-002-api-and-library-contract-compatibility.md](adr/ADR-002-api-and-library-contract-compatibility.md)
-  - [ADR-003-local-security-and-credential-seam.md](adr/ADR-003-local-security-and-credential-seam.md)
-  - [ADR-004-data-dirs-and-packaging-policy.md](adr/ADR-004-data-dirs-and-packaging-policy.md)
-- `doc/changes/` — 各阶段实施记录、实测体积/内存/启动数据与发版说明：
-  - [2026-12-22-route-b-v2-delivery.md](changes/2026-12-22-route-b-v2-delivery.md)：BiliWave v2.0.0（路线 B）Windows `.exe` 与 Android `.apk` 全量实施与验收交付记录
+- `doc/adr/` — 长期生效的关键架构决策：
+  - [ADR-001-route-b-shared-rust-core.md](adr/ADR-001-route-b-shared-rust-core.md) — 路线 B 共享 Rust 核心与端原生轻壳
+  - [ADR-002-api-and-library-contract-compatibility.md](adr/ADR-002-api-and-library-contract-compatibility.md) — 38 路由冻结与 `library.json` v1 兼容契约
+  - [ADR-003-local-security-and-credential-seam.md](adr/ADR-003-local-security-and-credential-seam.md) — 本地服务安全边界与凭据抽象接缝
+  - [ADR-004-data-dirs-and-packaging-policy.md](adr/ADR-004-data-dirs-and-packaging-policy.md) — 数据目录布局与双端分发策略
+- `doc/changes/` — 里程碑交付与实测数据：
+  - [2026-12-22-route-b-v2-delivery.md](changes/2026-12-22-route-b-v2-delivery.md) — BiliWave v2.0.0（路线 B）双端实施与实测验收记录
+
+## 专题规划（进行中 / 已完成归档）
+
+### 进行中
+
+- （当前无进行中专题规划）
+
+### 已完成归档（按需追溯，日常开发无需通读）
+
+- [2026-12-22-toast-updater-and-docs-plan.md](plan/2026-12-22-toast-updater-and-docs-plan.md) — Android 轻量提示胶囊重塑、双端应用内检查更新与人机友好文档精简方案（Batch U1–U4 已验收）
+
+- [2026-12-22-settings-ux-and-queue-playback-model-plan.md](plan/2026-12-22-settings-ux-and-queue-playback-model-plan.md) — 设置页心智减负与「曲库 / 歌单 / 播放队列」及 4 态循环随机体系优化方案（Batch P1–P4 已验收）
+- [2026-12-22-architecture-ux-attribution-improvement-plan.md](plan/2026-12-22-architecture-ux-attribution-improvement-plan.md) — 全端架构、单端交互体验、视觉外观与开源署名合规改进计划（Batch 0–5 及品牌图标已验收）
+- [2026-12-21-desktop-exe-plan.md](plan/2026-12-21-desktop-exe-plan.md) — 独立桌面应用（`.exe`）与 Android 端跨平台重构计划（路线 B Phase 0–5 已验收）
 
 ## 维护约定
 
-1. 涉及架构调整、桌面壳/安卓端改造或打包策略变更时，先更新 `doc/plan/` 中的方案并确认后再动代码。
-2. 文档中尚未实测的体量、内存或耗时数据须显式标注「方案估值」，待打包实测后再替换为实测值。
-3. 新增重要规划或架构文档后，同步更新本导航页与根目录 [README.md](../README.md) 中的文档入口。
+1. 涉及架构调整、桌面壳/安卓端改造或打包策略变更时，先更新 `doc/plan/` 并在必要时补充 ADR。
+2. 未实测的体积、内存或耗时数据须标注「方案估值」，待实测后再更新。
+3. 新增或归档重要文档后，同步更新本索引页。

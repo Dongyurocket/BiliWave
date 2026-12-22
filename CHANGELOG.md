@@ -6,6 +6,19 @@
 
 ---
 
+## [2.2.0] - 2026-12-22
+
+### Added
+- **4 态播放模式与真洗牌播放队列**（详见 [设置与播放队列优化方案](doc/plan/2026-12-22-settings-ux-and-queue-playback-model-plan.md)）：双端升级 `list_loop`（列表循环，兼容旧 `sequence`）、`shuffle`（Fisher-Yates 真洗牌与历史上一首回退）、`single`（单曲循环）与 `order_once`（顺序播完停止），新增歌单级默认播放模式（`Playlist.extra.defaultPlayMode`）、队列另存为歌单与冷启动队列恢复。
+- **应用内检查更新与校验闭环**（详见 [轻提示、检查更新与文档精简方案](doc/plan/2026-12-22-toast-updater-and-docs-plan.md)）：在 `crates/biliwave-core::update` 新增 GitHub Releases 版本检测与 SHA-256 校验核心，支持 24 小时节流自动静默检查、手动检查与忽略版本；Android 支持应用内下载并拉起系统安装器，Windows 通过 Tauri Commands 支持安装版自升级与便携版数据保护下载。
+
+### Changed
+- **设置页心智减负与三列表术语统一**：全端停用歧义词「播放列表」，统一「曲库 / 歌单 / 播放队列」三层模型；Android 设置主页收拢为顶部账号条与 3 组极简列表（低频备份与关于项移入底部抽屉，一级界面移除底层工程术语）；Windows 桌面设置入口正名为「设置」并分离常规项与折叠高级项。
+- **Android 轻量提示重塑**：以主题自适应液态玻璃悬浮胶囊替代默认深色 Snackbar，建立静默自明状态 / 1.6s 轻提示 / 3.2s 错误提醒三级反馈降噪并支持新消息即时顶替。
+- **人机友好文档精简**：重写精简 `README.md`（前置普通用户下载引导与仓库结构速查表，移除重复体积战报），收口 `AGENTS.md` 与 `doc/README.md` 分离现行规范与历史归档并补充三列表、更新模块及 FFI `.so` 重编红线。
+
+---
+
 ## [2.1.0] - 2026-12-22
 
 基于 [全端架构、单端交互体验、视觉外观与开源署名合规改进计划](doc/plan/2026-12-22-architecture-ux-attribution-improvement-plan.md) 完成 Batch 0–5 全量架构治理、合规落地、双端交互与视觉升级：

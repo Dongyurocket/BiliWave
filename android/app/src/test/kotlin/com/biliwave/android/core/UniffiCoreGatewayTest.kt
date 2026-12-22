@@ -6,6 +6,7 @@ import com.biliwave.android.security.InMemoryEncryptedStorage
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -94,5 +95,52 @@ class UniffiCoreGatewayTest {
         assertFalse(UniffiCoreGateway.isAuthRejectionMessage("dns error: failed to lookup address"))
         assertTrue(UniffiCoreGateway.isNetworkUnreachableMessage("dns error: failed to lookup address"))
         assertTrue(UniffiCoreGateway.isNetworkUnreachableMessage("connection timed out"))
+    }
+
+    @Test
+    fun updatePlaylistPayloadJsonMatchesRustFfiWireContract() {
+        // Legacy trackIds-only update uses plain JSON array
+        assertEquals(
+            """["tr_1","tr_2"]""",
+            UniffiCoreGateway.buildUpdatePlaylistPayloadJson(
+                trackIds = listOf("tr_1", "tr_2"),
+                defaultPlayMode = null,
+                updateDefaultPlayMode = false,
+            ),
+        )
+        // Name-only update sends null payload
+        assertNull(
+            UniffiCoreGateway.buildUpdatePlaylistPayloadJson(
+                trackIds = null,
+                defaultPlayMode = null,
+                updateDefaultPlayMode = false,
+            ),
+        )
+        // Setting defaultPlayMode uses patch object with canonical wire value (sequence -> list_loop)
+        assertEquals(
+            """{"defaultPlayMode":"list_loop"}""",
+            UniffiCoreGateway.buildUpdatePlaylistPayloadJson(
+                trackIds = null,
+                defaultPlayMode = "sequence",
+                updateDefaultPlayMode = true,
+            ),
+        )
+        // Explicit clear emits {"defaultPlayMode":null}
+        assertEquals(
+            """{"defaultPlayMode":null}""",
+            UniffiCoreGateway.buildUpdatePlaylistPayloadJson(
+                trackIds = null,
+                defaultPlayMode = null,
+                updateDefaultPlayMode = true,
+            ),
+        )
+        assertEquals(
+            """{"trackIds":["tr_a"],"defaultPlayMode":"order_once"}""",
+            UniffiCoreGateway.buildUpdatePlaylistPayloadJson(
+                trackIds = listOf("tr_a"),
+                defaultPlayMode = "order_once",
+                updateDefaultPlayMode = true,
+            ),
+        )
     }
 }

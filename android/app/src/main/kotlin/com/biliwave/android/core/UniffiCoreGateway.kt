@@ -11,9 +11,12 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import uniffi.biliwave_ffi.BiliWaveFfiCore
 import uniffi.biliwave_ffi.FfiException
 import java.io.IOException
@@ -161,13 +164,27 @@ class UniffiCoreGateway(
         playlistId: String,
         name: String?,
         trackIds: List<String>?,
+        defaultPlayMode: String?,
+        updateDefaultPlayMode: Boolean,
     ): PlaylistItem = withNativeOrFallback(
         native = { core ->
-            val idsJson = trackIds?.let { json.encodeToString(it) }
-            val updatedJson = core.updatePlaylistJson(playlistId, name, idsJson)
+            val payloadJson = buildUpdatePlaylistPayloadJson(
+                trackIds = trackIds,
+                defaultPlayMode = defaultPlayMode,
+                updateDefaultPlayMode = updateDefaultPlayMode,
+            )
+            val updatedJson = core.updatePlaylistJson(playlistId, name, payloadJson)
             json.decodeFromString<PlaylistItem>(updatedJson)
         },
-        fallbackCall = { fallback.updatePlaylist(playlistId, name, trackIds) },
+        fallbackCall = {
+            fallback.updatePlaylist(
+                playlistId = playlistId,
+                name = name,
+                trackIds = trackIds,
+                defaultPlayMode = defaultPlayMode,
+                updateDefaultPlayMode = updateDefaultPlayMode,
+            )
+        },
     )
 
     override suspend fun deletePlaylist(playlistId: String) = withNativeOrFallback(
@@ -448,6 +465,16 @@ class UniffiCoreGateway(
         fallbackCall = { fallback.importSanitizedLibraryJson(rawJson) },
     )
 
+    override suspend fun checkUpdate(
+        currentVersion: String,
+        target: String,
+    ): UpdateCheckInfo = withNativeOrFallback(
+        native = { core ->
+            json.decodeFromString<UpdateCheckInfo>(core.checkUpdateJson(currentVersion, target))
+        },
+        fallbackCall = { fallback.checkUpdate(currentVersion, target) },
+    )
+
     private suspend inline fun <T> withNativeOrFallback(
         crossinline native: (BiliWaveFfiCore) -> T,
         crossinline fallbackCall: suspend () -> T,
@@ -577,6 +604,38 @@ class UniffiCoreGateway(
             System.loadLibrary("biliwave_ffi")
             true
         }.getOrDefault(false)
+
+        /**
+         * Builds the `track_ids_json` argument for Rust FFI `update_playlist_json(playlist_id, name, track_ids_json)`.
+         *
+         * - When `defaultPlayMode` is NOT being updated, keeps the legacy JSON array format (`["tr_1", ...]`) or `null`.
+         * - When `defaultPlayMode` IS being updated (set or explicitly cleared to follow global), emits the FFI patch
+         *   object `{ "trackIds"?: [...], "defaultPlayMode": "shuffle" | null }`.
+         */
+        internal fun buildUpdatePlaylistPayloadJson(
+            trackIds: List<String>?,
+            defaultPlayMode: String?,
+            updateDefaultPlayMode: Boolean,
+        ): String? {
+            val shouldUpdateMode = updateDefaultPlayMode || defaultPlayMode != null
+            if (!shouldUpdateMode) {
+                return trackIds?.let { Json.encodeToString(it) }
+            }
+            val normalizedMode = PlayMode.normalizePlaylistDefaultWire(defaultPlayMode)
+            val patchObj = buildJsonObject {
+                trackIds?.let { ids ->
+                    putJsonArray("trackIds") {
+                        ids.forEach { add(JsonPrimitive(it)) }
+                    }
+                }
+                if (normalizedMode == null) {
+                    put("defaultPlayMode", JsonNull)
+                } else {
+                    put("defaultPlayMode", normalizedMode)
+                }
+            }
+            return Json.encodeToString(JsonObject.serializer(), patchObj)
+        }
 
         /**
          * Serializes a multi-source [LyricSearchResult] into the JSON payload accepted by

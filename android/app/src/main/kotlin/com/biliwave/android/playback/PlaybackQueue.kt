@@ -133,22 +133,162 @@ data class SleepTimerState(
 }
 
 /**
- * Pure, JVM-testable playback queue and trim-window state machine.
+ * Origin classification for the active playback queue so users always know where upcoming tracks come from.
+ */
+enum class QueueSourceType(val wireValue: String) {
+    UNKNOWN("unknown"),
+    LIBRARY_ALL("library_all"),
+    LIBRARY_FAVORITES("library_favorites"),
+    LIBRARY_CACHED("library_cached"),
+    LIBRARY_SEARCH("library_search"),
+    PLAYLIST("playlist"),
+    IMPORT("import");
+
+    companion object {
+        fun fromWire(value: String?): QueueSourceType =
+            entries.firstOrNull { it.wireValue.equals(value?.trim(), ignoreCase = true) } ?: UNKNOWN
+    }
+}
+
+/**
+ * Metadata describing which library view or playlist seeded the current [PlaybackQueue].
+ */
+data class QueueSource(
+    val type: QueueSourceType = QueueSourceType.UNKNOWN,
+    val id: String = "",
+    val label: String = "",
+) {
+    val isSpecified: Boolean
+        get() = label.isNotBlank() || type != QueueSourceType.UNKNOWN
+
+    fun displayOrigin(): String = if (label.isBlank()) "临时队列" else "来自$label"
+
+    companion object {
+        val NONE = QueueSource()
+
+        fun libraryAll() = QueueSource(
+            type = QueueSourceType.LIBRARY_ALL,
+            id = "library_all",
+            label = "全部曲库",
+        )
+
+        fun libraryFavorites() = QueueSource(
+            type = QueueSourceType.LIBRARY_FAVORITES,
+            id = "library_favorites",
+            label = "我喜欢",
+        )
+
+        fun libraryCached() = QueueSource(
+            type = QueueSourceType.LIBRARY_CACHED,
+            id = "library_cached",
+            label = "离线已缓存",
+        )
+
+        fun librarySearch(query: String = "") = QueueSource(
+            type = QueueSourceType.LIBRARY_SEARCH,
+            id = "library_search",
+            label = if (query.isBlank()) "曲库搜索" else "曲库搜索：$query",
+        )
+
+        fun playlist(playlistId: String, playlistName: String) = QueueSource(
+            type = QueueSourceType.PLAYLIST,
+            id = playlistId,
+            label = "歌单：$playlistName",
+        )
+
+        fun imported(label: String = "导入曲目") = QueueSource(
+            type = QueueSourceType.IMPORT,
+            id = "import",
+            label = label,
+        )
+    }
+}
+
+/**
+ * Pure, JVM-testable dual-layer playback queue and trim-window state machine.
+ *
+ * Maintains both [originalItems] (the canonical unshuffled list) and active [items]
+ * (identical to [originalItems] in non-shuffle modes, or an explicit Fisher-Yates permutation
+ * in [PlayMode.SHUFFLE] with the active track anchored at index `0` when entering shuffle).
+ * Because ExoPlayer runs with `shuffleModeEnabled = false` on [items], the queue UI, Next/Prev
+ * navigation, lockscreen controls, and `insertNext` are 100% WYSIWYG.
  */
 data class PlaybackQueue(
     val items: List<TrackItem> = emptyList(),
     val currentIndex: Int = -1,
-    val playMode: PlayMode = PlayMode.SEQUENCE,
+    val playMode: PlayMode = PlayMode.LIST_LOOP,
+    val originalItems: List<TrackItem> = items,
+    val source: QueueSource = QueueSource.NONE,
 ) {
     val currentTrack: TrackItem?
         get() = items.getOrNull(currentIndex)
 
     fun isEmpty(): Boolean = items.isEmpty()
 
-    fun withTracks(tracks: List<TrackItem>, startIndex: Int = 0): PlaybackQueue {
-        if (tracks.isEmpty()) return copy(items = emptyList(), currentIndex = -1)
+    fun withTracks(
+        tracks: List<TrackItem>,
+        startIndex: Int = 0,
+        source: QueueSource = QueueSource.NONE,
+        playMode: PlayMode = this.playMode,
+        random: Random = Random.Default,
+    ): PlaybackQueue {
+        if (tracks.isEmpty()) {
+            return copy(
+                items = emptyList(),
+                originalItems = emptyList(),
+                currentIndex = -1,
+                playMode = playMode,
+                source = source,
+            )
+        }
         val clamped = startIndex.coerceIn(0, tracks.lastIndex)
-        return copy(items = tracks, currentIndex = clamped)
+        if (playMode == PlayMode.SHUFFLE) {
+            val anchor = tracks[clamped]
+            val remaining = tracks.filterIndexed { index, _ -> index != clamped }
+            val shuffled = listOf(anchor) + fisherYatesShuffled(remaining, random)
+            return PlaybackQueue(
+                items = shuffled,
+                currentIndex = 0,
+                playMode = PlayMode.SHUFFLE,
+                originalItems = tracks,
+                source = source,
+            )
+        }
+        return PlaybackQueue(
+            items = tracks,
+            currentIndex = clamped,
+            playMode = playMode,
+            originalItems = tracks,
+            source = source,
+        )
+    }
+
+    /**
+     * Starts a fresh [PlayMode.SHUFFLE] queue over [tracks] with a full Fisher-Yates permutation
+     * so even the initial track at index `0` is randomly selected.
+     */
+    fun withShuffledTracks(
+        tracks: List<TrackItem>,
+        source: QueueSource = QueueSource.NONE,
+        random: Random = Random.Default,
+    ): PlaybackQueue {
+        if (tracks.isEmpty()) {
+            return copy(
+                items = emptyList(),
+                originalItems = emptyList(),
+                currentIndex = -1,
+                playMode = PlayMode.SHUFFLE,
+                source = source,
+            )
+        }
+        val shuffled = fisherYatesShuffled(tracks, random)
+        return PlaybackQueue(
+            items = shuffled,
+            currentIndex = 0,
+            playMode = PlayMode.SHUFFLE,
+            originalItems = tracks,
+            source = source,
+        )
     }
 
     fun selectTrackById(trackId: String): PlaybackQueue {
@@ -161,37 +301,221 @@ data class PlaybackQueue(
         return copy(currentIndex = index)
     }
 
+    /**
+     * Inserts [track] immediately after [currentIndex] (`currentIndex + 1`) so it plays next
+     * in both normal and [PlayMode.SHUFFLE] modes. If [track] is already elsewhere in the queue,
+     * moves it to `currentIndex + 1` without duplicating its ID.
+     */
+    fun insertNext(track: TrackItem): PlaybackQueue {
+        if (items.isEmpty()) {
+            return copy(
+                items = listOf(track),
+                originalItems = listOf(track),
+                currentIndex = 0,
+            )
+        }
+        val active = currentTrack
+        if (active != null && active.id == track.id) {
+            return this
+        }
+
+        val mutableActive = items.toMutableList()
+        var nextCurrentIndex = currentIndex.coerceIn(0, mutableActive.lastIndex)
+        val existingIdx = mutableActive.indexOfFirst { it.id == track.id }
+        if (existingIdx >= 0) {
+            mutableActive.removeAt(existingIdx)
+            if (existingIdx < nextCurrentIndex) {
+                nextCurrentIndex -= 1
+            }
+        }
+        val insertPos = (nextCurrentIndex + 1).coerceIn(0, mutableActive.size)
+        mutableActive.add(insertPos, track)
+
+        val nextOriginal = if (playMode != PlayMode.SHUFFLE) {
+            mutableActive.toList()
+        } else {
+            val baseOrig = originalItems.ifEmpty { items }.toMutableList()
+            if (baseOrig.none { it.id == track.id }) {
+                val origCurIdx = active?.let { a -> baseOrig.indexOfFirst { it.id == a.id } } ?: -1
+                if (origCurIdx >= 0) {
+                    baseOrig.add(origCurIdx + 1, track)
+                } else {
+                    baseOrig.add(track)
+                }
+            }
+            baseOrig
+        }
+
+        return copy(
+            items = mutableActive,
+            originalItems = nextOriginal,
+            currentIndex = nextCurrentIndex,
+        )
+    }
+
+    /**
+     * Appends [tracks] to the end of the queue, skipping track IDs already present.
+     */
+    fun appendToEnd(tracks: List<TrackItem>): PlaybackQueue {
+        if (tracks.isEmpty()) return this
+        if (items.isEmpty()) {
+            val unique = tracks.distinctBy { it.id }
+            return copy(
+                items = unique,
+                originalItems = unique,
+                currentIndex = 0,
+            )
+        }
+        val existingIds = items.mapTo(HashSet()) { it.id }
+        val fresh = tracks.filter { existingIds.add(it.id) }
+        if (fresh.isEmpty()) return this
+
+        val baseOrig = originalItems.ifEmpty { items }
+        val origIds = baseOrig.mapTo(HashSet()) { it.id }
+        val freshOrig = fresh.filter { origIds.add(it.id) }
+
+        return copy(
+            items = items + fresh,
+            originalItems = baseOrig + freshOrig,
+        )
+    }
+
     fun removeAt(index: Int): PlaybackQueue {
         if (index !in items.indices) return this
+        val removed = items[index]
         val remaining = items.toMutableList().apply { removeAt(index) }
+        val remainingOriginal = originalItems.filterNot { it.id == removed.id }
         if (remaining.isEmpty()) {
-            return copy(items = emptyList(), currentIndex = -1)
+            return copy(
+                items = emptyList(),
+                originalItems = emptyList(),
+                currentIndex = -1,
+                source = QueueSource.NONE,
+            )
         }
         val nextIndex = when {
             index < currentIndex -> currentIndex - 1
             index == currentIndex -> currentIndex.coerceAtMost(remaining.lastIndex)
             else -> currentIndex
         }
-        return copy(items = remaining, currentIndex = nextIndex)
+        return copy(
+            items = remaining,
+            originalItems = if (remainingOriginal.isEmpty()) remaining else remainingOriginal,
+            currentIndex = nextIndex,
+        )
     }
 
+    fun clear(): PlaybackQueue = copy(
+        items = emptyList(),
+        originalItems = emptyList(),
+        currentIndex = -1,
+        source = QueueSource.NONE,
+    )
+
     fun updateTrack(updated: TrackItem): PlaybackQueue {
-        if (items.none { it.id == updated.id }) return this
-        return copy(items = items.map { if (it.id == updated.id) updated else it })
+        val inItems = items.any { it.id == updated.id }
+        val inOrig = originalItems.any { it.id == updated.id }
+        if (!inItems && !inOrig) return this
+        return copy(
+            items = items.map { if (it.id == updated.id) updated else it },
+            originalItems = originalItems.map { if (it.id == updated.id) updated else it },
+        )
     }
 
     fun syncWithLibrary(tracksById: Map<String, TrackItem>): PlaybackQueue {
-        if (items.isEmpty()) return this
-        return copy(items = items.map { tracksById[it.id] ?: it })
+        if (items.isEmpty() && originalItems.isEmpty()) return this
+        return copy(
+            items = items.map { tracksById[it.id] ?: it },
+            originalItems = originalItems.map { tracksById[it.id] ?: it },
+        )
     }
 
-    fun nextPlayMode(): PlaybackQueue {
-        val next = when (playMode) {
-            PlayMode.SEQUENCE -> PlayMode.REPEAT_ONE
-            PlayMode.REPEAT_ONE -> PlayMode.SHUFFLE
-            PlayMode.SHUFFLE -> PlayMode.SEQUENCE
+    /**
+     * Switches playback mode, seamlessly shuffling or restoring [originalItems] while keeping
+     * the currently playing track intact.
+     */
+    fun withPlayMode(targetMode: PlayMode, random: Random = Random.Default): PlaybackQueue {
+        if (targetMode == playMode) return this
+        if (items.isEmpty()) return copy(playMode = targetMode)
+
+        val activeTrack = currentTrack
+        val canonicalBase = originalItems.ifEmpty { items }
+
+        return when {
+            targetMode == PlayMode.SHUFFLE -> {
+                if (activeTrack != null) {
+                    val activeIdx = canonicalBase.indexOfFirst { it.id == activeTrack.id }
+                    val rest = if (activeIdx >= 0) {
+                        canonicalBase.filterIndexed { idx, _ -> idx != activeIdx }
+                    } else {
+                        canonicalBase.filter { it.id != activeTrack.id }
+                    }
+                    val shuffled = listOf(activeTrack) + fisherYatesShuffled(rest, random)
+                    copy(
+                        items = shuffled,
+                        originalItems = canonicalBase,
+                        currentIndex = 0,
+                        playMode = PlayMode.SHUFFLE,
+                    )
+                } else {
+                    copy(
+                        items = fisherYatesShuffled(canonicalBase, random),
+                        originalItems = canonicalBase,
+                        currentIndex = 0,
+                        playMode = PlayMode.SHUFFLE,
+                    )
+                }
+            }
+
+            playMode == PlayMode.SHUFFLE -> {
+                val restoredIdx = activeTrack
+                    ?.let { active -> canonicalBase.indexOfFirst { it.id == active.id }.takeIf { it >= 0 } }
+                    ?: currentIndex.coerceIn(0, canonicalBase.lastIndex)
+                copy(
+                    items = canonicalBase,
+                    originalItems = canonicalBase,
+                    currentIndex = restoredIdx,
+                    playMode = targetMode,
+                )
+            }
+
+            else -> copy(playMode = targetMode)
         }
-        return copy(playMode = next)
+    }
+
+    fun nextPlayMode(random: Random = Random.Default): PlaybackQueue =
+        withPlayMode(playMode.next(), random)
+
+    /**
+     * Produces a fresh Fisher-Yates permutation for the next shuffled round, avoiding repeating
+     * the last played track as the first track of the new round when possible.
+     */
+    fun reshuffleForNextRound(random: Random = Random.Default): PlaybackQueue {
+        if (items.isEmpty()) return this
+        if (items.size == 1) return copy(currentIndex = 0)
+        val lastPlayedId = items.last().id
+        val nextOrder = fisherYatesShuffled(items, random).toMutableList()
+        if (nextOrder.first().id == lastPlayedId) {
+            val swapCandidates = (1..nextOrder.lastIndex).filter { nextOrder[it].id != lastPlayedId }
+            if (swapCandidates.isNotEmpty()) {
+                val swapIdx = swapCandidates[random.nextInt(swapCandidates.size)]
+                val tmp = nextOrder[0]
+                nextOrder[0] = nextOrder[swapIdx]
+                nextOrder[swapIdx] = tmp
+            }
+        }
+        return copy(items = nextOrder, currentIndex = 0)
+    }
+
+    /**
+     * Keeps the current item at index `0` untouched (gapless playback) while reshuffling all
+     * following tracks for a fresh shuffle round.
+     */
+    fun reshuffleTailAfterFirst(random: Random = Random.Default): PlaybackQueue {
+        if (items.size <= 2) return this
+        val head = items.first()
+        val tail = fisherYatesShuffled(items.drop(1), random)
+        return copy(items = listOf(head) + tail, currentIndex = 0)
     }
 
     /**
@@ -199,8 +523,9 @@ data class PlaybackQueue(
      *
      * @param isAutoAdvance `true` when triggered by track end / trimEnd cutoff,
      *   `false` when the user explicitly tapped "Next".
+     * @return `null` when the queue is empty or [PlayMode.ORDER_ONCE] has reached the last track.
      */
-    fun nextIndex(isAutoAdvance: Boolean, random: Random = Random.Default): Int? {
+    fun nextIndex(isAutoAdvance: Boolean): Int? {
         if (items.isEmpty()) return null
         if (currentIndex !in items.indices) return 0
 
@@ -208,39 +533,58 @@ data class PlaybackQueue(
             return currentIndex
         }
 
-        if (playMode == PlayMode.SHUFFLE) {
-            if (items.size == 1) return 0
-            val candidates = items.indices.filter { it != currentIndex }
-            return candidates[random.nextInt(candidates.size)]
+        if (playMode == PlayMode.ORDER_ONCE) {
+            return if (currentIndex >= items.lastIndex) null else currentIndex + 1
         }
 
         return (currentIndex + 1) % items.size
     }
 
-    fun previousIndex(random: Random = Random.Default): Int? {
+    /**
+     * Resolves the previous index.
+     *
+     * In [PlayMode.SHUFFLE], steps strictly backwards through the explicit shuffled [items] history.
+     * In [PlayMode.ORDER_ONCE], clamps at index `0` instead of wrapping to the end.
+     */
+    fun previousIndex(): Int? {
         if (items.isEmpty()) return null
         if (currentIndex !in items.indices) return 0
 
-        if (playMode == PlayMode.SHUFFLE && items.size > 1) {
-            val candidates = items.indices.filter { it != currentIndex }
-            return candidates[random.nextInt(candidates.size)]
+        if (playMode == PlayMode.ORDER_ONCE) {
+            return if (currentIndex <= 0) 0 else currentIndex - 1
         }
 
         return if (currentIndex - 1 < 0) items.lastIndex else currentIndex - 1
     }
 
     fun advanceNext(isAutoAdvance: Boolean, random: Random = Random.Default): PlaybackQueue {
-        val target = nextIndex(isAutoAdvance, random) ?: return this
+        if (items.isEmpty()) return this
+        if (playMode == PlayMode.SHUFFLE && currentIndex == items.lastIndex && items.size > 1) {
+            return reshuffleForNextRound(random)
+        }
+        val target = nextIndex(isAutoAdvance) ?: return this
         return copy(currentIndex = target)
     }
 
-    fun advancePrevious(random: Random = Random.Default): PlaybackQueue {
-        val target = previousIndex(random) ?: return this
+    fun advancePrevious(): PlaybackQueue {
+        val target = previousIndex() ?: return this
         return copy(currentIndex = target)
     }
 
     companion object {
         val PLAYBACK_SPEED_OPTIONS: List<Float> = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+        internal fun <T> fisherYatesShuffled(list: List<T>, random: Random = Random.Default): List<T> {
+            if (list.size <= 1) return list.toList()
+            val result = list.toMutableList()
+            for (i in result.lastIndex downTo 1) {
+                val j = random.nextInt(i + 1)
+                val tmp = result[i]
+                result[i] = result[j]
+                result[j] = tmp
+            }
+            return result
+        }
 
         /**
          * Computes valid millisecond trim boundaries for [track] against [reportedDurationMs].

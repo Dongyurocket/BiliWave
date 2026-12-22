@@ -1791,3 +1791,115 @@ async fn dynamic_ytdlp_settings_priority_health_capability_and_timeout_kills_pro
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn playlist_default_play_mode_and_settings_four_modes_http_contract() {
+    let env = TestLayout::new("playlist-default-play-mode")
+        .start(|config| config)
+        .await;
+
+    // 默认 settings.playMode 保持 "sequence" 兼容 v1 冻结契约，同时接受 4 态与 sequence。
+    let (status, initial) = env.get_json("/api/library").await;
+    assert_eq!(status, 200);
+    assert_eq!(initial["settings"]["playMode"], "sequence");
+
+    for mode in ["list_loop", "shuffle", "single", "order_once", "sequence"] {
+        let (status, patched) = env
+            .patch_json("/api/settings", json!({ "playMode": mode }))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(patched["settings"]["playMode"], mode);
+    }
+
+    // 新建歌单默认不含 defaultPlayMode。
+    let (status, created) = env
+        .post_json("/api/playlists", json!({ "name": "睡前歌单" }))
+        .await;
+    assert_eq!(status, 200);
+    let pid = created["playlist"]["id"].as_str().unwrap().to_string();
+    assert!(created["playlist"].get("defaultPlayMode").is_none());
+
+    // 设置 4 态有效值。
+    for mode in ["list_loop", "shuffle", "single", "order_once"] {
+        let (status, patched) = env
+            .patch_json(
+                &format!("/api/playlists/{pid}"),
+                json!({ "defaultPlayMode": mode }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(patched["playlist"]["defaultPlayMode"], mode);
+        let disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
+        assert_eq!(disk["playlists"][0]["defaultPlayMode"], mode);
+    }
+
+    // 旧值 "sequence" 归一化为 "list_loop"。
+    let (status, normalized) = env
+        .patch_json(
+            &format!("/api/playlists/{pid}"),
+            json!({ "defaultPlayMode": "sequence" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(normalized["playlist"]["defaultPlayMode"], "list_loop");
+
+    // 无关更新保留 defaultPlayMode。
+    let (status, renamed) = env
+        .patch_json(
+            &format!("/api/playlists/{pid}"),
+            json!({ "name": "助眠精选", "addTrackId": "tr_sleep_1" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(renamed["playlist"]["name"], "助眠精选");
+    assert_eq!(renamed["playlist"]["trackIds"], json!(["tr_sleep_1"]));
+    assert_eq!(renamed["playlist"]["defaultPlayMode"], "list_loop");
+
+    // 非法模式返回 400 且不改动已存歌单。
+    let (status, invalid_str) = env
+        .patch_json(
+            &format!("/api/playlists/{pid}"),
+            json!({ "name": "不应生效", "defaultPlayMode": "invalid_mode" }),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert!(invalid_str["error"].is_string());
+
+    let (status, invalid_type) = env
+        .patch_json(
+            &format!("/api/playlists/{pid}"),
+            json!({ "defaultPlayMode": 123 }),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert!(invalid_type["error"].is_string());
+
+    let (_, lib_check) = env.get_json("/api/library").await;
+    assert_eq!(lib_check["playlists"][0]["name"], "助眠精选");
+    assert_eq!(lib_check["playlists"][0]["defaultPlayMode"], "list_loop");
+
+    // 传入 ""、"follow_global"、null 均可清除并从响应与磁盘 JSON 移除键。
+    for clear_value in [json!(""), json!("follow_global"), Value::Null] {
+        let (status, _) = env
+            .patch_json(
+                &format!("/api/playlists/{pid}"),
+                json!({ "defaultPlayMode": "shuffle" }),
+            )
+            .await;
+        assert_eq!(status, 200);
+
+        let (status, cleared) = env
+            .patch_json(
+                &format!("/api/playlists/{pid}"),
+                json!({ "defaultPlayMode": clear_value }),
+            )
+            .await;
+        assert_eq!(status, 200);
+        assert!(cleared["playlist"].get("defaultPlayMode").is_none());
+
+        let disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
+        assert!(disk["playlists"][0].get("defaultPlayMode").is_none());
+    }
+}

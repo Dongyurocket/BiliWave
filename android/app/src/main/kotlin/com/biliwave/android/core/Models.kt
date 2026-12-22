@@ -28,18 +28,62 @@ data class BiliUserInfo(
 )
 
 /**
- * Play mode enumeration matching `LibraryV1.settings.playMode`.
+ * 4-mode playback enumeration matching `LibraryV1.settings.playMode` & `Playlist.defaultPlayMode`.
+ *
+ * Legacy `"sequence"` wire values normalize seamlessly to [LIST_LOOP] for v1 compatibility.
  */
 enum class PlayMode(val wireValue: String, val labelZh: String) {
-    SEQUENCE("sequence", "顺序播放"),
+    LIST_LOOP("list_loop", "列表循环"),
+    SHUFFLE("shuffle", "随机播放"),
     REPEAT_ONE("single", "单曲循环"),
-    SHUFFLE("shuffle", "随机播放");
+    ORDER_ONCE("order_once", "播完停止");
+
+    fun next(): PlayMode = when (this) {
+        LIST_LOOP -> SHUFFLE
+        SHUFFLE -> REPEAT_ONE
+        REPEAT_ONE -> ORDER_ONCE
+        ORDER_ONCE -> LIST_LOOP
+    }
 
     companion object {
-        fun fromWire(value: String?): PlayMode = when (value?.lowercase()) {
-            "single", "repeat_one", "one" -> REPEAT_ONE
+        fun fromWire(value: String?): PlayMode = when (value?.trim()?.lowercase()) {
             "shuffle", "random" -> SHUFFLE
-            else -> SEQUENCE
+            "single", "repeat_one", "one" -> REPEAT_ONE
+            "order_once", "order", "once", "no_loop" -> ORDER_ONCE
+            "list_loop", "sequence", "loop", "all", null, "" -> LIST_LOOP
+            else -> LIST_LOOP
+        }
+
+        /**
+         * Parses an optional playlist-level `defaultPlayMode` wire value.
+         * Returns `null` when absent, blank, `"follow_global"`, or unrecognized.
+         */
+        fun fromOptionalWire(value: String?): PlayMode? {
+            val clean = value?.trim()?.lowercase()
+            if (clean.isNullOrEmpty() || clean == "follow_global") return null
+            return when (clean) {
+                "list_loop", "sequence" -> LIST_LOOP
+                "shuffle", "random" -> SHUFFLE
+                "single", "repeat_one", "one" -> REPEAT_ONE
+                "order_once" -> ORDER_ONCE
+                else -> null
+            }
+        }
+
+        /**
+         * Normalizes a playlist `defaultPlayMode` patch input into canonical wire string or `null` (clear).
+         * Throws [IllegalArgumentException] on unknown non-empty values (matching Rust core validation).
+         */
+        fun normalizePlaylistDefaultWire(value: String?): String? {
+            val clean = value?.trim()?.lowercase()
+            if (clean.isNullOrEmpty() || clean == "follow_global") return null
+            return when (clean) {
+                "list_loop", "sequence" -> LIST_LOOP.wireValue
+                "shuffle" -> SHUFFLE.wireValue
+                "single" -> REPEAT_ONE.wireValue
+                "order_once" -> ORDER_ONCE.wireValue
+                else -> throw IllegalArgumentException("不支持的歌单默认播放模式：$value")
+            }
         }
     }
 }
@@ -116,7 +160,11 @@ data class PlaylistItem(
     val name: String,
     val trackIds: List<String> = emptyList(),
     val createdAt: Long = 0L,
-)
+    val defaultPlayMode: String? = null,
+) {
+    val resolvedDefaultPlayMode: PlayMode?
+        get() = PlayMode.fromOptionalWire(defaultPlayMode)
+}
 
 /**
  * Sanitized settings view matching `biliwave-core::library::SettingsView`.
@@ -125,7 +173,7 @@ data class PlaylistItem(
 @Serializable
 data class SettingsViewData(
     val volume: Double = 0.85,
-    val playMode: String = PlayMode.SEQUENCE.wireValue,
+    val playMode: String = PlayMode.LIST_LOOP.wireValue,
     val visualizer: Boolean = false,
     val vinylMode: Boolean = false,
     val autoCache: Boolean = true,
@@ -327,4 +375,22 @@ data class FavFolderItem(
     val title: String,
     val mediaCount: Int = 0,
     val cover: String = "",
+)
+
+/**
+ * Application update check result matching `biliwave-core::update::UpdateCheckResult`.
+ */
+@Serializable
+data class UpdateCheckInfo(
+    val currentVersion: String = "",
+    val latestVersion: String = "",
+    val tagName: String = "",
+    val hasUpdate: Boolean = false,
+    val publishedAt: String = "",
+    val releaseNotes: String = "",
+    val releaseUrl: String = "",
+    val assetName: String? = null,
+    val downloadUrl: String? = null,
+    val assetSizeBytes: Long? = null,
+    val expectedSha256: String? = null,
 )

@@ -7,7 +7,9 @@ import com.biliwave.android.security.InMemoryEncryptedStorage
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -126,5 +128,65 @@ class LocalDemoCoreGatewayTest {
         val after = gateway.clearCache()
         assertEquals(0, after.cachedCount)
         assertEquals(0L, after.cachedBytes)
+    }
+
+    @Test
+    fun playlistDefaultPlayModePersistsPreservesAndClearsCleanly() = runTest {
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val dataDir = tempFolder.newFolder("data_pl_mode")
+        val cacheDir = tempFolder.newFolder("cache_pl_mode")
+        val gateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false).apply {
+            initPaths(dataDir.absolutePath, cacheDir.absolutePath)
+        }
+
+        val created = gateway.createPlaylist("夜听")
+        assertNull(created.defaultPlayMode)
+        assertNull(created.resolvedDefaultPlayMode)
+
+        // Set defaultPlayMode = order_once
+        val withMode = gateway.updatePlaylist(
+            playlistId = created.id,
+            defaultPlayMode = PlayMode.ORDER_ONCE.wireValue,
+            updateDefaultPlayMode = true,
+        )
+        assertEquals("order_once", withMode.defaultPlayMode)
+        assertEquals(PlayMode.ORDER_ONCE, withMode.resolvedDefaultPlayMode)
+
+        // Renaming without updateDefaultPlayMode preserves existing defaultPlayMode
+        val renamed = gateway.updatePlaylist(playlistId = created.id, name = "助眠夜听")
+        assertEquals("助眠夜听", renamed.name)
+        assertEquals("order_once", renamed.defaultPlayMode)
+
+        // Reloading from disk preserves defaultPlayMode
+        val reloadedGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false).apply {
+            initPaths(dataDir.absolutePath, cacheDir.absolutePath)
+        }
+        val reloadedPl = reloadedGateway.loadLibrary().playlists.first { it.id == created.id }
+        assertEquals("order_once", reloadedPl.defaultPlayMode)
+        assertEquals(PlayMode.ORDER_ONCE, reloadedPl.resolvedDefaultPlayMode)
+
+        // Clearing back to follow global (null)
+        val cleared = reloadedGateway.updatePlaylist(
+            playlistId = created.id,
+            defaultPlayMode = null,
+            updateDefaultPlayMode = true,
+        )
+        assertNull(cleared.defaultPlayMode)
+        assertNull(cleared.resolvedDefaultPlayMode)
+
+        // Invalid value is rejected without mutating state
+        try {
+            reloadedGateway.updatePlaylist(
+                playlistId = created.id,
+                defaultPlayMode = "not_a_mode",
+                updateDefaultPlayMode = true,
+            )
+            fail("Expected IllegalArgumentException for invalid defaultPlayMode")
+        } catch (_: IllegalArgumentException) {
+            assertNull(reloadedGateway.loadLibrary().playlists.first { it.id == created.id }.defaultPlayMode)
+        }
     }
 }

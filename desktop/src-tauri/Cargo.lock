@@ -289,7 +289,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "biliwave-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "md5",
  "qrcode",
@@ -297,6 +297,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "url",
  "uuid",
@@ -305,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "biliwave-desktop"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
  "biliwave-core",
@@ -323,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "biliwave-server"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "axum",
  "biliwave-core",

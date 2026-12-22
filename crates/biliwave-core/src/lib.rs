@@ -12,6 +12,7 @@ pub mod error;
 pub mod library;
 pub mod lyrics;
 pub mod paths;
+pub mod update;
 mod util;
 pub mod wbi;
 #[cfg(test)]
@@ -49,4 +50,12 @@ pub use lyrics::{
     delete_lyric_cache, extract_lyric_queries, parse_custom_lyrics_input, parse_lrc_lines,
     parse_srt_lines, read_lyric_cache, score_lyric_candidate, write_lyric_cache, LyricCache,
     LyricCandidate, LyricLine, LyricPayload, LyricSearchResponse, LyricsEndpoints, LyricsService,
+};
+pub use update::{
+    check_latest_release, check_latest_release_with_endpoints, download_and_verify_update,
+    download_and_verify_update_with_endpoints, is_newer_version, lookup_sha256_for_asset,
+    parse_semver, parse_sha256sums, sha256_hex, validate_release_download_url,
+    validate_release_download_url_with_hosts, SemVer, UpdateCheckResult, UpdateClient,
+    UpdateEndpoints, UpdateTarget, ALLOWED_UPDATE_HOSTS, DEFAULT_GITHUB_OWNER, DEFAULT_GITHUB_REPO,
+    DEFAULT_RELEASES_LATEST_URL, DEFAULT_RELEASES_PAGE_URL,
 };
