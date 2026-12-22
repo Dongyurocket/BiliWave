@@ -1,0 +1,263 @@
+package com.biliwave.android.ui
+
+import com.biliwave.android.core.DiscoverItem
+import com.biliwave.android.core.DiscoverRecommendMode
+import com.biliwave.android.core.FavFolderItem
+import com.biliwave.android.core.LocalDemoCoreGateway
+import com.biliwave.android.core.PriorityUpItem
+import com.biliwave.android.core.SearchSortOrder
+import com.biliwave.android.core.SettingsViewData
+import com.biliwave.android.core.TrackItem
+import com.biliwave.android.core.TrackPatch
+import com.biliwave.android.core.UpSortOrder
+import com.biliwave.android.core.findLibraryTrackFor
+import com.biliwave.android.core.toImportInput
+import com.biliwave.android.core.toPreviewTrackItem
+import com.biliwave.android.security.AndroidKeystoreCredentialStore
+import com.biliwave.android.security.InMemoryAesGcmCipherBackend
+import com.biliwave.android.security.InMemoryEncryptedStorage
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class DiscoverBatchI2Test {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun createGateway(root: File): LocalDemoCoreGateway {
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val dataDir = File(root, "data").apply { mkdirs() }
+        val cacheDir = File(root, "cache").apply { mkdirs() }
+        return LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false).apply {
+            initPaths(dataDir.absolutePath, cacheDir.absolutePath)
+        }
+    }
+
+    @Test
+    fun discoverItemMatchingPrefersBvidCidAndFallsBackWhenCidZero() {
+        val formalP1 = TrackItem(id = "tr_p1", bvid = "BV1MULTI", cid = 10L, title = "P1")
+        val formalP2 = TrackItem(id = "tr_p2", bvid = "BV1MULTI", cid = 20L, title = "P2")
+        val previewLike = TrackItem(
+            id = "preview_BV1MULTI_20",
+            bvid = "BV1MULTI",
+            cid = 20L,
+            title = "Preview",
+        )
+        val tracks = listOf(previewLike, formalP1, formalP2)
+
+        assertEquals(
+            "tr_p2",
+            tracks.findLibraryTrackFor(DiscoverItem(bvid = "BV1MULTI", cid = 20L, title = "", artist = ""))?.id,
+        )
+        assertNull(
+            "A different multi-part cid must not fall back to another part",
+            tracks.findLibraryTrackFor(DiscoverItem(bvid = "BV1MULTI", cid = 30L, title = "", artist = "")),
+        )
+        assertEquals(
+            "tr_p1",
+            tracks.findLibraryTrackFor(DiscoverItem(bvid = "BV1MULTI", cid = 0L, title = "", artist = ""))?.id,
+        )
+        assertNull(
+            "Unrelated bvid is not in library",
+            tracks.findLibraryTrackFor(DiscoverItem(bvid = "BV1OTHER", cid = 0L, title = "", artist = "")),
+        )
+    }
+
+    @Test
+    fun discoverFeedAndSearchRequestsForwardModeUpMidAndSortOrder() {
+        assertEquals(
+            listOf("ups", "for_you", "hires", "vocal", "mix"),
+            DiscoverRecommendMode.entries.map { it.wireValue },
+        )
+        assertEquals(listOf("click", "pubdate"), UpSortOrder.entries.map { it.wireValue })
+        assertEquals(
+            listOf("totalrank", "click", "dm", "stow"),
+            SearchSortOrder.entries.map { it.wireValue },
+        )
+
+        val up = PriorityUpItem(mid = 9_666_167L, name = "VV音乐局", tag = "Hi-Res 无损")
+        DiscoverRecommendMode.entries.forEach { mode ->
+            val state = BiliWaveUiState(
+                discoverMode = mode,
+                selectedUpMid = if (mode == DiscoverRecommendMode.UPS) "9666167" else "42",
+                upSortOrder = UpSortOrder.PUBDATE,
+                settings = SettingsViewData(priorityUps = listOf(up)),
+            )
+            val request = BiliWaveViewModel.resolveDiscoverFeedRequest(state, page = 2)
+            assertEquals(mode, request.mode)
+            assertEquals(2, request.page)
+            assertEquals(if (mode == DiscoverRecommendMode.UPS) "9666167" else "all", request.upMid)
+            assertEquals("pubdate", request.order.wireValue)
+        }
+
+        val searchRequest = BiliWaveViewModel.resolveSearchRequest(
+            BiliWaveUiState(searchQuery = " 晴天 ", searchSortOrder = SearchSortOrder.DM),
+            page = 3,
+        )
+        assertEquals("晴天", searchRequest.keyword)
+        assertEquals(3, searchRequest.page)
+        assertEquals("dm", searchRequest.order.wireValue)
+
+        assertEquals(
+            "发现 · 精选 UP · VV音乐局",
+            BiliWaveViewModel.resolveDiscoverSourceLabel(
+                BiliWaveUiState(
+                    discoverMode = DiscoverRecommendMode.UPS,
+                    selectedUpMid = "9666167",
+                    settings = SettingsViewData(priorityUps = listOf(up)),
+                ),
+            ),
+        )
+        assertEquals(
+            "收藏夹：夜听",
+            BiliWaveViewModel.resolveDiscoverSourceLabel(
+                BiliWaveUiState(
+                    discoverSubTab = DiscoverSubTab.FAVORITES,
+                    selectedFavFolderId = 1001L,
+                    favFolders = listOf(
+                        FavFolderItem(id = 1001L, mediaId = 1L, title = "夜听", mediaCount = 12),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(
+            "搜索：晴天",
+            BiliWaveViewModel.resolveDiscoverSourceLabel(
+                BiliWaveUiState(discoverSubTab = DiscoverSubTab.SEARCH, searchQuery = "晴天"),
+            ),
+        )
+    }
+
+    @Test
+    fun queuePlaylistPlanReplacesPreviewIdsWithImportedTracksInOrder() {
+        val realA = TrackItem(id = "tr_a", bvid = "BV1PA", cid = 1L, title = "A")
+        val previewB = DiscoverItem(bvid = "BV1PB", cid = 2L, title = "B", artist = "UP").toPreviewTrackItem()
+        val previewC = DiscoverItem(bvid = "BV1PC", cid = 3L, title = "C", artist = "UP").toPreviewTrackItem()
+        val realB = TrackItem(id = "tr_b", bvid = "BV1PB", cid = 2L, title = "B")
+        val realC = TrackItem(id = "tr_c", bvid = "BV1PC", cid = 3L, title = "C")
+
+        val promptIds = BiliWaveViewModel.buildQueuePlaylistTrackIds(
+            queueItems = listOf(realA, previewB, realA, previewC, previewB),
+            importedByPreviewId = mapOf(previewB.id to realB, previewC.id to realC),
+        )
+        assertEquals(listOf("tr_a", "tr_b", "tr_c"), promptIds)
+        assertFalse(promptIds.any { it.startsWith("preview_") })
+
+        // Missing imports are skipped so a preview ID can never leak into a saved playlist.
+        assertTrue(
+            BiliWaveViewModel.buildQueuePlaylistTrackIds(
+                queueItems = listOf(previewC),
+                importedByPreviewId = emptyMap(),
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun searchHistoryDeduplicatesKeepsLatestAndCapsAtTen() {
+        val history = (1..10).map { "词$it" }
+        val merged = BiliWaveViewModel.mergeSearchHistory(history, "词5")
+        assertEquals(10, merged.size)
+        assertEquals("词5", merged.first())
+        assertEquals(1, merged.count { it == "词5" })
+
+        val capped = BiliWaveViewModel.mergeSearchHistory(history, "新词")
+        assertEquals(10, capped.size)
+        assertEquals("新词", capped.first())
+        assertFalse(capped.contains("词10"))
+
+        val appended = BiliWaveViewModel.mergeSearchHistory(listOf("晴天", "夜航星"), "  起风了  ")
+        assertEquals(listOf("起风了", "晴天", "夜航星"), appended)
+    }
+
+    @Test
+    fun favoriteAndPlaylistAutoImportDedupesAndBatchCreatesSameNamePlaylist() = runTest {
+        val gateway = createGateway(tempFolder.newFolder("fav-dedupe"))
+
+        // DEC-1: favoriting a not-yet-imported item auto-imports it once, then favorites it.
+        val item = DiscoverItem(
+            bvid = "BV1FAV000001",
+            cid = 777L,
+            title = "Favorite Song",
+            artist = "UP",
+            duration = 200L,
+        )
+        val firstImport = gateway.importTracks(listOf(item.toImportInput())).single()
+        gateway.patchTrack(firstImport.id, TrackPatch(favorite = true))
+        val duplicateImport = gateway.importTracks(listOf(item.toImportInput())).single()
+        assertEquals(firstImport.id, duplicateImport.id)
+        assertEquals(1, gateway.loadLibrary().tracks.size)
+        assertTrue(gateway.loadLibrary().tracks.single().favorite)
+
+        // DEC-1: adding the same item to an existing playlist must not duplicate playlist entries.
+        val playlist = gateway.createPlaylist("测试歌单")
+        gateway.importTracks(listOf(item.toImportInput()), playlistId = playlist.id)
+        gateway.importTracks(listOf(item.toImportInput()), playlistId = playlist.id)
+        assertEquals(
+            listOf(firstImport.id),
+            gateway.loadLibrary().playlists.first { it.id == playlist.id }.trackIds,
+        )
+
+        // Favorites batch import with auto-created same-name playlist.
+        val favItems = listOf(
+            DiscoverItem(bvid = "BV1FAV000002", cid = 778L, title = "Fav 2", artist = "UP"),
+            DiscoverItem(bvid = "BV1FAV000003", cid = 779L, title = "Fav 3", artist = "UP"),
+        )
+        val imported = gateway.importTracks(
+            favItems.map { it.toImportInput() },
+            newPlaylistName = "收藏夹 · 夜听",
+        )
+        assertEquals(2, imported.size)
+        val created = gateway.loadLibrary().playlists.first { it.name == "收藏夹 · 夜听" }
+        assertEquals(imported.map { it.id }.toSet(), created.trackIds.toSet())
+        assertFalse(gateway.exportSanitizedLibraryJson().contains("preview_"))
+    }
+
+    @Test
+    fun priorityUpAddDeleteParsesLinksAndPersistsDeduplication() = runTest {
+        val gateway = createGateway(tempFolder.newFolder("priority-ups"))
+
+        val added = gateway.addPriorityUp("https://space.bilibili.com/123456789?spm_id_from=333.1")
+        assertTrue(added.added)
+        assertEquals(123456789L, added.priorityUps.last().mid)
+        assertEquals("UP 123456789", added.priorityUps.last().name)
+        assertEquals("已加入聚合列表", added.message)
+
+        val duplicate = gateway.addPriorityUp("uid:123456789")
+        assertFalse(duplicate.added)
+        assertEquals("该 UP 已在聚合列表中", duplicate.message)
+        assertEquals(1, gateway.loadLibrary().settings.priorityUps.count { it.mid == 123456789L })
+
+        val deleted = gateway.deletePriorityUp(123456789L)
+        assertFalse(deleted.any { it.mid == 123456789L })
+        assertFalse(gateway.loadLibrary().settings.priorityUps.any { it.mid == 123456789L })
+    }
+
+    @Test
+    fun localPreviewGatewayNeverMutatesLibraryFile() = runTest {
+        val root = tempFolder.newFolder("local-preview")
+        val gateway = createGateway(root)
+        val libraryFile = File(root, "data/library.json")
+        val before = libraryFile.readBytes()
+
+        val stream = gateway.resolvePreviewAudioStream("BV1PREVIEWLOC", 77L)
+        val lyrics = gateway.getPreviewLyrics("BV1PREVIEWLOC", 77L, "Preview Song", "UP")
+
+        assertEquals("preview_BV1PREVIEWLOC_77", stream.trackId)
+        assertEquals(false, stream.isLocalFile)
+        assertTrue(stream.url.isNotBlank())
+        assertEquals("preview_BV1PREVIEWLOC_77", lyrics.trackId)
+        assertTrue(lyrics.lines.isNotEmpty())
+        assertTrue(libraryFile.readBytes().contentEquals(before))
+        assertTrue(gateway.loadLibrary().tracks.isEmpty())
+    }
+}

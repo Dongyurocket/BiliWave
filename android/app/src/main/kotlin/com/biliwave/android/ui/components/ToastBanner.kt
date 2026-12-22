@@ -8,6 +8,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,6 +22,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.biliwave.android.ui.theme.BiliWaveTheme
@@ -49,6 +52,7 @@ data class ToastNotice(
     val id: Long,
     val message: String,
     val tone: NoticeTone = NoticeTone.INFO,
+    val actionLabel: String? = null,
 )
 
 /**
@@ -59,6 +63,7 @@ object ToastNoticePolicy {
     const val INFO_DURATION_MS: Long = 1_600L
     const val SUCCESS_DURATION_MS: Long = 1_600L
     const val ERROR_DURATION_MS: Long = 3_200L
+    const val ACTION_DURATION_MS: Long = 4_200L
 
     private val ERROR_KEYWORDS = listOf(
         "失败",
@@ -98,11 +103,16 @@ object ToastNoticePolicy {
         "完成",
     )
 
-    fun durationMs(tone: NoticeTone): Long = when (tone) {
-        NoticeTone.INFO -> INFO_DURATION_MS
-        NoticeTone.SUCCESS -> SUCCESS_DURATION_MS
-        NoticeTone.ERROR -> ERROR_DURATION_MS
-    }
+    fun durationMs(tone: NoticeTone, hasAction: Boolean = false): Long =
+        if (hasAction) {
+            ACTION_DURATION_MS
+        } else {
+            when (tone) {
+                NoticeTone.INFO -> INFO_DURATION_MS
+                NoticeTone.SUCCESS -> SUCCESS_DURATION_MS
+                NoticeTone.ERROR -> ERROR_DURATION_MS
+            }
+        }
 
     fun inferTone(message: String): NoticeTone {
         val trimmed = message.trim()
@@ -123,11 +133,17 @@ object ToastNoticePolicy {
         previous: ToastNotice?,
         message: String,
         tone: NoticeTone = inferTone(message),
+        actionLabel: String? = null,
     ): ToastNotice? {
         val clean = message.trim()
         if (clean.isEmpty()) return null
         val nextId = (previous?.id ?: 0L) + 1L
-        return ToastNotice(id = nextId, message = clean, tone = tone)
+        return ToastNotice(
+            id = nextId,
+            message = clean,
+            tone = tone,
+            actionLabel = actionLabel?.trim()?.takeIf { it.isNotEmpty() },
+        )
     }
 
     // L0 silent rules: operations with immediate visual confirmation emit no toast.
@@ -150,6 +166,7 @@ object ToastNoticePolicy {
 fun BiliWaveToastBanner(
     notice: ToastNotice?,
     onDismiss: () -> Unit,
+    onAction: (Long) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
@@ -211,7 +228,22 @@ fun BiliWaveToastBanner(
                     color = colorScheme.onSurface,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                if (rendered.actionLabel != null) {
+                    TextButton(
+                        onClick = { onAction(rendered.id) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = rendered.actionLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.accentCyan,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }

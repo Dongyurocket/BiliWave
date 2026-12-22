@@ -44,10 +44,22 @@ interface BiliWaveCoreGateway {
 
     // Playback Stream & Lyrics
     suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean = false): ResolvedStream
+    suspend fun resolvePreviewAudioStream(
+        bvid: String,
+        cid: Long,
+        forceRefresh: Boolean = false,
+    ): ResolvedStream
     suspend fun getLyrics(trackId: String, refresh: Boolean = false): LyricDocument
+    suspend fun getPreviewLyrics(
+        bvid: String,
+        cid: Long,
+        title: String,
+        artist: String,
+    ): LyricDocument
     suspend fun searchLyrics(trackId: String, query: String): List<LyricSearchResult>
     suspend fun saveLyrics(trackId: String, rawLrc: String, offsetSec: Double = 0.0): LyricDocument
     suspend fun deleteLyrics(trackId: String)
+    suspend fun splitChapters(trackId: String): ChapterSplitOutcome
 
     // Bilibili Authentication
     suspend fun createQrLogin(): QrLoginState
@@ -60,10 +72,21 @@ interface BiliWaveCoreGateway {
     suspend fun logout(): SettingsViewData
 
     // Discover, Search & Favorites (with pagination)
-    suspend fun getDiscoverFeed(category: String = "recommend", page: Int = 1): List<DiscoverItem>
-    suspend fun searchBilibili(keyword: String, page: Int = 1): List<DiscoverItem>
+    suspend fun getDiscoverFeed(
+        category: String = DiscoverRecommendMode.UPS.wireValue,
+        page: Int = 1,
+        upMid: String = "all",
+        order: String = UpSortOrder.CLICK.wireValue,
+    ): List<DiscoverItem>
+    suspend fun searchBilibili(
+        keyword: String,
+        page: Int = 1,
+        order: String = SearchSortOrder.TOTALRANK.wireValue,
+    ): List<DiscoverItem>
     suspend fun getFavoriteFolders(): List<FavFolderItem>
     suspend fun getFavoriteItems(folderId: Long, page: Int = 1): List<DiscoverItem>
+    suspend fun addPriorityUp(input: String): PriorityUpMutationResult
+    suspend fun deletePriorityUp(mid: Long): List<PriorityUpItem>
 
     // Cross-platform sanitized library.json v1 export/import (ADR-002 & ADR-003)
     suspend fun exportSanitizedLibraryJson(): String

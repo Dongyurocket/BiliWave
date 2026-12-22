@@ -142,7 +142,8 @@ enum class QueueSourceType(val wireValue: String) {
     LIBRARY_CACHED("library_cached"),
     LIBRARY_SEARCH("library_search"),
     PLAYLIST("playlist"),
-    IMPORT("import");
+    IMPORT("import"),
+    DISCOVER_PREVIEW("discover_preview");
 
     companion object {
         fun fromWire(value: String?): QueueSourceType =
@@ -200,6 +201,12 @@ data class QueueSource(
             type = QueueSourceType.IMPORT,
             id = "import",
             label = label,
+        )
+
+        fun discoverPreview(label: String = "发现") = QueueSource(
+            type = QueueSourceType.DISCOVER_PREVIEW,
+            id = "discover_preview",
+            label = label.ifBlank { "发现" },
         )
     }
 }
@@ -354,6 +361,89 @@ data class PlaybackQueue(
     }
 
     /**
+     * Inserts [track] at the exact [index] (clamped) without changing the currently playing track
+     * logically; when inserted before `currentIndex`, the current index shifts right. If [track]
+     * already exists in the queue this is a no-op. Used by queue-removal undo (`DEC-4` U1).
+     */
+    fun insertAt(index: Int, track: TrackItem): PlaybackQueue {
+        if (items.any { it.id == track.id }) return this
+        if (items.isEmpty()) {
+            return copy(
+                items = listOf(track),
+                originalItems = listOf(track),
+                currentIndex = 0,
+            )
+        }
+        val clamped = index.coerceIn(0, items.size)
+        val nextItems = items.toMutableList().apply { add(clamped, track) }
+        val nextCurrentIndex = if (clamped <= currentIndex) currentIndex + 1 else currentIndex
+        val nextOriginal = if (playMode != PlayMode.SHUFFLE) {
+            nextItems.toList()
+        } else {
+            val baseOrig = originalItems.ifEmpty { items }
+            if (baseOrig.any { it.id == track.id }) {
+                baseOrig
+            } else {
+                val activeId = items.getOrNull(currentIndex)?.id
+                val origCurrentIdx = activeId?.let { id -> baseOrig.indexOfFirst { it.id == id } } ?: -1
+                val insertPos = if (origCurrentIdx >= 0) origCurrentIdx + 1 else baseOrig.size
+                baseOrig.toMutableList().apply { add(insertPos.coerceIn(0, size), track) }
+            }
+        }
+        return copy(
+            items = nextItems,
+            originalItems = nextOriginal,
+            currentIndex = nextCurrentIndex.coerceIn(0, nextItems.lastIndex),
+        )
+    }
+
+    /**
+     * Moves the item at [fromIndex] to [toIndex] while keeping the same logical current track.
+     * In both normal and shuffle modes the visible order becomes the canonical [originalItems]
+     * order so toggling shuffle off preserves the user's manual reorder (WYSIWYG).
+     */
+    fun moveItem(fromIndex: Int, toIndex: Int): PlaybackQueue {
+        if (fromIndex !in items.indices || toIndex !in items.indices) return this
+        if (fromIndex == toIndex) return this
+        val currentId = currentTrack?.id
+        val nextItems = items.toMutableList()
+        val moved = nextItems.removeAt(fromIndex)
+        nextItems.add(toIndex.coerceIn(0, nextItems.size), moved)
+        val nextCurrentIndex = currentId
+            ?.let { id -> nextItems.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+            ?: currentIndex.coerceIn(0, nextItems.lastIndex)
+        return copy(
+            items = nextItems,
+            currentIndex = nextCurrentIndex,
+            originalItems = nextItems.toList(),
+        )
+    }
+
+    /**
+     * Moves the item at [index] immediately after the currently playing track. No-op when
+     * [index] is already current or already the next item. Keeps [currentIndex] pinned to the
+     * same track and keeps the resulting visible order WYSIWYG in shuffle mode.
+     */
+    fun moveToPlayNext(index: Int): PlaybackQueue {
+        if (index !in items.indices) return this
+        if (currentIndex !in items.indices) return this
+        if (index == currentIndex) return this
+        val currentId = items[currentIndex].id
+        val nextItems = items.toMutableList()
+        val moved = nextItems.removeAt(index)
+        val newCurrentIdx = nextItems.indexOfFirst { it.id == currentId }
+        if (newCurrentIdx < 0) return this
+        val targetIdx = newCurrentIdx + 1
+        if (index == targetIdx) return this
+        nextItems.add(targetIdx.coerceIn(0, nextItems.size), moved)
+        return copy(
+            items = nextItems,
+            currentIndex = newCurrentIdx,
+            originalItems = nextItems.toList(),
+        )
+    }
+
+    /**
      * Appends [tracks] to the end of the queue, skipping track IDs already present.
      */
     fun appendToEnd(tracks: List<TrackItem>): PlaybackQueue {
@@ -419,6 +509,38 @@ data class PlaybackQueue(
         return copy(
             items = items.map { if (it.id == updated.id) updated else it },
             originalItems = originalItems.map { if (it.id == updated.id) updated else it },
+        )
+    }
+
+    /**
+     * Promotes an ephemeral preview track to its formal library track in place, preserving both
+     * active and original ordering. Any already-present duplicate of [realTrack] is removed so the
+     * queue never contains duplicate IDs, and [currentIndex] keeps pointing at the same logical slot.
+     */
+    fun promoteTrack(oldId: String, realTrack: TrackItem): PlaybackQueue {
+        if (oldId == realTrack.id) return updateTrack(realTrack)
+        val oldIdx = items.indexOfFirst { it.id == oldId }
+        if (oldIdx < 0) return this
+
+        val duplicateIdx = items.indexOfFirst { it.id == realTrack.id }
+        val nextItems = items.toMutableList()
+        nextItems[oldIdx] = realTrack
+        var nextCurrentIndex = currentIndex
+        if (duplicateIdx >= 0 && duplicateIdx != oldIdx) {
+            nextItems.removeAt(duplicateIdx)
+            if (duplicateIdx < oldIdx) {
+                nextCurrentIndex -= 1
+            }
+        }
+
+        val nextOriginal = originalItems.ifEmpty { items }
+            .map { if (it.id == oldId) realTrack else it }
+            .distinctBy { it.id }
+
+        return copy(
+            items = nextItems,
+            originalItems = nextOriginal,
+            currentIndex = if (nextCurrentIndex in nextItems.indices) nextCurrentIndex else 0,
         )
     }
 

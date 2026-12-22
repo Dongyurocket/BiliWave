@@ -2,6 +2,8 @@ package com.biliwave.android.ui.theme
 
 import android.os.Build
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -17,7 +19,9 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -197,19 +201,37 @@ fun BiliWaveTheme(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 20.dp,
     strong: Boolean = false,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
     val shape = RoundedCornerShape(cornerRadius)
     val fill = if (strong) palette.glassFillStrong else palette.glassFill
     val border = BorderStroke(1.dp, palette.glassBorder)
-    if (onClick != null) {
+    if (onLongClick != null) {
+        val haptic = LocalHapticFeedback.current
+        Surface(
+            modifier = modifier.combinedClickable(
+                onClick = { onClick?.invoke() },
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            ),
+            shape = shape,
+            color = fill,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = border,
+            content = content,
+        )
+    } else if (onClick != null) {
         Surface(
             modifier = modifier,
             shape = shape,

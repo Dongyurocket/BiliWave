@@ -40,10 +40,11 @@ pub use bilibili::{
     build_default_http_client, build_request_headers, clear_login_settings,
     extract_bili_cookie_fields, extract_bvid_and_page_local, is_pure_music_item,
     matches_search_query, normalize_bili_media_url, parse_chapters, parse_description_chapters,
-    parse_duration_str, parse_view_point_chapters, render_qr_svg, AudioStreamInfo, BiliClient,
-    BiliCookieLogin, BiliEndpoints, BiliHeaders, BiliUserProfile, BiliVideoItem, Chapter,
-    ChapterTimeline, FavFolder, FavItemsPage, QrLoginPoll, QrLoginResponse, RecommendResult,
-    ResolveResult, ResolvedItem, SearchResult, VideoStreamInfo,
+    parse_duration_str, parse_priority_up_mid, parse_view_point_chapters, render_qr_svg,
+    AudioStreamInfo, BiliClient, BiliCookieLogin, BiliEndpoints, BiliHeaders, BiliUserProfile,
+    BiliVideoItem, Chapter, ChapterTimeline, FavFolder, FavItemsPage, QrLoginPoll, QrLoginResponse,
+    RecommendResult, ResolveResult, ResolvedItem, SearchResult, VideoStreamInfo,
+    DEFAULT_PRIORITY_UP_TAG,
 };
 pub use util::write_file_atomic;
 pub use lyrics::{

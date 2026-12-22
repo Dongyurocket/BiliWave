@@ -435,7 +435,11 @@ pub(crate) async fn cover(
 pub(crate) async fn track_qualities(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if id == "preview" {
+        return preview_qualities(&state, &params).await;
+    }
     let Some(track) = get_track(&state, &id) else {
         return error_response(StatusCode::NOT_FOUND, "曲目不存在");
     };
@@ -466,6 +470,55 @@ pub(crate) async fn track_qualities(
     match state
         .bili
         .resolve_audio_url(&track.bvid, cid, preferred_qn, enable_hires, &effective)
+        .await
+    {
+        Ok(info) => json_response(serde_json::json!({
+            "qualities": info.qualities,
+            "activeQn": info.active_qn,
+            "preferredQn": preferred_qn,
+            "enableHiRes": enable_hires,
+            "audioQuality": info.quality,
+            "hasFlac": info.has_flac,
+        })),
+        Err(err) => error_response(StatusCode::BAD_GATEWAY, core_error_message(&err)),
+    }
+}
+
+async fn preview_qualities(
+    state: &Arc<AppState>,
+    params: &HashMap<String, String>,
+) -> Response {
+    let Some(bvid) = params
+        .get("bvid")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "缺少 bvid 参数");
+    };
+    let requested_cid = params
+        .get("cid")
+        .map(|value| value.trim().parse::<i64>().unwrap_or(0))
+        .unwrap_or(0);
+    let effective = state.effective_settings();
+    let preferred_qn = effective.preferred_qn;
+    let enable_hires = effective.enable_hi_res;
+    let cid = if requested_cid > 0 {
+        requested_cid
+    } else {
+        match state
+            .bili
+            .ensure_cid(&bvid, requested_cid, 1, &effective)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return error_response(StatusCode::BAD_GATEWAY, core_error_message(&err))
+            }
+        }
+    };
+    match state
+        .bili
+        .resolve_audio_url(&bvid, cid, preferred_qn, enable_hires, &effective)
         .await
     {
         Ok(info) => json_response(serde_json::json!({
@@ -631,6 +684,9 @@ pub(crate) async fn stream(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if id == "preview" {
+        return preview_stream(state, method, headers, params).await;
+    }
     let Some(track) = get_track(&state, &id) else {
         return (StatusCode::NOT_FOUND, "Track not found").into_response();
     };
@@ -941,6 +997,158 @@ pub(crate) async fn stream(
         ],
         None,
         Some(default_mime),
+        cancel,
+    )
+}
+
+/// 保留 ID `preview` 试听流：`GET/HEAD /api/stream/preview?bvid=...&cid=...&qn=...&hires=...`。
+///
+/// 与正式曲目流完全隔离：不读写 `LibraryStore`、不落盘音频缓存、不触发后台缓存任务；
+/// `HEAD` 仅返回元数据头且不触发任何上游请求。在线代理沿用 403/5xx 切 `backupUrls`
+/// 与强制重解析一次的容错链路。
+async fn preview_stream(
+    state: Arc<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    params: HashMap<String, String>,
+) -> Response {
+    let Some(bvid) = params
+        .get("bvid")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "缺少 bvid 参数");
+    };
+    let head_only = method == Method::HEAD;
+    if head_only {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::OK;
+        let out_headers = response.headers_mut();
+        out_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("audio/mp4"),
+        );
+        out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        insert_str_header(out_headers, "x-biliwave-cache", "MISS");
+        insert_str_header(out_headers, "x-biliwave-quality", "AAC");
+        return response;
+    }
+
+    let range_header = header_string(&headers, header::RANGE);
+    let effective = state.effective_settings();
+    let target_qn = match params.get("qn").map(|value| value.trim()) {
+        Some(value) if !value.is_empty() => value.parse::<i64>().unwrap_or(0),
+        _ => effective.preferred_qn,
+    };
+    let en_hires = match params.get("hires") {
+        Some(value) => value.trim() == "1",
+        None => effective.enable_hi_res,
+    };
+    let requested_cid = params
+        .get("cid")
+        .map(|value| value.trim().parse::<i64>().unwrap_or(0))
+        .unwrap_or(0);
+    let cid = if requested_cid > 0 {
+        requested_cid
+    } else {
+        match state
+            .bili
+            .ensure_cid(&bvid, requested_cid, 1, &effective)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Stream error: {}", core_error_message(&err)),
+                )
+                    .into_response()
+            }
+        }
+    };
+
+    let info = match state
+        .bili
+        .resolve_audio_url(&bvid, cid, target_qn, en_hires, &effective)
+        .await
+    {
+        Ok(info) => info,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("Stream error: {}", core_error_message(&err)),
+            )
+                .into_response()
+        }
+    };
+
+    let up_headers = build_request_headers(&effective);
+    let cancel = state.cancel.child_token();
+    let first_attempt = send_upstream_candidates(
+        &state,
+        &info.candidate_urls(),
+        &up_headers,
+        range_header.as_deref(),
+        &cancel,
+    )
+    .await;
+    let (final_info, upstream) = match first_attempt {
+        Ok((_url, response)) => (info, response),
+        Err(first_err) => {
+            if cancel.is_cancelled() {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Stream error: {first_err}"),
+                )
+                    .into_response();
+            }
+            match state
+                .bili
+                .resolve_audio_url_fresh(&bvid, cid, target_qn, en_hires, &effective, true)
+                .await
+            {
+                Ok(refreshed) => match send_upstream_candidates(
+                    &state,
+                    &refreshed.candidate_urls(),
+                    &up_headers,
+                    range_header.as_deref(),
+                    &cancel,
+                )
+                .await
+                {
+                    Ok((_url, response)) => (refreshed, response),
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            format!("Stream error: {err}"),
+                        )
+                            .into_response()
+                    }
+                },
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("Stream error: {}", core_error_message(&err)),
+                    )
+                        .into_response()
+                }
+            }
+        }
+    };
+
+    let quality_label = if final_info.quality.is_empty() {
+        "AAC".to_string()
+    } else {
+        final_info.quality.clone()
+    };
+    proxy_stream_response(
+        upstream,
+        vec![
+            ("x-biliwave-cache", "MISS".to_string()),
+            ("x-biliwave-quality", quality_label),
+        ],
+        None,
+        Some(final_info.mime.clone()),
         cancel,
     )
 }

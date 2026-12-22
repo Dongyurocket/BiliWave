@@ -12,10 +12,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use biliwave_core::{
     build_default_http_client, build_request_headers, clear_login_settings, default_priority_ups,
-    extract_bili_cookie_fields, parse_library_json, resolve_managed_local_path, BiliClient,
-    BiliEndpoints, BiliUserProfile, CacheManager, CoreError, LibraryStore, LyricsEndpoints,
-    LyricsService, Playlist, Settings, TrackImportItem, UpdateClient, UpdateEndpoints,
-    UpdateTarget, WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
+    extract_bili_cookie_fields, parse_library_json, parse_priority_up_mid,
+    resolve_managed_local_path, BiliClient, BiliEndpoints, BiliUserProfile, CacheManager,
+    CoreError, LibraryStore, LyricsEndpoints, LyricsService, Playlist, PriorityUp, Settings, Track,
+    TrackImportItem, UpdateClient, UpdateEndpoints, UpdateTarget, WbiKeyCache,
+    DEFAULT_ORPHAN_PART_MAX_AGE, DEFAULT_PRIORITY_UP_TAG,
 };
 use serde_json::{json, Map, Value};
 use tokio::runtime::Runtime;
@@ -602,6 +603,57 @@ impl BiliWaveFfiCore {
         }))
     }
 
+    /// 解析发现页临时试听音频流（不读写 `LibraryStore`，不落盘音频缓存）。
+    ///
+    /// 直接复用 B 站 DASH 解析链路，返回与 [`Self::resolve_audio_stream_fresh_json`]
+    /// 相同字段形状的 `ResolvedStream` JSON，`trackId` 固定为 `preview_{bvid}_{resolved_cid}`。
+    pub fn resolve_preview_audio_stream_json(
+        &self,
+        bvid: String,
+        cid: i64,
+        force_refresh: bool,
+    ) -> Result<String, FfiError> {
+        let bvid = bvid.trim().to_string();
+        if bvid.is_empty() {
+            return Err(CoreError::InvalidArgument("缺少 BV 号".to_string()).into());
+        }
+        let settings = self.preview_settings()?;
+        let resolved_cid = self
+            .runtime
+            .block_on(self.bili.ensure_cid(&bvid, cid, 1, &settings))?;
+        let info = self
+            .runtime
+            .block_on(self.bili.resolve_audio_url_fresh(
+                &bvid,
+                resolved_cid,
+                settings.preferred_qn,
+                settings.enable_hi_res,
+                &settings,
+                force_refresh,
+            ))?;
+
+        let bili_headers = build_request_headers(&settings);
+        let mut header_map = Map::new();
+        for (k, v) in bili_headers.header_pairs() {
+            header_map.insert(k.to_string(), Value::String(v.to_string()));
+        }
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64 + 2400)
+            .unwrap_or(0);
+
+        to_json_string(&json!({
+            "trackId": format!("preview_{bvid}_{resolved_cid}"),
+            "url": info.url,
+            "backupUrls": info.backup_urls,
+            "mimeType": info.mime,
+            "qualityLabel": info.quality,
+            "isLocalFile": false,
+            "headers": Value::Object(header_map),
+            "expiresAtEpochSec": expires
+        }))
+    }
+
     /// Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB).
     pub fn get_lyrics_json(&self, track_id: String, refresh: bool) -> Result<String, FfiError> {
         let (track, settings) = {
@@ -616,6 +668,55 @@ impl BiliWaveFfiCore {
         let payload = self
             .runtime
             .block_on(self.lyrics.resolve_lyrics(&track, &settings, None, refresh))?;
+        let lines: Vec<Value> = payload
+            .lines
+            .iter()
+            .map(|l| json!({ "timeSec": l.time, "text": l.text, "trans": l.trans }))
+            .collect();
+        to_json_string(&json!({
+            "trackId": track.id,
+            "source": payload.source,
+            "offsetSec": payload.offset,
+            "lines": lines
+        }))
+    }
+
+    /// 解析发现页临时试听曲目的双语歌词（不修改曲库，不写入自定义歌词文件）。
+    pub fn get_preview_lyrics_json(
+        &self,
+        bvid: String,
+        cid: i64,
+        title: String,
+        artist: String,
+    ) -> Result<String, FfiError> {
+        let bvid = bvid.trim().to_string();
+        if bvid.is_empty() {
+            return Err(CoreError::InvalidArgument("缺少 BV 号".to_string()).into());
+        }
+        let settings = self.preview_settings()?;
+        let resolved_cid = if cid > 0 {
+            cid
+        } else {
+            self.runtime
+                .block_on(self.bili.ensure_cid(&bvid, cid, 1, &settings))
+                .unwrap_or(cid)
+        };
+        let track = Track {
+            id: format!("preview_{bvid}_{resolved_cid}"),
+            source: "bilibili".to_string(),
+            bvid,
+            cid: resolved_cid,
+            page: 1,
+            title: title.trim().to_string(),
+            artist: artist.trim().to_string(),
+            ..Track::default()
+        };
+        let payload = self.runtime.block_on(self.lyrics.resolve_lyrics(
+            &track,
+            &settings,
+            None,
+            false,
+        ))?;
         let lines: Vec<Value> = payload
             .lines
             .iter()
@@ -868,6 +969,42 @@ impl BiliWaveFfiCore {
         to_json_string(&res.items)
     }
 
+    /// 发现页推荐流 v2：透传 5 档 `mode`、`page`、`up_mid`（默认 `all`）与排序 `order`（`click`/`pubdate`）。
+    pub fn get_discover_feed_v2_json(
+        &self,
+        mode: String,
+        page: i64,
+        up_mid: String,
+        order: String,
+    ) -> Result<String, FfiError> {
+        let settings = self.effective_settings()?;
+        let mode_trimmed = mode.trim();
+        let mode_str = if mode_trimmed.is_empty() {
+            "ups"
+        } else {
+            mode_trimmed
+        };
+        let up_trimmed = up_mid.trim();
+        let up_mid_str = if up_trimmed.is_empty() {
+            "all"
+        } else {
+            up_trimmed
+        };
+        let order_str = if order.trim() == "pubdate" {
+            "pubdate"
+        } else {
+            "click"
+        };
+        let res = self.runtime.block_on(self.bili.fetch_recommend(
+            mode_str,
+            page,
+            up_mid_str,
+            order_str,
+            &settings,
+        ))?;
+        to_json_string(&res.items)
+    }
+
     /// Searches Bilibili music videos via WBI search.
     pub fn search_bilibili_json(&self, keyword: String, page: i64) -> Result<String, FfiError> {
         let settings = self.effective_settings()?;
@@ -875,6 +1012,90 @@ impl BiliWaveFfiCore {
             .runtime
             .block_on(self.bili.search_music(&keyword, page, "totalrank", &settings))?;
         to_json_string(&res.items)
+    }
+
+    /// 搜索 B 站音乐 v2：透传 `order`（`totalrank`/`click`/`dm`/`stow`/`pubdate`）。
+    pub fn search_bilibili_v2_json(
+        &self,
+        keyword: String,
+        page: i64,
+        order: String,
+    ) -> Result<String, FfiError> {
+        let settings = self.effective_settings()?;
+        let trimmed = order.trim();
+        let order_str = if trimmed.is_empty() {
+            "totalrank"
+        } else {
+            trimmed
+        };
+        let res = self.runtime.block_on(self.bili.search_music(
+            &keyword,
+            page,
+            order_str,
+            &settings,
+        ))?;
+        to_json_string(&res.items)
+    }
+
+    /// 向优先聚合列表添加 UP 主（解析空间链接/UID，拉取昵称并脱敏原子保存曲库）。
+    pub fn add_priority_up_json(&self, input: String) -> Result<String, FfiError> {
+        let Some(mid) = parse_priority_up_mid(&input) else {
+            return Err(CoreError::InvalidArgument(
+                "请粘贴 B 站 UP 主空间链接或数字 UID".to_string(),
+            )
+            .into());
+        };
+        let (current_ups, settings) = {
+            let store = self.lock_store()?;
+            (
+                store.settings().priority_ups.clone(),
+                self.effective_settings_locked(&store)?,
+            )
+        };
+        if current_ups.iter().any(|up| up.mid == mid) {
+            return to_json_string(&json!({
+                "priorityUps": current_ups,
+                "added": false,
+                "message": "该 UP 已在聚合列表中"
+            }));
+        }
+        let name = self
+            .runtime
+            .block_on(self.bili.fetch_up_card_name(mid, &settings));
+        let mut store = self.lock_store()?;
+        if store.settings().priority_ups.iter().any(|up| up.mid == mid) {
+            let ups = store.settings().priority_ups.clone();
+            return to_json_string(&json!({
+                "priorityUps": ups,
+                "added": false,
+                "message": "该 UP 已在聚合列表中"
+            }));
+        }
+        store.document_mut().settings.priority_ups.push(PriorityUp {
+            mid,
+            name,
+            tag: DEFAULT_PRIORITY_UP_TAG.to_string(),
+        });
+        let ups = store.settings().priority_ups.clone();
+        self.save_sanitized_locked(&mut store)?;
+        to_json_string(&json!({
+            "priorityUps": ups,
+            "added": true,
+            "message": "已加入聚合列表"
+        }))
+    }
+
+    /// 从优先聚合列表移除指定 UP 主并脱敏原子保存曲库。
+    pub fn delete_priority_up_json(&self, mid: i64) -> Result<String, FfiError> {
+        let mut store = self.lock_store()?;
+        store
+            .document_mut()
+            .settings
+            .priority_ups
+            .retain(|up| up.mid != mid);
+        let ups = store.settings().priority_ups.clone();
+        self.save_sanitized_locked(&mut store)?;
+        to_json_string(&json!({ "priorityUps": ups }))
     }
 
     /// Lists authenticated user's Bilibili favorite folders.
@@ -956,13 +1177,20 @@ impl BiliWaveFfiCore {
         cache_dir: String,
         endpoints: BiliEndpoints,
     ) -> Result<Arc<Self>, FfiError> {
-        Self::new_with_all_endpoints(data_dir, cache_dir, endpoints, UpdateEndpoints::default())
+        Self::new_with_all_endpoints(
+            data_dir,
+            cache_dir,
+            endpoints,
+            LyricsEndpoints::default(),
+            UpdateEndpoints::default(),
+        )
     }
 
     fn new_with_all_endpoints(
         data_dir: String,
         cache_dir: String,
         endpoints: BiliEndpoints,
+        lyrics_endpoints: LyricsEndpoints,
         update_endpoints: UpdateEndpoints,
     ) -> Result<Arc<Self>, FfiError> {
         let data_path = PathBuf::from(data_dir.trim());
@@ -1014,7 +1242,7 @@ impl BiliWaveFfiCore {
         );
         let lyrics = LyricsService::from_shared(
             cache.lyric_dir(),
-            LyricsEndpoints::default(),
+            lyrics_endpoints,
             shared_http.clone(),
             shared_wbi,
         );
@@ -1055,6 +1283,12 @@ impl BiliWaveFfiCore {
     fn effective_settings(&self) -> Result<Settings, FfiError> {
         let store = self.lock_store()?;
         self.effective_settings_locked(&store)
+    }
+
+    /// 试听通道专用设置：仅合并内存凭据与默认偏好，不读取也不写入 `LibraryStore`。
+    fn preview_settings(&self) -> Result<Settings, FfiError> {
+        let creds = self.lock_creds()?;
+        Ok(creds.apply_to_settings(&Settings::default()))
     }
 
     fn effective_settings_locked(&self, store: &LibraryStore) -> Result<Settings, FfiError> {
@@ -2517,6 +2751,7 @@ mod tests {
             dirs.data.to_string_lossy().to_string(),
             dirs.cache.to_string_lossy().to_string(),
             BiliEndpoints::default(),
+            LyricsEndpoints::default(),
             update_endpoints,
         )
         .unwrap();
@@ -2551,5 +2786,576 @@ mod tests {
         assert!(core
             .check_update_json("2.1.0".to_string(), "unknown_target".to_string())
             .is_err());
+    }
+
+    fn mini_query_param(query: &str, key: &str) -> Option<String> {
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if name == key {
+                Some(value.to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn preview_stream_and_lyrics_do_not_pollute_library_or_audio_cache() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/web-interface/nav" => (200, mock_nav_json()),
+            "/x/web-interface/view" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1PREVIEW01",
+                        "title": "试听测试视频",
+                        "pic": "http://i0.hdslb.com/bfs/archive/preview.jpg",
+                        "duration": 240,
+                        "owner": {"name": "试听UP"},
+                        "cid": 22222,
+                        "pages": [
+                            {"page": 1, "cid": 22222, "part": "试听P1", "duration": 240}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/player/wbi/playurl" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "quality": 80,
+                        "accept_quality": [80],
+                        "accept_description": ["1080P 高清"],
+                        "dash": {
+                            "audio": [{
+                                "id": 30280,
+                                "bandwidth": 132000,
+                                "baseUrl": "https://cdn.invalid/preview.m4a",
+                                "backupUrl": ["https://backup.invalid/preview_b.m4a"]
+                            }]
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/player/wbi/v2" => (
+                200,
+                json!({"code": 0, "data": {"subtitle": {"subtitles": []}}}).to_string(),
+            ),
+            "/api/search/get/web" => (
+                200,
+                json!({
+                    "result": {
+                        "songs": [{
+                            "id": 9001,
+                            "name": "晴天",
+                            "artists": [{"name": "周杰伦"}],
+                            "duration": 269000
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+            "/api/song/lyric" => (
+                200,
+                json!({
+                    "lrc": {
+                        "lyric": "[00:01.00]故事的小黄花\n[00:05.00]从出生那年就飘着\n[00:09.00]童年的荡秋千\n[00:13.00]随记忆一直晃到现在"
+                    },
+                    "tlyric": {
+                        "lyric": "[00:01.00]The little yellow flower"
+                    }
+                })
+                .to_string(),
+            ),
+            "/api/search" => (200, "[]".to_string()),
+            _ => (404, json!({"code": -404, "message": "not found"}).to_string()),
+        });
+
+        let dirs = TestDirs::new("preview-isolation");
+        let bili_endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let lyrics_endpoints = LyricsEndpoints::new(
+            mock.base_url.clone(),
+            mock.base_url.clone(),
+            mock.base_url.clone(),
+        );
+        let core = BiliWaveFfiCore::new_with_all_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            bili_endpoints,
+            lyrics_endpoints,
+            UpdateEndpoints::default(),
+        )
+        .unwrap();
+
+        // 先导入一首正式曲目并注入内存凭据，建立非空曲库基线。
+        let imported: Vec<Value> = serde_json::from_str(
+            &core
+                .import_tracks_json(
+                    json!([{
+                        "source": "bilibili",
+                        "bvid": "BV1REAL00001",
+                        "cid": 555,
+                        "title": "已入库曲目",
+                        "artist": "正式UP",
+                        "duration": 200
+                    }])
+                    .to_string(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(imported.len(), 1);
+        core.set_credentials(
+            "placeholder-preview-sess".to_string(),
+            "placeholder-preview-jct".to_string(),
+            "123456".to_string(),
+        )
+        .unwrap();
+
+        let library_path = dirs.data.join("library.json");
+        let library_before = fs::read(&library_path).unwrap();
+
+        // cid <= 0 时先经 view 解析 cid，再走 DASH 音频解析，不触碰曲库。
+        let stream: Value = serde_json::from_str(
+            &core
+                .resolve_preview_audio_stream_json("BV1PREVIEW01".to_string(), 0, false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stream["trackId"],
+            Value::String("preview_BV1PREVIEW01_22222".to_string())
+        );
+        assert_eq!(
+            stream["url"],
+            Value::String("https://cdn.invalid/preview.m4a".to_string())
+        );
+        assert_eq!(
+            stream["backupUrls"],
+            json!(["https://backup.invalid/preview_b.m4a"])
+        );
+        assert_eq!(stream["mimeType"], Value::String("audio/mp4".to_string()));
+        assert_eq!(
+            stream["qualityLabel"],
+            Value::String("AAC 132k".to_string())
+        );
+        assert_eq!(stream["isLocalFile"], Value::Bool(false));
+        assert!(stream["headers"].get("User-Agent").is_some());
+        assert!(stream["headers"].get("Cookie").is_some());
+        assert!(stream["expiresAtEpochSec"].as_i64().unwrap() > 0);
+
+        let requests = mock.requests();
+        let view_count = |list: &[(String, String)]| {
+            list.iter()
+                .filter(|(path, _)| path == "/x/web-interface/view")
+                .count()
+        };
+        let playurl_requests = |list: &[(String, String)]| {
+            list.iter()
+                .filter(|(path, _)| path == "/x/player/wbi/playurl")
+                .map(|(_, query)| query.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(view_count(&requests), 1);
+        let playurls = playurl_requests(&requests);
+        assert_eq!(playurls.len(), 1);
+        assert_eq!(mini_query_param(&playurls[0], "cid").as_deref(), Some("22222"));
+
+        // force_refresh 绕过进程内流缓存重新请求 playurl，且已有 cid 时不再重复解析 view。
+        let refreshed: Value = serde_json::from_str(
+            &core
+                .resolve_preview_audio_stream_json("BV1PREVIEW01".to_string(), 22222, true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            refreshed["trackId"],
+            Value::String("preview_BV1PREVIEW01_22222".to_string())
+        );
+        let requests = mock.requests();
+        assert_eq!(view_count(&requests), 1);
+        assert_eq!(playurl_requests(&requests).len(), 2);
+
+        // 试听歌词：返回与 get_lyrics_json 相同结构，trackId 与试听流一致。
+        let preview_lyrics: Value = serde_json::from_str(
+            &core
+                .get_preview_lyrics_json(
+                    "BV1PREVIEW01".to_string(),
+                    22222,
+                    "晴天".to_string(),
+                    "周杰伦".to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            preview_lyrics["trackId"],
+            Value::String("preview_BV1PREVIEW01_22222".to_string())
+        );
+        assert_eq!(
+            preview_lyrics["source"],
+            Value::String("晴天 · 周杰伦".to_string())
+        );
+        assert_eq!(preview_lyrics["offsetSec"], Value::from(0.0));
+        let lines = preview_lyrics["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0]["timeSec"].is_number());
+        assert_eq!(lines[0]["text"], Value::String("故事的小黄花".to_string()));
+        assert_eq!(
+            lines[0]["trans"],
+            Value::String("The little yellow flower".to_string())
+        );
+
+        // 试听全程不得改动 library.json、不得落盘音频缓存或自定义歌词。
+        assert_eq!(fs::read(&library_path).unwrap(), library_before);
+        let library_text = String::from_utf8(library_before).unwrap();
+        assert!(!library_text.contains("preview_"));
+        assert!(!library_text.contains("BV1PREVIEW01"));
+        assert!(!library_text.contains("placeholder-preview-sess"));
+        assert!(!library_text.contains("placeholder-preview-jct"));
+        let snapshot: Value =
+            serde_json::from_str(&core.load_library_json().unwrap()).unwrap();
+        assert_eq!(snapshot["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            snapshot["tracks"][0]["bvid"],
+            Value::String("BV1REAL00001".to_string())
+        );
+        let audio_cache_files = fs::read_dir(dirs.cache.join("audio"))
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0);
+        assert_eq!(audio_cache_files, 0);
+        let custom_lyrics_files = fs::read_dir(dirs.cache.join("lyrics"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(".custom.json")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(custom_lyrics_files, 0);
+    }
+
+    #[test]
+    fn discover_v2_and_search_v2_forward_mode_mid_and_order_offline() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/web-interface/nav" => (200, mock_nav_json()),
+            "/x/space/wbi/arc/search" => {
+                let mid = req.query_param("mid").unwrap_or("");
+                let bvid = if mid == "9666167" {
+                    "BV1UP00000001"
+                } else {
+                    "BV1UP00000002"
+                };
+                (
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {"list": {"vlist": [{
+                            "bvid": bvid,
+                            "title": "晴天 周杰伦",
+                            "author": "UP",
+                            "length": "5:00",
+                            "play": 100
+                        }]}}
+                    })
+                    .to_string(),
+                )
+            }
+            "/x/web-interface/wbi/search/type" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "result": [{
+                            "bvid": "BV1GLOBAL0001",
+                            "title": "晴天 周杰伦 无损",
+                            "author": "歌手",
+                            "duration": "6:00",
+                            "play": 9999
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/web-interface/region/feed/rcmd" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "archives": [{
+                            "bvid": "BV1FEED00001",
+                            "title": "推荐单曲",
+                            "duration": 210,
+                            "cover": "http://i0.hdslb.com/f.jpg",
+                            "author": {"name": "音乐UP"},
+                            "stat": {"view": 999},
+                            "cid": 88
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+            _ => (404, json!({"code": -404, "message": "not found"}).to_string()),
+        });
+
+        let dirs = TestDirs::new("discover-search-v2");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // 1. 精选 UP：up_mid 精确过滤 + order=pubdate 透传。
+        let before = mock.requests().len();
+        let ups: Vec<Value> = serde_json::from_str(
+            &core
+                .get_discover_feed_v2_json(
+                    "ups".to_string(),
+                    1,
+                    "9666167".to_string(),
+                    "pubdate".to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ups.len(), 1);
+        assert_eq!(ups[0]["bvid"], Value::String("BV1UP00000001".to_string()));
+        assert_eq!(ups[0]["mid"], Value::from(9666167));
+        assert_eq!(ups[0]["isPriority"], Value::Bool(true));
+        let arc_requests: Vec<(String, String)> = mock.requests()[before..]
+            .iter()
+            .filter(|(path, _)| path == "/x/space/wbi/arc/search")
+            .cloned()
+            .collect();
+        assert_eq!(arc_requests.len(), 1);
+        assert_eq!(
+            mini_query_param(&arc_requests[0].1, "mid").as_deref(),
+            Some("9666167")
+        );
+        assert_eq!(
+            mini_query_param(&arc_requests[0].1, "order").as_deref(),
+            Some("pubdate")
+        );
+
+        // 2. 空 up_mid / 空 order 走默认 all / click，聚合全部默认优先 UP。
+        let before = mock.requests().len();
+        let ups_all: Vec<Value> = serde_json::from_str(
+            &core
+                .get_discover_feed_v2_json("ups".to_string(), 1, String::new(), String::new())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ups_all.len(), 2);
+        let arc_requests: Vec<(String, String)> = mock.requests()[before..]
+            .iter()
+            .filter(|(path, _)| path == "/x/space/wbi/arc/search")
+            .cloned()
+            .collect();
+        assert_eq!(arc_requests.len(), 2);
+        let mids: Vec<String> = arc_requests
+            .iter()
+            .filter_map(|(_, query)| mini_query_param(query, "mid"))
+            .collect();
+        assert!(mids.iter().any(|mid| mid == "9666167"));
+        assert!(mids.iter().any(|mid| mid == "3493082817366845"));
+        assert!(arc_requests
+            .iter()
+            .all(|(_, query)| mini_query_param(query, "order").as_deref() == Some("click")));
+
+        // 3. 五档 mode 均透传给 fetch_recommend 并返回条目。
+        for mode in ["ups", "for_you", "hires", "vocal", "mix"] {
+            let items: Vec<Value> = serde_json::from_str(
+                &core
+                    .get_discover_feed_v2_json(
+                        mode.to_string(),
+                        1,
+                        "all".to_string(),
+                        "click".to_string(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(!items.is_empty(), "mode={mode} 应返回发现条目");
+        }
+
+        // 4. 搜索 v2：order=pubdate 透传到全站搜索与 UP 投稿搜索。
+        let before = mock.requests().len();
+        let results: Vec<Value> = serde_json::from_str(
+            &core
+                .search_bilibili_v2_json("晴天 周杰伦".to_string(), 1, "pubdate".to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(results
+            .iter()
+            .any(|item| item["bvid"] == Value::String("BV1GLOBAL0001".to_string())));
+        let search_requests: Vec<(String, String)> = mock.requests()[before..]
+            .iter()
+            .filter(|(path, _)| path == "/x/web-interface/wbi/search/type")
+            .cloned()
+            .collect();
+        assert_eq!(search_requests.len(), 1);
+        assert_eq!(
+            mini_query_param(&search_requests[0].1, "order").as_deref(),
+            Some("pubdate")
+        );
+        let arc_requests: Vec<(String, String)> = mock.requests()[before..]
+            .iter()
+            .filter(|(path, _)| path == "/x/space/wbi/arc/search")
+            .cloned()
+            .collect();
+        assert!(!arc_requests.is_empty());
+        assert!(arc_requests
+            .iter()
+            .all(|(_, query)| mini_query_param(query, "order").as_deref() == Some("pubdate")));
+
+        // 5. 空 order 默认回退 totalrank；UP 投稿排序仍用 click。
+        let before = mock.requests().len();
+        let _: Vec<Value> = serde_json::from_str(
+            &core
+                .search_bilibili_v2_json("晴天 周杰伦".to_string(), 1, String::new())
+                .unwrap(),
+        )
+        .unwrap();
+        let search_requests: Vec<(String, String)> = mock.requests()[before..]
+            .iter()
+            .filter(|(path, _)| path == "/x/web-interface/wbi/search/type")
+            .cloned()
+            .collect();
+        assert_eq!(search_requests.len(), 1);
+        assert_eq!(
+            mini_query_param(&search_requests[0].1, "order").as_deref(),
+            Some("totalrank")
+        );
+    }
+
+    #[test]
+    fn priority_up_add_delete_validates_dedupes_and_saves_sanitized_library_offline() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/web-interface/card" => {
+                let mid = req.query_param("mid").unwrap_or("");
+                if mid == "123456789" {
+                    (
+                        200,
+                        json!({"code": 0, "data": {"card": {"name": "测试UP"}}}).to_string(),
+                    )
+                } else {
+                    (500, "upstream error".to_string())
+                }
+            }
+            _ => (404, json!({"code": -404, "message": "not found"}).to_string()),
+        });
+
+        let dirs = TestDirs::new("priority-ups");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+        core.set_credentials(
+            "placeholder-preview-sess".to_string(),
+            "placeholder-preview-jct".to_string(),
+            "123456".to_string(),
+        )
+        .unwrap();
+
+        let card_requests = |list: &[(String, String)]| {
+            list.iter()
+                .filter(|(path, _)| path == "/x/web-interface/card")
+                .count()
+        };
+
+        // 空间链接添加：解析 mid、拉取昵称、脱敏原子写盘。
+        let added: Value = serde_json::from_str(
+            &core
+                .add_priority_up_json("https://space.bilibili.com/123456789".to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(added["added"], Value::Bool(true));
+        assert_eq!(added["message"], Value::String("已加入聚合列表".to_string()));
+        let ups = added["priorityUps"].as_array().unwrap();
+        assert_eq!(ups.len(), 3);
+        assert_eq!(ups[2]["mid"], Value::from(123456789));
+        assert_eq!(ups[2]["name"], Value::String("测试UP".to_string()));
+        assert_eq!(ups[2]["tag"], Value::String("关注 UP".to_string()));
+        assert_eq!(card_requests(&mock.requests()), 1);
+        let library_path = dirs.data.join("library.json");
+        let disk_text = fs::read_to_string(&library_path).unwrap();
+        assert!(!disk_text.contains("placeholder-preview-sess"));
+        assert!(!disk_text.contains("placeholder-preview-jct"));
+        let disk: Value = serde_json::from_str(&disk_text).unwrap();
+        assert_eq!(disk["settings"]["priorityUps"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            disk["settings"]["priorityUps"][2]["name"],
+            Value::String("测试UP".to_string())
+        );
+
+        // 重复添加：不再请求 card 接口，返回 added=false 与基线提示。
+        let duplicate: Value = serde_json::from_str(
+            &core
+                .add_priority_up_json("uid:123456789".to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(duplicate["added"], Value::Bool(false));
+        assert_eq!(
+            duplicate["message"],
+            Value::String("该 UP 已在聚合列表中".to_string())
+        );
+        assert_eq!(duplicate["priorityUps"].as_array().unwrap().len(), 3);
+        assert_eq!(card_requests(&mock.requests()), 1);
+
+        // 非法输入（非数字与不足 4 位）直接报错。
+        assert!(core.add_priority_up_json("abc".to_string()).is_err());
+        assert!(core.add_priority_up_json("123".to_string()).is_err());
+
+        // 昵称拉取失败时回退为 `UP {mid}`，添加仍成功。
+        let fallback: Value = serde_json::from_str(
+            &core.add_priority_up_json("987654321".to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fallback["added"], Value::Bool(true));
+        let ups = fallback["priorityUps"].as_array().unwrap();
+        assert_eq!(ups.len(), 4);
+        assert_eq!(ups[3]["mid"], Value::from(987654321));
+        assert_eq!(ups[3]["name"], Value::String("UP 987654321".to_string()));
+        assert_eq!(card_requests(&mock.requests()), 2);
+
+        // 删除已存在 mid 并落盘；删除不存在 mid 幂等成功。
+        let deleted: Value = serde_json::from_str(
+            &core.delete_priority_up_json(123456789).unwrap(),
+        )
+        .unwrap();
+        assert!(deleted.get("added").is_none());
+        assert_eq!(deleted["priorityUps"].as_array().unwrap().len(), 3);
+        let disk: Value =
+            serde_json::from_str(&fs::read_to_string(&library_path).unwrap()).unwrap();
+        assert_eq!(disk["settings"]["priorityUps"].as_array().unwrap().len(), 3);
+        assert!(ups[3]["mid"] == Value::from(987654321));
+
+        let unchanged: Value = serde_json::from_str(
+            &core.delete_priority_up_json(111).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unchanged["priorityUps"].as_array().unwrap().len(), 3);
+        let disk_text = fs::read_to_string(&library_path).unwrap();
+        assert!(!disk_text.contains("placeholder-preview-sess"));
+        assert!(!disk_text.contains("placeholder-preview-jct"));
     }
 }

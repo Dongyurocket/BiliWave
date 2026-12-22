@@ -1770,6 +1770,33 @@ impl BiliClient {
         })
     }
 
+    /// 拉取 B 站 UP 主昵称（`/x/web-interface/card?mid=...`），失败时回退为 `UP {mid}`。
+    ///
+    /// 与桌面端 `/api/ups` 的昵称获取逻辑保持一致：10 秒超时，仅读取
+    /// `data.card.name` 非空文本，任何网络或响应异常都静默降级，不阻断添加 UP。
+    pub async fn fetch_up_card_name(&self, mid: i64, settings: &Settings) -> String {
+        let base = self.endpoints.api_base.trim_end_matches('/').to_string();
+        let url = format!("{base}/x/web-interface/card?mid={mid}");
+        let headers = build_request_headers(settings);
+        let request = self
+            .apply_headers(self.http.get(&url), &headers)
+            .timeout(Duration::from_secs(10));
+        if let Ok(response) = request.send().await {
+            if let Ok(payload) = response.json::<Value>().await {
+                if let Some(candidate) = payload
+                    .get("data")
+                    .and_then(|data| data.get("card"))
+                    .and_then(|card| card.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    return candidate.trim().to_string();
+                }
+            }
+        }
+        format!("UP {mid}")
+    }
+
     /// 聚合搜索（优先 UP 投稿 + 全站搜索，对齐 `/api/search`）。
     pub async fn search_music(
         &self,
@@ -2377,6 +2404,51 @@ mod tests {
         assert_eq!(key1, "ea1db124af3c7062474693fa704f4ff8");
         assert_eq!(key1, key2);
         assert_eq!(server.count_path("/bili/x/web-interface/nav"), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_up_card_name_reads_nickname_and_falls_back_on_failure() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/card" => {
+                let mid = req.query_param("mid").unwrap_or_default();
+                if mid == "123456789" {
+                    MockResponse::json(json!({
+                        "code": 0,
+                        "data": {"card": {"name": " 测试UP昵称 "}}
+                    }))
+                } else if mid == "222222222" {
+                    MockResponse::json(json!({
+                        "code": 0,
+                        "data": {"card": {"name": "   "}}
+                    }))
+                } else {
+                    MockResponse::text(500, "upstream error")
+                }
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        assert_eq!(
+            client.fetch_up_card_name(123456789, &settings).await,
+            "测试UP昵称"
+        );
+        // 空昵称与上游 500 均回退为 `UP {mid}`。
+        assert_eq!(
+            client.fetch_up_card_name(222222222, &settings).await,
+            "UP 222222222"
+        );
+        assert_eq!(
+            client.fetch_up_card_name(333333333, &settings).await,
+            "UP 333333333"
+        );
+        assert_eq!(server.count_path("/bili/x/web-interface/card"), 3);
     }
 
     #[tokio::test]

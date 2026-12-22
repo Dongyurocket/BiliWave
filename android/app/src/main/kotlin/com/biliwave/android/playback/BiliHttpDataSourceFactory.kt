@@ -14,6 +14,7 @@ import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.CacheDataSource
 import com.biliwave.android.core.BiliWaveCoreGateway
 import com.biliwave.android.core.ResolvedStream
+import com.biliwave.android.core.previewTrackId
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import java.net.URI
@@ -27,6 +28,12 @@ import java.util.concurrent.CopyOnWriteArraySet
 object BiliWaveStreamUri {
     const val SCHEME = "biliwave"
     const val HOST_TRACK = "track"
+    const val HOST_PREVIEW = "preview"
+
+    data class PreviewRef(
+        val bvid: String,
+        val cid: Long,
+    )
 
     fun buildTrackUri(trackId: String): Uri =
         Uri.Builder()
@@ -47,6 +54,29 @@ object BiliWaveStreamUri {
         val prefix = "$SCHEME://$HOST_TRACK/"
         if (!rawUri.startsWith(prefix)) return null
         return rawUri.removePrefix(prefix).substringBefore('?').substringBefore('/').takeIf { it.isNotBlank() }
+    }
+
+    fun buildPreviewUri(bvid: String, cid: Long): Uri =
+        Uri.Builder()
+            .scheme(SCHEME)
+            .authority(HOST_PREVIEW)
+            .appendPath(bvid)
+            .appendPath(cid.toString())
+            .build()
+
+    fun buildPreviewUriString(bvid: String, cid: Long): String =
+        "$SCHEME://$HOST_PREVIEW/$bvid/$cid"
+
+    fun isPreviewUri(uri: Uri?): Boolean {
+        return uri != null && uri.scheme == SCHEME && uri.host == HOST_PREVIEW
+    }
+
+    fun extractPreviewRef(uri: Uri?): PreviewRef? {
+        if (!isPreviewUri(uri)) return null
+        val segments = uri!!.pathSegments
+        val bvid = segments.getOrNull(0)?.takeIf { it.isNotBlank() } ?: return null
+        val cid = segments.getOrNull(1)?.toLongOrNull() ?: 0L
+        return PreviewRef(bvid = bvid, cid = cid)
     }
 }
 
@@ -240,11 +270,13 @@ class BiliHttpDataSourceFactory(
 
     private val localDataSourceFactory = DefaultDataSource.Factory(appContext)
 
+    private val streamingHttpFactory: DataSource.Factory = DataSource.Factory {
+        val perStreamHttp = PerStreamHeaderHttpDataSource(httpFactory)
+        DefaultDataSource.Factory(appContext, DataSource.Factory { perStreamHttp }).createDataSource()
+    }
+
     private val resolvingUpstreamFactory: DataSource.Factory = ResolvingDataSource.Factory(
-        DataSource.Factory {
-            val perStreamHttp = PerStreamHeaderHttpDataSource(httpFactory)
-            DefaultDataSource.Factory(appContext, DataSource.Factory { perStreamHttp }).createDataSource()
-        },
+        streamingHttpFactory,
         object : ResolvingDataSource.Resolver {
             override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
                 val trackId = BiliWaveStreamUri.extractTrackId(dataSpec.uri) ?: return dataSpec
@@ -279,12 +311,55 @@ class BiliHttpDataSourceFactory(
         },
     )
 
+    /**
+     * Pure-online preview resolver: `biliwave://preview/{bvid}/{cid}` resolves DASH audio via
+     * `resolvePreviewAudioStream` and is NEVER wrapped in `CacheDataSource`, so preview listening
+     * cannot write to or evict library `SimpleCache` entries.
+     */
+    private val previewResolvingFactory: DataSource.Factory = ResolvingDataSource.Factory(
+        streamingHttpFactory,
+        object : ResolvingDataSource.Resolver {
+            override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
+                val ref = BiliWaveStreamUri.extractPreviewRef(dataSpec.uri) ?: return dataSpec
+                val previewId = previewTrackId(ref.bvid, ref.cid)
+                val shouldForceRefresh = StreamResolutionRegistry.consumeForceRefresh(previewId)
+                val cached = if (!shouldForceRefresh) {
+                    StreamResolutionRegistry.getValid(previewId)
+                } else {
+                    null
+                }
+                val resolved = cached ?: try {
+                    runBlocking {
+                        gatewayProvider().resolvePreviewAudioStream(
+                            bvid = ref.bvid,
+                            cid = ref.cid,
+                            forceRefresh = shouldForceRefresh,
+                        )
+                    }.also { fresh ->
+                        StreamResolutionRegistry.put(previewId, fresh)
+                    }
+                } catch (err: Throwable) {
+                    throw IOException(err.message ?: "试听音频流解析失败", err)
+                }
+                if (resolved.url.isBlank()) {
+                    throw IOException("解析到空音频流地址")
+                }
+                return dataSpec.buildUpon()
+                    .setUri(Uri.parse(resolved.url))
+                    .setKey(MediaCacheManager.cacheKeyForTrackId(previewId))
+                    .build()
+            }
+        },
+    )
+
     override fun createDataSource(): DataSource {
         val cacheSource = buildCacheDataSource()
         val localSource = localDataSourceFactory.createDataSource()
+        val previewSource = previewResolvingFactory.createDataSource()
         return RoutingDataSource(
             localSource = localSource,
             cachedOnlineSource = cacheSource,
+            previewOnlineSource = previewSource,
             onClosedAfterOnlineRead = {
                 cacheManager.refreshStats()
                 onCacheUpdated?.invoke()
@@ -318,6 +393,7 @@ class BiliHttpDataSourceFactory(
     private class RoutingDataSource(
         private val localSource: DataSource,
         private val cachedOnlineSource: DataSource,
+        private val previewOnlineSource: DataSource,
         private val onClosedAfterOnlineRead: () -> Unit,
     ) : DataSource {
 
@@ -329,12 +405,18 @@ class BiliHttpDataSourceFactory(
             transferListeners += transferListener
             localSource.addTransferListener(transferListener)
             cachedOnlineSource.addTransferListener(transferListener)
+            previewOnlineSource.addTransferListener(transferListener)
         }
 
         override fun open(dataSpec: DataSpec): Long {
             val scheme = dataSpec.uri.scheme?.lowercase()
             val isDirectLocal = scheme == "file" || scheme == "content"
-            activeSource = if (isDirectLocal) localSource else cachedOnlineSource
+            val isPreview = BiliWaveStreamUri.isPreviewUri(dataSpec.uri)
+            activeSource = when {
+                isDirectLocal -> localSource
+                isPreview -> previewOnlineSource
+                else -> cachedOnlineSource
+            }
             openedOnline = !isDirectLocal
             return activeSource.open(dataSpec)
         }

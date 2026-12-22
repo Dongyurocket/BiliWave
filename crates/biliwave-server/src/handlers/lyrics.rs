@@ -29,6 +29,9 @@ pub(crate) async fn get_lyrics(
     Path(id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if id == "preview" {
+        return get_preview_lyrics(state, params).await;
+    }
     let Some(track) = find_track(&state, &id) else {
         return error_response(StatusCode::NOT_FOUND, "曲目不存在");
     };
@@ -38,6 +41,59 @@ pub(crate) async fn get_lyrics(
         .map(|value| value.trim() == "1")
         .unwrap_or(false);
     let effective = state.effective_settings();
+    match state
+        .lyrics
+        .resolve_lyrics(&track, &effective, custom_query, refresh)
+        .await
+    {
+        Ok(payload) => json_response(payload.to_value()),
+        Err(err) => core_error_response(&err),
+    }
+}
+
+/// 保留 ID `preview` 试听歌词：`GET /api/tracks/preview/lyrics?bvid=...&cid=...&title=...&artist=...`。
+///
+/// 构造临时内存曲目参与多源歌词匹配，不读写 `LibraryStore`，也不落盘自定义歌词文件。
+async fn get_preview_lyrics(
+    state: Arc<AppState>,
+    params: HashMap<String, String>,
+) -> Response {
+    let Some(bvid) = params
+        .get("bvid")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "缺少 bvid 参数");
+    };
+    let requested_cid = params
+        .get("cid")
+        .map(|value| value.trim().parse::<i64>().unwrap_or(0))
+        .unwrap_or(0);
+    let effective = state.effective_settings();
+    let cid = if requested_cid > 0 {
+        requested_cid
+    } else {
+        state
+            .bili
+            .ensure_cid(&bvid, requested_cid, 1, &effective)
+            .await
+            .unwrap_or(requested_cid)
+    };
+    let track = Track {
+        id: format!("preview_{bvid}_{cid}"),
+        source: "bilibili".to_string(),
+        bvid,
+        cid,
+        page: 1,
+        title: query_string(&params, "title").unwrap_or("").to_string(),
+        artist: query_string(&params, "artist").unwrap_or("").to_string(),
+        ..Track::default()
+    };
+    let custom_query = query_string(&params, "q");
+    let refresh = params
+        .get("refresh")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
     match state
         .lyrics
         .resolve_lyrics(&track, &effective, custom_query, refresh)

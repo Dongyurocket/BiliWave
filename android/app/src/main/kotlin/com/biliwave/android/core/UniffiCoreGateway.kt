@@ -231,9 +231,35 @@ class UniffiCoreGateway(
         fallbackCall = { fallback.resolveAudioStream(trackId, forceRefresh) },
     )
 
+    override suspend fun resolvePreviewAudioStream(
+        bvid: String,
+        cid: Long,
+        forceRefresh: Boolean,
+    ): ResolvedStream = withNativeOrFallback(
+        native = { core ->
+            val raw = core.resolvePreviewAudioStreamJson(bvid, cid, forceRefresh)
+            json.decodeFromString<ResolvedStream>(raw)
+        },
+        fallbackCall = { fallback.resolvePreviewAudioStream(bvid, cid, forceRefresh) },
+    )
+
     override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument = withNativeOrFallback(
         native = { core -> json.decodeFromString<LyricDocument>(core.getLyricsJson(trackId, refresh)) },
         fallbackCall = { fallback.getLyrics(trackId, refresh) },
+    )
+
+    override suspend fun getPreviewLyrics(
+        bvid: String,
+        cid: Long,
+        title: String,
+        artist: String,
+    ): LyricDocument = withNativeOrFallback(
+        native = { core ->
+            json.decodeFromString<LyricDocument>(
+                core.getPreviewLyricsJson(bvid, cid, title, artist),
+            )
+        },
+        fallbackCall = { fallback.getPreviewLyrics(bvid, cid, title, artist) },
     )
 
     override suspend fun searchLyrics(trackId: String, query: String): List<LyricSearchResult> = withNativeOrFallback(
@@ -277,6 +303,13 @@ class UniffiCoreGateway(
     override suspend fun deleteLyrics(trackId: String) = withNativeOrFallback(
         native = { core -> core.deleteLyrics(trackId) },
         fallbackCall = { fallback.deleteLyrics(trackId) },
+    )
+
+    override suspend fun splitChapters(trackId: String): ChapterSplitOutcome = withNativeOrFallback(
+        native = { core ->
+            json.decodeFromString<ChapterSplitOutcome>(core.splitChaptersJson(trackId))
+        },
+        fallbackCall = { fallback.splitChapters(trackId) },
     )
 
     override suspend fun createQrLogin(): QrLoginState = withNativeOrFallback(
@@ -407,24 +440,42 @@ class UniffiCoreGateway(
         )
     }
 
-    override suspend fun getDiscoverFeed(category: String, page: Int): List<DiscoverItem> = withNativeOrFallback(
+    override suspend fun getDiscoverFeed(
+        category: String,
+        page: Int,
+        upMid: String,
+        order: String,
+    ): List<DiscoverItem> = withNativeOrFallback(
         native = { core ->
             val items = json.decodeFromString<List<FfiBiliVideoDto>>(
-                core.getDiscoverFeedJson(category, page.coerceAtLeast(1).toLong()),
+                core.getDiscoverFeedV2Json(
+                    category,
+                    page.coerceAtLeast(1).toLong(),
+                    upMid,
+                    order,
+                ),
             )
             items.map { it.toDiscoverItem() }
         },
-        fallbackCall = { fallback.getDiscoverFeed(category, page) },
+        fallbackCall = { fallback.getDiscoverFeed(category, page, upMid, order) },
     )
 
-    override suspend fun searchBilibili(keyword: String, page: Int): List<DiscoverItem> = withNativeOrFallback(
+    override suspend fun searchBilibili(
+        keyword: String,
+        page: Int,
+        order: String,
+    ): List<DiscoverItem> = withNativeOrFallback(
         native = { core ->
             val items = json.decodeFromString<List<FfiBiliVideoDto>>(
-                core.searchBilibiliJson(keyword, page.coerceAtLeast(1).toLong()),
+                core.searchBilibiliV2Json(
+                    keyword,
+                    page.coerceAtLeast(1).toLong(),
+                    order,
+                ),
             )
             items.map { it.toDiscoverItem() }
         },
-        fallbackCall = { fallback.searchBilibili(keyword, page) },
+        fallbackCall = { fallback.searchBilibili(keyword, page, order) },
     )
 
     override suspend fun getFavoriteFolders(): List<FavFolderItem> = withNativeOrFallback(
@@ -445,6 +496,20 @@ class UniffiCoreGateway(
             items.map { it.toDiscoverItem() }
         },
         fallbackCall = { fallback.getFavoriteItems(folderId, page) },
+    )
+
+    override suspend fun addPriorityUp(input: String): PriorityUpMutationResult = withNativeOrFallback(
+        native = { core ->
+            json.decodeFromString<PriorityUpMutationResult>(core.addPriorityUpJson(input))
+        },
+        fallbackCall = { fallback.addPriorityUp(input) },
+    )
+
+    override suspend fun deletePriorityUp(mid: Long): List<PriorityUpItem> = withNativeOrFallback(
+        native = { core ->
+            json.decodeFromString<PriorityUpListPayload>(core.deletePriorityUpJson(mid)).priorityUps
+        },
+        fallbackCall = { fallback.deletePriorityUp(mid) },
     )
 
     override suspend fun exportSanitizedLibraryJson(): String = withNativeOrFallback(
@@ -527,7 +592,7 @@ class UniffiCoreGateway(
             cover = cover,
             duration = duration,
             playCount = views ?: 0L,
-            tag = if (isPriority == true) "优先 UP" else "",
+            tag = if (isPriority == true) "精选 UP" else "",
             sourceUrl = sourceUrl,
         )
     }

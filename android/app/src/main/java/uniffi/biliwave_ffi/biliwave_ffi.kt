@@ -780,6 +780,18 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -805,6 +817,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_biliwave_ffi_fn_constructor_biliwavefficore_new(`dataDir`: RustBuffer.ByValue,`cacheDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_add_priority_up_json(`ptr`: Pointer,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_check_update_json(`ptr`: Pointer,`currentVersion`: RustBuffer.ByValue,`target`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_clean_track_names(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -821,6 +835,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_delete_playlist(`ptr`: Pointer,`playlistId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_delete_priority_up_json(`ptr`: Pointer,`mid`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_delete_track(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_export_sanitized_library_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -829,11 +845,15 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_discover_feed_json(`ptr`: Pointer,`mode`: RustBuffer.ByValue,`page`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_discover_feed_v2_json(`ptr`: Pointer,`mode`: RustBuffer.ByValue,`page`: Long,`upMid`: RustBuffer.ByValue,`order`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_folders_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_items_json(`ptr`: Pointer,`folderId`: Long,`page`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_lyrics_json(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,`refresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_preview_lyrics_json(`ptr`: Pointer,`bvid`: RustBuffer.ByValue,`cid`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_import_sanitized_library_json(`ptr`: Pointer,`rawJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -857,9 +877,13 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_bilibili_url_json(`ptr`: Pointer,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_preview_audio_stream_json(`ptr`: Pointer,`bvid`: RustBuffer.ByValue,`cid`: Long,`forceRefresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_save_lyrics_json(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,`rawLrc`: RustBuffer.ByValue,`offsetSec`: Double,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_search_bilibili_json(`ptr`: Pointer,`keyword`: RustBuffer.ByValue,`page`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_search_bilibili_v2_json(`ptr`: Pointer,`keyword`: RustBuffer.ByValue,`page`: Long,`order`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_search_lyrics_json(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,`query`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -981,6 +1005,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_biliwave_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_add_priority_up_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_check_update_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_clean_track_names(
@@ -997,6 +1023,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_delete_playlist(
     ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_delete_priority_up_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_delete_track(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_export_sanitized_library_json(
@@ -1005,11 +1033,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_discover_feed_json(
     ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_discover_feed_v2_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_folders_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_items_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_lyrics_json(
+    ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_preview_lyrics_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_sanitized_library_json(
     ): Short
@@ -1033,9 +1065,13 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_url_json(
     ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_preview_audio_stream_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_save_lyrics_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_search_bilibili_json(
+    ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_search_bilibili_v2_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_search_lyrics_json(
     ): Short
@@ -1064,6 +1100,9 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_add_priority_up_json() != 56736.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_check_update_json() != 8556.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1088,6 +1127,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_delete_playlist() != 63833.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_delete_priority_up_json() != 60740.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_delete_track() != 58724.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1100,6 +1142,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_discover_feed_json() != 5288.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_discover_feed_v2_json() != 27580.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_folders_json() != 14897.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1107,6 +1152,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_lyrics_json() != 63658.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_preview_lyrics_json() != 40289.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_sanitized_library_json() != 42722.toShort()) {
@@ -1142,10 +1190,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_url_json() != 58330.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_preview_audio_stream_json() != 32905.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_save_lyrics_json() != 44461.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_search_bilibili_json() != 39735.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_search_bilibili_v2_json() != 52752.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_search_lyrics_json() != 45760.toShort()) {
@@ -1527,6 +1581,11 @@ private class JavaLangRefCleanable(
 public interface BiliWaveFfiCoreInterface {
     
     /**
+     * 向优先聚合列表添加 UP 主（解析空间链接/UID，拉取昵称并脱敏原子保存曲库）。
+     */
+    fun `addPriorityUpJson`(`input`: kotlin.String): kotlin.String
+    
+    /**
      * Checks GitHub Releases for a newer BiliWave version matching `target`
      * (`"android_arm64"`, `"windows_installed"`, or `"windows_portable"`).
      * Returns camelCase `UpdateCheckResult` JSON.
@@ -1570,6 +1629,11 @@ public interface BiliWaveFfiCoreInterface {
     fun `deletePlaylist`(`playlistId`: kotlin.String)
     
     /**
+     * 从优先聚合列表移除指定 UP 主并脱敏原子保存曲库。
+     */
+    fun `deletePriorityUpJson`(`mid`: kotlin.Long): kotlin.String
+    
+    /**
      * Deletes a track, removes it from all playlists, cleans cache files (protecting shared chapter
      * `cache_key` references via `LibraryStore::delete_track` -> `cleanup_track_files_with_refcheck`),
      * and returns updated cache stats JSON.
@@ -1592,6 +1656,11 @@ public interface BiliWaveFfiCoreInterface {
     fun `getDiscoverFeedJson`(`mode`: kotlin.String, `page`: kotlin.Long): kotlin.String
     
     /**
+     * 发现页推荐流 v2：透传 5 档 `mode`、`page`、`up_mid`（默认 `all`）与排序 `order`（`click`/`pubdate`）。
+     */
+    fun `getDiscoverFeedV2Json`(`mode`: kotlin.String, `page`: kotlin.Long, `upMid`: kotlin.String, `order`: kotlin.String): kotlin.String
+    
+    /**
      * Lists authenticated user's Bilibili favorite folders.
      */
     fun `getFavoriteFoldersJson`(): kotlin.String
@@ -1605,6 +1674,11 @@ public interface BiliWaveFfiCoreInterface {
      * Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB).
      */
     fun `getLyricsJson`(`trackId`: kotlin.String, `refresh`: kotlin.Boolean): kotlin.String
+    
+    /**
+     * 解析发现页临时试听曲目的双语歌词（不修改曲库，不写入自定义歌词文件）。
+     */
+    fun `getPreviewLyricsJson`(`bvid`: kotlin.String, `cid`: kotlin.Long, `title`: kotlin.String, `artist`: kotlin.String): kotlin.String
     
     /**
      * Imports sanitized `library.json` v1 string (stripping any legacy cookies) and persists atomically.
@@ -1670,6 +1744,14 @@ public interface BiliWaveFfiCoreInterface {
     fun `resolveBilibiliUrlJson`(`input`: kotlin.String): kotlin.String
     
     /**
+     * 解析发现页临时试听音频流（不读写 `LibraryStore`，不落盘音频缓存）。
+     *
+     * 直接复用 B 站 DASH 解析链路，返回与 [`Self::resolve_audio_stream_fresh_json`]
+     * 相同字段形状的 `ResolvedStream` JSON，`trackId` 固定为 `preview_{bvid}_{resolved_cid}`。
+     */
+    fun `resolvePreviewAudioStreamJson`(`bvid`: kotlin.String, `cid`: kotlin.Long, `forceRefresh`: kotlin.Boolean): kotlin.String
+    
+    /**
      * Saves custom LRC/SRT/plain lyrics OR multi-source candidate JSON (`lines` with bilingual `trans`)
      * and offset for a track.
      *
@@ -1682,6 +1764,11 @@ public interface BiliWaveFfiCoreInterface {
      * Searches Bilibili music videos via WBI search.
      */
     fun `searchBilibiliJson`(`keyword`: kotlin.String, `page`: kotlin.Long): kotlin.String
+    
+    /**
+     * 搜索 B 站音乐 v2：透传 `order`（`totalrank`/`click`/`dm`/`stow`/`pubdate`）。
+     */
+    fun `searchBilibiliV2Json`(`keyword`: kotlin.String, `page`: kotlin.Long, `order`: kotlin.String): kotlin.String
     
     /**
      * Searches multi-source lyrics candidates for a track.
@@ -1808,6 +1895,22 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
             UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_clone_biliwavefficore(pointer!!, status)
         }
     }
+
+    
+    /**
+     * 向优先聚合列表添加 UP 主（解析空间链接/UID，拉取昵称并脱敏原子保存曲库）。
+     */
+    @Throws(FfiException::class)override fun `addPriorityUpJson`(`input`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_add_priority_up_json(
+        it, FfiConverterString.lower(`input`),_status)
+}
+    }
+    )
+    }
+    
 
     
     /**
@@ -1939,6 +2042,22 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
+     * 从优先聚合列表移除指定 UP 主并脱敏原子保存曲库。
+     */
+    @Throws(FfiException::class)override fun `deletePriorityUpJson`(`mid`: kotlin.Long): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_delete_priority_up_json(
+        it, FfiConverterLong.lower(`mid`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Deletes a track, removes it from all playlists, cleans cache files (protecting shared chapter
      * `cache_key` references via `LibraryStore::delete_track` -> `cleanup_track_files_with_refcheck`),
      * and returns updated cache stats JSON.
@@ -2005,6 +2124,22 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
+     * 发现页推荐流 v2：透传 5 档 `mode`、`page`、`up_mid`（默认 `all`）与排序 `order`（`click`/`pubdate`）。
+     */
+    @Throws(FfiException::class)override fun `getDiscoverFeedV2Json`(`mode`: kotlin.String, `page`: kotlin.Long, `upMid`: kotlin.String, `order`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_get_discover_feed_v2_json(
+        it, FfiConverterString.lower(`mode`),FfiConverterLong.lower(`page`),FfiConverterString.lower(`upMid`),FfiConverterString.lower(`order`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Lists authenticated user's Bilibili favorite folders.
      */
     @Throws(FfiException::class)override fun `getFavoriteFoldersJson`(): kotlin.String {
@@ -2045,6 +2180,22 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_get_lyrics_json(
         it, FfiConverterString.lower(`trackId`),FfiConverterBoolean.lower(`refresh`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * 解析发现页临时试听曲目的双语歌词（不修改曲库，不写入自定义歌词文件）。
+     */
+    @Throws(FfiException::class)override fun `getPreviewLyricsJson`(`bvid`: kotlin.String, `cid`: kotlin.Long, `title`: kotlin.String, `artist`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_get_preview_lyrics_json(
+        it, FfiConverterString.lower(`bvid`),FfiConverterLong.lower(`cid`),FfiConverterString.lower(`title`),FfiConverterString.lower(`artist`),_status)
 }
     }
     )
@@ -2237,6 +2388,25 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
+     * 解析发现页临时试听音频流（不读写 `LibraryStore`，不落盘音频缓存）。
+     *
+     * 直接复用 B 站 DASH 解析链路，返回与 [`Self::resolve_audio_stream_fresh_json`]
+     * 相同字段形状的 `ResolvedStream` JSON，`trackId` 固定为 `preview_{bvid}_{resolved_cid}`。
+     */
+    @Throws(FfiException::class)override fun `resolvePreviewAudioStreamJson`(`bvid`: kotlin.String, `cid`: kotlin.Long, `forceRefresh`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_preview_audio_stream_json(
+        it, FfiConverterString.lower(`bvid`),FfiConverterLong.lower(`cid`),FfiConverterBoolean.lower(`forceRefresh`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Saves custom LRC/SRT/plain lyrics OR multi-source candidate JSON (`lines` with bilingual `trans`)
      * and offset for a track.
      *
@@ -2265,6 +2435,22 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_search_bilibili_json(
         it, FfiConverterString.lower(`keyword`),FfiConverterLong.lower(`page`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * 搜索 B 站音乐 v2：透传 `order`（`totalrank`/`click`/`dm`/`stow`/`pubdate`）。
+     */
+    @Throws(FfiException::class)override fun `searchBilibiliV2Json`(`keyword`: kotlin.String, `page`: kotlin.Long, `order`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_search_bilibili_v2_json(
+        it, FfiConverterString.lower(`keyword`),FfiConverterLong.lower(`page`),FfiConverterString.lower(`order`),_status)
 }
     }
     )

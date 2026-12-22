@@ -328,6 +328,26 @@ pub fn extract_bvid_and_page_local(raw: &str) -> ParsedVideoRef {
     ParsedVideoRef::default()
 }
 
+/// 优先聚合 UP 主新增时的默认标签（对齐桌面端 `/api/ups` 基线）。
+pub const DEFAULT_PRIORITY_UP_TAG: &str = "关注 UP";
+
+/// 从 B 站 UP 主空间链接、`uid:`/`uid=` 前缀文本或纯数字 UID 中提取 `mid`。
+///
+/// 正则与桌面端基线 `/api/ups` 保持一致：允许可选 `space.bilibili.com/` 或 `uid[:=]?`
+/// 前缀，捕获 4–18 位数字 UID；无法解析时返回 `None`。
+pub fn parse_priority_up_mid(input: &str) -> Option<i64> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?:space\.bilibili\.com/|uid[:=]?)?(\d{4,18})")
+            .expect("UP 主 UID 正则合法")
+    });
+    re.captures(input.trim())?
+        .get(1)?
+        .as_str()
+        .parse::<i64>()
+        .ok()
+}
+
 fn re_page() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"[?&]p=(\d+)").expect("分 P 正则合法"))
@@ -730,6 +750,26 @@ mod tests {
             Some("https://example.com/watch?v=abc")
         );
         assert_eq!(extract_bvid_and_page_local("not a link"), ParsedVideoRef::default());
+    }
+
+    #[test]
+    fn parse_priority_up_mid_accepts_space_link_uid_prefix_and_bare_digits() {
+        assert_eq!(
+            parse_priority_up_mid("https://space.bilibili.com/123456789"),
+            Some(123456789)
+        );
+        assert_eq!(
+            parse_priority_up_mid("https://space.bilibili.com/123456789?spm_id_from=333.337"),
+            Some(123456789)
+        );
+        assert_eq!(parse_priority_up_mid("uid:123456789"), Some(123456789));
+        assert_eq!(parse_priority_up_mid("uid=123456789"), Some(123456789));
+        assert_eq!(parse_priority_up_mid(" 123456789 "), Some(123456789));
+        assert_eq!(parse_priority_up_mid("3493082817366845"), Some(3493082817366845));
+        assert_eq!(parse_priority_up_mid("abc"), None);
+        assert_eq!(parse_priority_up_mid("123"), None);
+        assert_eq!(parse_priority_up_mid(""), None);
+        assert_eq!(DEFAULT_PRIORITY_UP_TAG, "关注 UP");
     }
 
     #[test]

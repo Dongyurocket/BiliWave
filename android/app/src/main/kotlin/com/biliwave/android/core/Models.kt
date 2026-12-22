@@ -3,6 +3,12 @@ package com.biliwave.android.core
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/** Reserved ID prefix for ephemeral discover-preview tracks that never enter `library.json`. */
+const val PREVIEW_ID_PREFIX = "preview_"
+
+/** Builds the deterministic ephemeral preview track ID `preview_{bvid}_{cid}`. */
+fun previewTrackId(bvid: String, cid: Long): String = "$PREVIEW_ID_PREFIX${bvid}_$cid"
+
 /**
  * Priority recommended UP creator entry matching `LibraryV1.settings.priorityUps`.
  */
@@ -116,7 +122,11 @@ data class TrackItem(
     val lyricOffset: Double? = null,
     val quality: String? = null,
     val cached: Boolean = false,
-)
+) {
+    /** True for ephemeral discover-preview tracks; never serialized into `library.json`. */
+    val isPreview: Boolean
+        get() = id.startsWith(PREVIEW_ID_PREFIX)
+}
 
 /**
  * Input payload for importing tracks into the library.
@@ -363,6 +373,121 @@ data class DiscoverItem(
     val playCount: Long = 0L,
     val tag: String = "",
     val sourceUrl: String = "",
+)
+
+/** Stable in-memory identity key for a discover item (`bvid_cid`). */
+fun DiscoverItem.identityKey(): String = "${bvid}_${cid}"
+
+/** Builds an ephemeral in-memory preview track that is never written to `library.json`. */
+fun DiscoverItem.toPreviewTrackItem(): TrackItem = TrackItem(
+    id = previewTrackId(bvid, cid),
+    source = "bilibili",
+    bvid = bvid,
+    cid = cid,
+    page = 1,
+    title = title.ifBlank { "Untitled" },
+    artist = artist.ifBlank { "Unknown" },
+    cover = cover,
+    duration = duration.coerceAtLeast(0L),
+    sourceUrl = sourceUrl.ifBlank {
+        if (bvid.isNotBlank()) "https://www.bilibili.com/video/$bvid" else ""
+    },
+    favorite = false,
+    quality = null,
+)
+
+/** Builds a `library.json` import payload from a discover card. */
+fun DiscoverItem.toImportInput(): TrackImportInput = TrackImportInput(
+    source = "bilibili",
+    bvid = bvid,
+    cid = cid,
+    page = 1,
+    title = title,
+    artist = artist,
+    cover = cover,
+    duration = duration,
+    sourceUrl = sourceUrl,
+)
+
+/** Builds a `library.json` import payload from a track (used when promoting preview tracks). */
+fun TrackItem.toImportInput(): TrackImportInput = TrackImportInput(
+    source = source.ifBlank { "bilibili" },
+    bvid = bvid,
+    cid = cid,
+    page = page.coerceAtLeast(1),
+    title = title,
+    artist = artist,
+    album = album,
+    cover = cover,
+    duration = duration,
+    sourceUrl = sourceUrl,
+    localPath = localPath,
+)
+
+/**
+ * Matches a discover card against formal library tracks.
+ *
+ * Multi-part cards (`cid > 0`) match precisely on `(bvid, cid)`; single-part search cards
+ * (`cid == 0`) fall back to matching by `bvid` so they still show the in-library check.
+ */
+fun List<TrackItem>.findLibraryTrackFor(item: DiscoverItem): TrackItem? {
+    if (item.bvid.isBlank()) return null
+    return firstOrNull { track ->
+        track.source == "bilibili" &&
+            !track.isPreview &&
+            track.bvid == item.bvid &&
+            (item.cid == 0L || track.cid == item.cid)
+    }
+}
+
+/** Discover recommendation channel modes matching `biliwave-core::bilibili::fetch_recommend`. */
+enum class DiscoverRecommendMode(val wireValue: String, val labelZh: String) {
+    UPS("ups", "精选 UP"),
+    FOR_YOU("for_you", "为你推荐"),
+    HIRES("hires", "Hi-Res"),
+    VOCAL("vocal", "翻唱"),
+    MIX("mix", "歌单");
+
+    companion object {
+        fun fromWire(value: String?): DiscoverRecommendMode =
+            entries.firstOrNull { it.wireValue.equals(value?.trim(), ignoreCase = true) } ?: UPS
+    }
+}
+
+/** Sort order for the priority-UP aggregation feed. */
+enum class UpSortOrder(val wireValue: String, val labelZh: String) {
+    CLICK("click", "最热"),
+    PUBDATE("pubdate", "最新"),
+}
+
+/** Sort order for Bilibili music search. */
+enum class SearchSortOrder(val wireValue: String, val labelZh: String) {
+    TOTALRANK("totalrank", "综合"),
+    CLICK("click", "最多播放"),
+    DM("dm", "最多弹幕"),
+    STOW("stow", "最多收藏"),
+}
+
+/** Result of adding a priority UP via FFI (`add_priority_up_json`). */
+@Serializable
+data class PriorityUpMutationResult(
+    val priorityUps: List<PriorityUpItem> = emptyList(),
+    val added: Boolean = false,
+    val message: String = "",
+)
+
+/** Wrapper for `delete_priority_up_json` response `{ "priorityUps": [...] }`. */
+@Serializable
+data class PriorityUpListPayload(
+    val priorityUps: List<PriorityUpItem> = emptyList(),
+)
+
+/** Result of splitting a compilation track into chapter tracks and a playlist. */
+@Serializable
+data class ChapterSplitOutcome(
+    val count: Int = 0,
+    val playlist: PlaylistItem = PlaylistItem(id = "", name = ""),
+    val tracks: List<TrackItem> = emptyList(),
 )
 
 /**

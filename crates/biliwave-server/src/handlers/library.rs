@@ -2,33 +2,27 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use biliwave_core::{
-    build_request_headers, smart_clean_meta, CoreError, EnrichedTrack, PriorityUp, Track,
-    TrackImportItem,
+    parse_priority_up_mid, smart_clean_meta, CoreError, EnrichedTrack, PriorityUp, Track,
+    TrackImportItem, DEFAULT_PRIORITY_UP_TAG,
 };
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::handlers::{
-    core_error_message, core_error_response, core_error_status, error_response, generate_prefixed_id,
-    json_response, parse_json_object, query_i64, string_field, unix_now,
+    core_error_message, core_error_response, core_error_status, error_response,
+    generate_prefixed_id, json_response, parse_json_object, query_i64, string_field, unix_now,
 };
-use crate::state::{
-    apply_bili_headers, lock_unpoison, AppState, KEY_BILI_JCT, KEY_DEDE_USER_ID, KEY_SESSDATA,
-};
+use crate::state::{lock_unpoison, AppState, KEY_BILI_JCT, KEY_DEDE_USER_ID, KEY_SESSDATA};
 
 const ALLOWED_LOCAL_EXTENSIONS: [&str; 7] = [
     ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".webm",
 ];
-
-const DEFAULT_PRIORITY_UP_TAG: &str = "关注 UP";
 
 /// `GET /api/health`：服务健康检查（`DEC-02`：保留 `version: "1.0.0"` 兼容冻结契约，新增 `appVersion` 与 `capabilities`）。
 pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
@@ -67,13 +61,6 @@ pub(crate) async fn get_library(State(state): State<Arc<AppState>>) -> Response 
     }))
 }
 
-fn regex_up_mid() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:space\.bilibili\.com/|uid[:=]?)?(\d{4,18})").expect("UP 主 UID 正则合法")
-    })
-}
-
 /// `POST /api/ups`：向优先聚合列表追加 UP 主（可选拉取昵称）。
 pub(crate) async fn ups_add(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let map = match parse_json_object(&body) {
@@ -81,23 +68,11 @@ pub(crate) async fn ups_add(State(state): State<Arc<AppState>>, body: Bytes) -> 
         Err(response) => return response,
     };
     let raw = string_field(&map, "input").unwrap_or_default();
-    let Some(captures) = regex_up_mid().captures(raw.trim()) else {
+    let Some(mid) = parse_priority_up_mid(&raw) else {
         return error_response(
             StatusCode::BAD_REQUEST,
             "请粘贴 B 站 UP 主空间链接或数字 UID",
         );
-    };
-    let mid = match captures
-        .get(1)
-        .and_then(|matched| matched.as_str().parse::<i64>().ok())
-    {
-        Some(mid) => mid,
-        None => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "请粘贴 B 站 UP 主空间链接或数字 UID",
-            )
-        }
     };
 
     let current_ups = {
@@ -112,24 +87,7 @@ pub(crate) async fn ups_add(State(state): State<Arc<AppState>>, body: Bytes) -> 
     }
 
     let effective = state.effective_settings();
-    let mut name = format!("UP {mid}");
-    let base = state.bili.endpoints().api_base.trim_end_matches('/').to_string();
-    let url = format!("{base}/x/web-interface/card?mid={mid}");
-    let request = apply_bili_headers(state.http.get(&url), &build_request_headers(&effective))
-        .timeout(Duration::from_secs(10));
-    if let Ok(response) = request.send().await {
-        if let Ok(payload) = response.json::<Value>().await {
-            if let Some(candidate) = payload
-                .get("data")
-                .and_then(|data| data.get("card"))
-                .and_then(|card| card.get("name"))
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-            {
-                name = candidate.trim().to_string();
-            }
-        }
-    }
+    let name = state.bili.fetch_up_card_name(mid, &effective).await;
 
     let ups = {
         let mut store = lock_unpoison(&state.store);

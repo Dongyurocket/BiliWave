@@ -337,6 +337,28 @@ class LocalDemoCoreGateway(
         }
     }
 
+    override suspend fun resolvePreviewAudioStream(
+        bvid: String,
+        cid: Long,
+        forceRefresh: Boolean,
+    ): ResolvedStream = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val cleanBvid = bvid.trim()
+            require(cleanBvid.isNotBlank()) { "缺少 BV 号" }
+            val headers = BiliHeaderConstants.defaultStreamHeaders(buildCookieHeader())
+            ResolvedStream(
+                trackId = previewTrackId(cleanBvid, cid),
+                url = "https://www.bilibili.com/video/$cleanBvid",
+                mimeType = "audio/mp4",
+                qualityLabel = if (document.settings.enableHiRes) "Hi-Res FLAC" else "192K AAC",
+                isLocalFile = false,
+                headers = headers,
+                expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 2400L,
+            )
+        }
+    }
+
     override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureInitialized()
@@ -354,6 +376,25 @@ class LocalDemoCoreGateway(
                 source = "demo-bilingual",
                 offsetSec = track?.lyricOffset ?: 0.0,
                 lines = defaultDemoLyrics(track?.title ?: "BiliWave"),
+            )
+        }
+    }
+
+    override suspend fun getPreviewLyrics(
+        bvid: String,
+        cid: Long,
+        title: String,
+        artist: String,
+    ): LyricDocument = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val cleanBvid = bvid.trim()
+            require(cleanBvid.isNotBlank()) { "缺少 BV 号" }
+            LyricDocument(
+                trackId = previewTrackId(cleanBvid, cid),
+                source = "demo-bilingual",
+                offsetSec = 0.0,
+                lines = defaultDemoLyrics(title.trim().ifBlank { "BiliWave" }),
             )
         }
     }
@@ -411,6 +452,15 @@ class LocalDemoCoreGateway(
         mutex.withLock {
             lyricsMap.remove(trackId)
             Unit
+        }
+    }
+
+    override suspend fun splitChapters(trackId: String): ChapterSplitOutcome = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val track = document.tracks.firstOrNull { it.id == trackId }
+                ?: throw IllegalArgumentException("未找到曲目：$trackId")
+            throw IllegalStateException("本地预览模式暂不支持章节拆分（${track.title}）")
         }
     }
 
@@ -493,11 +543,20 @@ class LocalDemoCoreGateway(
         }
     }
 
-    override suspend fun getDiscoverFeed(category: String, page: Int): List<DiscoverItem> = mutex.withLock {
+    override suspend fun getDiscoverFeed(
+        category: String,
+        page: Int,
+        upMid: String,
+        order: String,
+    ): List<DiscoverItem> = mutex.withLock {
         if (page > 1) emptyList() else defaultDiscoverFeed()
     }
 
-    override suspend fun searchBilibili(keyword: String, page: Int): List<DiscoverItem> = mutex.withLock {
+    override suspend fun searchBilibili(
+        keyword: String,
+        page: Int,
+        order: String,
+    ): List<DiscoverItem> = mutex.withLock {
         val q = keyword.trim()
         if (q.isEmpty() || page > 1) return@withLock emptyList()
         val filtered = defaultDiscoverFeed().filter {
@@ -505,7 +564,7 @@ class LocalDemoCoreGateway(
                 it.artist.contains(q, ignoreCase = true) ||
                 it.tag.contains(q, ignoreCase = true)
         }
-        if (filtered.isNotEmpty()) {
+        val matched = if (filtered.isNotEmpty()) {
             filtered
         } else {
             listOf(
@@ -521,6 +580,11 @@ class LocalDemoCoreGateway(
                 ),
             )
         }
+        if (order.equals(SearchSortOrder.CLICK.wireValue, ignoreCase = true)) {
+            matched.sortedByDescending { it.playCount }
+        } else {
+            matched
+        }
     }
 
     override suspend fun getFavoriteFolders(): List<FavFolderItem> = mutex.withLock {
@@ -534,6 +598,40 @@ class LocalDemoCoreGateway(
         if (page > 1) return@withLock emptyList()
         defaultDiscoverFeed().filterIndexed { idx, _ ->
             if (folderId == 1001L) idx % 2 == 0 else idx % 2 == 1
+        }
+    }
+
+    override suspend fun addPriorityUp(input: String): PriorityUpMutationResult = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val mid = parsePriorityUpMid(input)
+                ?: throw IllegalArgumentException("请粘贴 B 站 UP 主空间链接或数字 UID")
+            val current = document.settings.priorityUps
+            if (current.any { it.mid == mid }) {
+                return@withLock PriorityUpMutationResult(
+                    priorityUps = current,
+                    added = false,
+                    message = "该 UP 已在聚合列表中",
+                )
+            }
+            val next = current + PriorityUpItem(mid = mid, name = "UP $mid", tag = "关注 UP")
+            document = document.copy(settings = document.settings.copy(priorityUps = next))
+            saveDocumentAtomic()
+            PriorityUpMutationResult(
+                priorityUps = next,
+                added = true,
+                message = "已加入聚合列表",
+            )
+        }
+    }
+
+    override suspend fun deletePriorityUp(mid: Long): List<PriorityUpItem> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val next = document.settings.priorityUps.filterNot { it.mid == mid }
+            document = document.copy(settings = document.settings.copy(priorityUps = next))
+            saveDocumentAtomic()
+            next
         }
     }
 
@@ -674,6 +772,11 @@ class LocalDemoCoreGateway(
         Integer.toHexString(seed.hashCode()).padStart(len, '0').take(len).uppercase()
 
     companion object {
+        internal fun parsePriorityUpMid(input: String): Long? {
+            val regex = Regex("""(?:space\.bilibili\.com/|uid[:=]?)?(\d{4,18})""")
+            return regex.find(input.trim())?.groupValues?.getOrNull(1)?.toLongOrNull()
+        }
+
         private fun parseCandidateJsonLines(raw: String): List<LyricLineItem>? {
             val trimmed = raw.trim()
             if (!trimmed.startsWith("{")) return null

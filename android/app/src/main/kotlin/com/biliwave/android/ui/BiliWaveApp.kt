@@ -17,6 +17,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -43,6 +46,12 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -67,6 +76,8 @@ import com.biliwave.android.ui.theme.BiliWaveTheme
 import com.biliwave.android.update.UpdateDownloadState
 import com.biliwave.android.update.UpdateManager
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 @Composable
 fun BiliWaveApp(viewModel: BiliWaveViewModel) {
@@ -79,11 +90,85 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     val context = LocalContext.current
     val palette = BiliWaveTheme.colors
     val colorScheme = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+    val libraryListState = rememberLazyListState()
+    val discoverListState = rememberLazyListState()
+    val playlistsListState = rememberLazyListState()
+    val pagerState = rememberPagerState(
+        initialPage = state.selectedTab.ordinal,
+        pageCount = { MainTab.entries.size },
+    )
+    val activeRowSwipes = remember { mutableStateMapOf<String, Boolean>() }
+    val onSwipeActive: (String, Boolean) -> Unit = { key, active ->
+        if (active) activeRowSwipes[key] = true else activeRowSwipes.remove(key)
+    }
+    var libraryMultiSelecting by remember { mutableStateOf(false) }
+    var playlistsMultiSelecting by remember { mutableStateOf(false) }
+    val pagerScrollEnabled = activeRowSwipes.isEmpty() &&
+        !libraryMultiSelecting &&
+        !playlistsMultiSelecting &&
+        !(state.discoverSubTab == DiscoverSubTab.FAVORITES && state.favSelectionMode)
+    var lastTabTapMs by remember { mutableStateOf(0L) }
+    var lastTappedTab by remember { mutableStateOf<MainTab?>(null) }
 
     LaunchedEffect(state.toastNotice?.id) {
         val notice = state.toastNotice ?: return@LaunchedEffect
-        delay(ToastNoticePolicy.durationMs(notice.tone))
+        delay(ToastNoticePolicy.durationMs(notice.tone, hasAction = notice.actionLabel != null))
         viewModel.dismissToast(notice.id)
+    }
+
+    LaunchedEffect(state.selectedTab) {
+        val target = state.selectedTab.ordinal
+        if (pagerState.currentPage != target || pagerState.isScrollInProgress) {
+            pagerState.animateScrollToPage(target)
+        }
+    }
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { page ->
+                val tab = MainTab.entries.getOrNull(page) ?: return@collect
+                if (viewModel.uiState.value.selectedTab != tab) {
+                    viewModel.selectTab(tab)
+                }
+                lastTappedTab = null
+                lastTabTapMs = 0L
+            }
+    }
+
+    val scrollToTop: (MainTab) -> Unit = { tab ->
+        scope.launch {
+            when (tab) {
+                MainTab.LIBRARY -> if (libraryListState.layoutInfo.totalItemsCount > 0) {
+                    libraryListState.animateScrollToItem(0)
+                }
+                MainTab.DISCOVER -> if (discoverListState.layoutInfo.totalItemsCount > 0) {
+                    discoverListState.animateScrollToItem(0)
+                }
+                MainTab.PLAYLISTS -> if (playlistsListState.layoutInfo.totalItemsCount > 0) {
+                    playlistsListState.animateScrollToItem(0)
+                }
+                MainTab.SETTINGS -> Unit
+            }
+        }
+    }
+    val onTabClick: (MainTab) -> Unit = { tab ->
+        val now = System.currentTimeMillis()
+        if (state.selectedTab == tab) {
+            if (lastTappedTab == tab && now - lastTabTapMs <= 450L) {
+                scrollToTop(tab)
+                lastTappedTab = null
+                lastTabTapMs = 0L
+            } else {
+                lastTappedTab = tab
+                lastTabTapMs = now
+            }
+        } else {
+            viewModel.selectTab(tab)
+            lastTappedTab = null
+            lastTabTapMs = 0L
+        }
     }
 
     Box(
@@ -143,6 +228,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                     progressStateFlow = viewModel.playbackProgress,
                                     onExpand = { viewModel.openNowPlaying(true) },
                                     onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
+                                    onSkipPrevious = { viewModel.playbackController.skipPrevious() },
                                     onSkipNext = { viewModel.playbackController.skipNext() },
                                     onOpenQueue = { viewModel.openQueueSheet(true) },
                                 )
@@ -151,7 +237,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 MainTab.entries.forEach { tab ->
                                     NavigationBarItem(
                                         selected = state.selectedTab == tab,
-                                        onClick = { viewModel.selectTab(tab) },
+                                        onClick = { onTabClick(tab) },
                                         icon = {
                                             Icon(
                                                 imageVector = when (tab) {
@@ -170,15 +256,20 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         }
                     },
                 ) { innerPadding ->
-                    Box(
+                    HorizontalPager(
+                        state = pagerState,
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(innerPadding),
-                    ) {
-                        when (state.selectedTab) {
+                        beyondViewportPageCount = 1,
+                        userScrollEnabled = pagerScrollEnabled,
+                    ) { page ->
+                        when (MainTab.entries[page]) {
                             MainTab.LIBRARY -> LibraryScreen(
                                 state = state,
                                 currentTrackId = playback.currentTrack?.id,
+                                listState = libraryListState,
+                                onSwipeActive = onSwipeActive,
                                 onPlayTrack = viewModel::playTrack,
                                 onPlayAllVisible = { viewModel.playVisibleLibraryTracks(shuffle = false) },
                                 onShuffleAllVisible = { viewModel.playVisibleLibraryTracks(shuffle = true) },
@@ -204,21 +295,63 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                         autoPlay = true,
                                     )
                                 },
+                                onAppendTracksToQueue = viewModel::appendTracksToQueue,
+                                onFavoriteTracks = viewModel::favoriteTracks,
+                                onDeleteTracks = viewModel::deleteTracks,
+                                onAddTracksToPlaylist = viewModel::addTracksToPlaylist,
+                                onCreatePlaylistAndAddTracks = viewModel::createPlaylistAndAddTracks,
+                                onSelectLibrarySortOrder = viewModel::selectLibrarySortOrder,
+                                onUpdateTrackMeta = { id, title, artist ->
+                                    viewModel.updateTrackMeta(id, title, artist)
+                                },
+                                onUpdateTrackTrim = { id, trimStart, trimEnd ->
+                                    viewModel.updateTrackTrim(id, trimStart, trimEnd)
+                                },
+                                onSplitChapters = viewModel::splitTrackChapters,
+                                onSelectionModeChanged = { libraryMultiSelecting = it },
+                                progressStateFlow = viewModel.playbackProgress,
                             )
                             MainTab.DISCOVER -> DiscoverScreen(
                                 state = state,
+                                listState = discoverListState,
+                                onSwipeActive = onSwipeActive,
                                 onSelectSubTab = viewModel::selectDiscoverSubTab,
                                 onUpdateSearchQuery = viewModel::updateSearchQuery,
+                                onClearSearchQuery = viewModel::clearSearchQuery,
                                 onRunSearch = viewModel::runSearch,
                                 onLoadMoreSearch = viewModel::loadMoreSearch,
+                                onSelectSearchSortOrder = viewModel::selectSearchSortOrder,
+                                onSearchHistoryClick = viewModel::searchFromHistory,
+                                onRemoveSearchHistory = viewModel::removeSearchHistoryItem,
+                                onClearSearchHistory = viewModel::clearSearchHistory,
+                                onSelectDiscoverMode = viewModel::selectDiscoverMode,
+                                onSelectUpFilter = viewModel::selectUpFilter,
+                                onSelectUpSortOrder = viewModel::selectUpSortOrder,
+                                onAddPriorityUp = viewModel::addPriorityUp,
+                                onDeletePriorityUp = viewModel::deletePriorityUp,
                                 onRefreshDiscover = { viewModel.refreshDiscover(silent = false) },
                                 onLoadMoreDiscover = viewModel::loadMoreDiscover,
                                 onSelectFavFolder = viewModel::selectFavFolder,
                                 onRefreshFavorites = { viewModel.refreshFavorites(silent = false) },
                                 onLoadMoreFavItems = viewModel::loadMoreFavItems,
                                 onGoToSettingsLogin = { viewModel.selectTab(MainTab.SETTINGS) },
-                                onImportAndPlay = { viewModel.importDiscoverItem(it, autoPlay = true) },
-                                onImportOnly = { viewModel.importDiscoverItem(it, autoPlay = false) },
+                                onPlayDiscoverItem = { item, list, label ->
+                                    viewModel.playDiscoverItem(item, list, label)
+                                },
+                                onPlayDiscoverAll = { items, label ->
+                                    viewModel.playDiscoverAll(items, label)
+                                },
+                                onAddDiscoverItem = viewModel::addDiscoverItemToLibrary,
+                                onToggleDiscoverFavorite = viewModel::toggleDiscoverFavorite,
+                                onPlayNextDiscoverItem = viewModel::playNextDiscoverItem,
+                                onAppendDiscoverItemToQueue = viewModel::appendDiscoverItemToQueue,
+                                onAddDiscoverItemToPlaylist = viewModel::addDiscoverItemToPlaylist,
+                                onCreatePlaylistAndAddDiscoverItem = viewModel::createPlaylistAndAddDiscoverItem,
+                                onResolveDiscoverSelection = viewModel::openImportResolverFromDiscover,
+                                onToggleFavSelectionMode = viewModel::setFavSelectionMode,
+                                onToggleFavItemSelected = viewModel::toggleFavItemSelected,
+                                onSelectAllFavItemsOnPage = viewModel::selectAllFavItemsOnPage,
+                                onImportSelectedFavItems = viewModel::importSelectedFavItems,
                             )
                             MainTab.PLAYLISTS -> PlaylistsScreen(
                                 state = state,
@@ -226,6 +359,8 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                     .takeIf { it.type == QueueSourceType.PLAYLIST }
                                     ?.id,
                                 currentTrackId = playback.currentTrack?.id,
+                                listState = playlistsListState,
+                                onSwipeActive = onSwipeActive,
                                 onCreatePlaylist = viewModel::createPlaylist,
                                 onRenamePlaylist = viewModel::renamePlaylist,
                                 onSetPlaylistDefaultPlayMode = viewModel::setPlaylistDefaultPlayMode,
@@ -237,6 +372,10 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onPlayTrackInPlaylist = viewModel::playTrackInPlaylist,
                                 onPlayNextTrack = viewModel::playNextInQueue,
                                 onAppendTrackToQueue = viewModel::appendTrackToQueue,
+                                onAppendTracksToQueue = viewModel::appendTracksToQueue,
+                                onFavoriteTracks = viewModel::favoriteTracks,
+                                onRemoveTracksFromPlaylist = viewModel::removeTracksFromPlaylist,
+                                onSelectionModeChanged = { playlistsMultiSelecting = it },
                             )
                             MainTab.SETTINGS -> SettingsScreen(
                                 state = state,
@@ -294,6 +433,13 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         onApplyLyricCandidate = viewModel::applyLyricCandidate,
                         onSaveCustomLyrics = viewModel::saveCustomLyricsForCurrentTrack,
                         onDeleteAndRefreshLyrics = viewModel::deleteAndRefreshLyricsForCurrentTrack,
+                        playlists = state.playlists,
+                        onImportCurrentTrack = viewModel::importTrackToLibrary,
+                        onAddToPlaylist = viewModel::addTrackItemToPlaylist,
+                        onCreatePlaylistAndAdd = viewModel::createPlaylistWithTrackItem,
+                        onUpdateTrackTrim = { track, trimStart, trimEnd ->
+                            viewModel.updateTrackTrim(track.id, trimStart, trimEnd)
+                        },
                         onRetry = { viewModel.playbackController.retryCurrentTrack(forceRefresh = true) },
                     )
                 }
@@ -307,7 +453,9 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                             viewModel.playbackController.playQueueIndex(idx)
                             viewModel.openQueueSheet(false)
                         },
-                        onRemoveIndex = { idx -> viewModel.playbackController.removeFromQueue(idx) },
+                        onRemoveIndex = viewModel::removeQueueItemWithUndo,
+                        onMoveIndex = { from, to -> viewModel.playbackController.moveQueueItem(from, to) },
+                        onMoveToNext = { index -> viewModel.playbackController.moveQueueItemNext(index) },
                         onClearQueue = viewModel::clearPlaybackQueue,
                         onSaveAsPlaylist = viewModel::saveCurrentQueueAsPlaylist,
                     )
@@ -350,6 +498,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
         BiliWaveToastBanner(
             notice = state.toastNotice,
             onDismiss = viewModel::clearToast,
+            onAction = viewModel::performToastAction,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()

@@ -7,7 +7,7 @@
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
 - [GLOSSARY.md](../GLOSSARY.md) — Windows 与 Android 双端共享领域术语表（含三列表与 4 态播放模式定义）
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.2.0` → `[Unreleased]`）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.3.0` → `[Unreleased]`）
 
 ## 架构决策（ADR）与交付记录
 
@@ -26,6 +26,8 @@
 - （当前无进行中专题规划）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
+
+- [2026-12-22-android-desktop-discover-and-interaction-plan.md](plan/2026-12-22-android-desktop-discover-and-interaction-plan.md) — 双端发现页试听与入库解耦、Android 发现能力拉齐与手势体系、Windows 桌面端交互优化方案（Batch I1–I6 已验收，随 `v2.3.0` 发布）
 
 - [2026-12-22-toast-updater-and-docs-plan.md](plan/2026-12-22-toast-updater-and-docs-plan.md) — Android 轻量提示胶囊重塑、双端应用内检查更新与人机友好文档精简方案（Batch U1–U4 已验收）
 
