@@ -14,8 +14,8 @@ android {
     applicationId = "com.biliwave.android"
     minSdk = 26
     targetSdk = 35
-    versionCode = 2
-    versionName = "2.0.0"
+    versionCode = 3
+    versionName = "2.0.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -102,6 +102,9 @@ dependencies {
 
   // UniFFI Kotlin binding runtime (ready for crates/biliwave-ffi)
   implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
+
+  // ZXing pure-Java QR encoder for Bilibili QR login dialog
+  implementation(libs.zxing.core)
 
   // JVM unit tests
   testImplementation(libs.junit)

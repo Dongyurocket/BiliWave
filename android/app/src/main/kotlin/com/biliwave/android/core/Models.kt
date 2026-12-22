@@ -256,7 +256,7 @@ data class ResolvedBiliCandidate(
 
 enum class QrLoginStatus(val labelZh: String) {
     PENDING("等待扫码"),
-    SCANNED("已扫码，请在手机端确认"),
+    SCANNED("已扫码，请在手机上确认"),
     CONFIRMED("登录成功"),
     EXPIRED("二维码已过期"),
     ERROR("登录出错"),
@@ -272,7 +272,24 @@ data class QrLoginState(
     val qrUrl: String = "",
     val message: String = "",
     val user: BiliUserInfo? = null,
-)
+) {
+    val isPollingActive: Boolean
+        get() = status == QrLoginStatus.PENDING || status == QrLoginStatus.SCANNED
+
+    val isRetryableFailure: Boolean
+        get() = status == QrLoginStatus.EXPIRED || status == QrLoginStatus.ERROR
+
+    /**
+     * Merges a poll response into the current QR session without losing `qrUrl` or `qrKey`.
+     */
+    fun mergePollResult(polled: QrLoginState): QrLoginState = copy(
+        status = polled.status,
+        qrKey = polled.qrKey.ifBlank { this.qrKey },
+        qrUrl = polled.qrUrl.ifBlank { this.qrUrl },
+        message = polled.message.ifBlank { polled.status.labelZh },
+        user = polled.user ?: this.user,
+    )
+}
 
 /**
  * Item displayed in Discover / Search / Favorite folder lists.

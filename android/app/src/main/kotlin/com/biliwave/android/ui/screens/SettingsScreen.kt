@@ -1,6 +1,10 @@
 package com.biliwave.android.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,6 +16,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -30,9 +36,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.biliwave.android.core.QrLoginStatus
 import com.biliwave.android.ui.BiliWaveUiState
+import com.biliwave.android.ui.components.QrCodeImage
 import com.biliwave.android.ui.theme.BiliCyan
+import com.biliwave.android.ui.theme.BiliPink
 import com.biliwave.android.ui.theme.EmeraldAccent
 import com.biliwave.android.ui.theme.GlassCard
 import com.biliwave.android.ui.theme.TextMuted
@@ -44,6 +54,7 @@ fun SettingsScreen(
     state: BiliWaveUiState,
     onStartQrLogin: () -> Unit,
     onPollQrLogin: () -> Unit,
+    onRetryQrLogin: () -> Unit,
     onCloseQrDialog: () -> Unit,
     onOpenCookieDialog: (Boolean) -> Unit,
     onSubmitCookieLogin: (sessdata: String, biliJct: String, dedeUserId: String) -> Unit,
@@ -54,6 +65,7 @@ fun SettingsScreen(
     onOpenExportImport: () -> Unit,
     onCloseExportImport: () -> Unit,
     onImportSanitizedJson: (String) -> Unit,
+    onShowMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
 
@@ -192,25 +204,95 @@ fun SettingsScreen(
     }
 
     if (state.showQrDialog && state.qrLoginState != null) {
+        val qr = state.qrLoginState
         AlertDialog(
             onDismissRequest = onCloseQrDialog,
             title = { Text("B 站扫码登录") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("状态：${state.qrLoginState.status.labelZh}", color = BiliCyan)
-                    Text(state.qrLoginState.message, style = MaterialTheme.typography.bodyMedium)
-                    if (state.qrLoginState.qrUrl.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (qr.qrUrl.isNotBlank()) {
+                        QrCodeImage(content = qr.qrUrl)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    runCatching {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(qr.qrUrl)).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        context.startActivity(intent)
+                                    }.onFailure {
+                                        onShowMessage("无法打开授权页面，请尝试复制链接")
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("打开授权链接", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("BiliWave QR Login", qr.qrUrl))
+                                        onShowMessage("已复制授权链接")
+                                    }.onFailure {
+                                        onShowMessage("复制链接失败")
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("复制链接", maxLines = 1)
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "状态：${qr.status.labelZh}",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = when (qr.status) {
+                            QrLoginStatus.CONFIRMED -> EmeraldAccent
+                            QrLoginStatus.EXPIRED, QrLoginStatus.ERROR -> BiliPink
+                            else -> BiliCyan
+                        },
+                        textAlign = TextAlign.Center,
+                    )
+
+                    if (qr.message.isNotBlank()) {
                         Text(
-                            text = "授权链接：${state.qrLoginState.qrUrl}",
+                            text = qr.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+
+                    if (qr.isPollingActive) {
+                        Text(
+                            text = "正在自动检测扫码状态…",
                             style = MaterialTheme.typography.labelMedium,
                             color = TextMuted,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
             },
             confirmButton = {
-                Button(onClick = onPollQrLogin) {
-                    Text("刷新扫码状态")
+                if (qr.isRetryableFailure) {
+                    Button(onClick = onRetryQrLogin) {
+                        Text("重新生成二维码")
+                    }
+                } else {
+                    Button(onClick = onPollQrLogin) {
+                        Text("刷新状态")
+                    }
                 }
             },
             dismissButton = {

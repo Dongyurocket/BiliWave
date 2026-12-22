@@ -136,6 +136,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         state = state,
                         onStartQrLogin = viewModel::startQrLogin,
                         onPollQrLogin = viewModel::pollQrLogin,
+                        onRetryQrLogin = viewModel::retryQrLogin,
                         onCloseQrDialog = viewModel::closeQrDialog,
                         onOpenCookieDialog = viewModel::openCookieDialog,
                         onSubmitCookieLogin = viewModel::submitCookieLogin,
@@ -146,6 +147,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         onOpenExportImport = viewModel::openExportImportDialog,
                         onCloseExportImport = viewModel::closeExportImportDialog,
                         onImportSanitizedJson = viewModel::importSanitizedLibraryJson,
+                        onShowMessage = viewModel::postMessage,
                     )
                 }
             }

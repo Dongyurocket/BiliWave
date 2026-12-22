@@ -39,6 +39,8 @@ class UniffiCoreGateway(
     @Volatile
     private var nativeBanner: String? = null
 
+    private val qrUrlByKey = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     override val backendName: String
         get() = nativeBanner ?: "${fallback.backendName} (JVM Fallback)"
 
@@ -222,8 +224,20 @@ class UniffiCoreGateway(
     )
 
     override suspend fun createQrLogin(): QrLoginState = withNativeOrFallback(
-        native = { core -> json.decodeFromString<QrLoginState>(core.createQrLoginJson()) },
-        fallbackCall = { fallback.createQrLogin() },
+        native = { core ->
+            val created = json.decodeFromString<QrLoginState>(core.createQrLoginJson())
+            if (created.qrKey.isNotBlank() && created.qrUrl.isNotBlank()) {
+                qrUrlByKey[created.qrKey] = created.qrUrl
+            }
+            created
+        },
+        fallbackCall = {
+            fallback.createQrLogin().also { created ->
+                if (created.qrKey.isNotBlank() && created.qrUrl.isNotBlank()) {
+                    qrUrlByKey[created.qrKey] = created.qrUrl
+                }
+            }
+        },
     )
 
     override suspend fun pollQrLogin(qrKey: String): QrLoginState = withNativeOrFallback(
@@ -240,14 +254,26 @@ class UniffiCoreGateway(
                     credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, it)
                 }
             }
+            val effectiveKey = dto.qrKey.ifBlank { qrKey }
+            val preservedUrl = dto.qrUrl.ifBlank { qrUrlByKey[effectiveKey].orEmpty() }
+            if (dto.status == QrLoginStatus.CONFIRMED || dto.status == QrLoginStatus.EXPIRED) {
+                qrUrlByKey.remove(effectiveKey)
+            }
             QrLoginState(
                 status = dto.status,
-                qrKey = dto.qrKey,
+                qrKey = effectiveKey,
+                qrUrl = preservedUrl,
                 message = dto.message,
                 user = dto.user,
             )
         },
-        fallbackCall = { fallback.pollQrLogin(qrKey) },
+        fallbackCall = {
+            val polled = fallback.pollQrLogin(qrKey)
+            polled.copy(
+                qrKey = polled.qrKey.ifBlank { qrKey },
+                qrUrl = polled.qrUrl.ifBlank { qrUrlByKey[qrKey].orEmpty() },
+            )
+        },
     )
 
     override suspend fun loginWithCookie(
@@ -405,6 +431,7 @@ class UniffiCoreGateway(
     private data class FfiQrPollDto(
         val status: QrLoginStatus = QrLoginStatus.PENDING,
         val qrKey: String = "",
+        val qrUrl: String = "",
         val message: String = "",
         val user: BiliUserInfo? = null,
         val sessdata: String? = null,

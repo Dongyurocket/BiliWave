@@ -11,6 +11,7 @@ import com.biliwave.android.core.FavFolderItem
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.QrLoginState
+import com.biliwave.android.core.QrLoginStatus
 import com.biliwave.android.core.ResolvedBiliCandidate
 import com.biliwave.android.core.SettingsPatch
 import com.biliwave.android.core.SettingsViewData
@@ -23,10 +24,13 @@ import com.biliwave.android.playback.PlaybackUiState
 import com.biliwave.android.playback.StreamHeaderRegistry
 import com.biliwave.android.security.AndroidKeystoreCredentialStore
 import java.io.File
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class MainTab(val labelZh: String) {
@@ -85,6 +89,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(BiliWaveUiState(backendName = gateway.backendName))
     val uiState: StateFlow<BiliWaveUiState> = _uiState.asStateFlow()
     val playbackState: StateFlow<PlaybackUiState> = playbackController.state
+
+    private var qrPollJob: Job? = null
 
     init {
         playbackController.connect()
@@ -476,10 +482,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startQrLogin() {
+        stopQrAutoPolling()
         viewModelScope.launch {
             runCatching { gateway.createQrLogin() }
                 .onSuccess { state ->
                     _uiState.update { it.copy(showQrDialog = true, qrLoginState = state) }
+                    startQrAutoPolling()
                 }
                 .onFailure { err ->
                     postMessage("创建二维码失败：${err.message}")
@@ -487,17 +495,77 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun retryQrLogin() {
+        startQrLogin()
+    }
+
     fun pollQrLogin() {
-        val key = _uiState.value.qrLoginState?.qrKey ?: return
+        val current = _uiState.value.qrLoginState ?: return
+        if (current.qrKey.isBlank()) return
         viewModelScope.launch {
-            runCatching { gateway.pollQrLogin(key) }
-                .onSuccess { state ->
-                    _uiState.update { it.copy(qrLoginState = state) }
-                }
+            pollQrOnce(current.qrKey)
         }
     }
 
+    private fun startQrAutoPolling() {
+        stopQrAutoPolling()
+        qrPollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(QR_POLL_INTERVAL_MS)
+                val ui = _uiState.value
+                val qr = ui.qrLoginState
+                if (!ui.showQrDialog || qr == null || !qr.isPollingActive || qr.qrKey.isBlank()) {
+                    break
+                }
+                pollQrOnce(qr.qrKey)
+            }
+        }
+    }
+
+    private suspend fun pollQrOnce(qrKey: String) {
+        runCatching { gateway.pollQrLogin(qrKey) }
+            .onSuccess { polled ->
+                var mergedState: QrLoginState? = null
+                _uiState.update { ui ->
+                    val current = ui.qrLoginState
+                    if (current == null || (current.qrKey.isNotBlank() && current.qrKey != qrKey)) {
+                        ui
+                    } else {
+                        val merged = current.mergePollResult(polled)
+                        mergedState = merged
+                        ui.copy(qrLoginState = merged)
+                    }
+                }
+                val resolved = mergedState ?: return@onSuccess
+                when (resolved.status) {
+                    QrLoginStatus.CONFIRMED -> {
+                        stopQrAutoPolling()
+                        _uiState.update { it.copy(showQrDialog = false) }
+                        refreshAll()
+                        postMessage("B 站扫码登录成功")
+                    }
+                    QrLoginStatus.EXPIRED, QrLoginStatus.ERROR -> {
+                        stopQrAutoPolling()
+                    }
+                    else -> Unit
+                }
+            }
+            .onFailure { err ->
+                // Transient network hiccup during auto-poll should not wipe qrUrl.
+                _uiState.update { ui ->
+                    val current = ui.qrLoginState ?: return@update ui
+                    ui.copy(qrLoginState = current.copy(message = "网络波动，将继续自动检测：${err.message ?: ""}"))
+                }
+            }
+    }
+
+    private fun stopQrAutoPolling() {
+        qrPollJob?.cancel()
+        qrPollJob = null
+    }
+
     fun closeQrDialog() {
+        stopQrAutoPolling()
         _uiState.update { it.copy(showQrDialog = false) }
     }
 
@@ -568,7 +636,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        stopQrAutoPolling()
         playbackController.release()
         super.onCleared()
+    }
+
+    companion object {
+        private const val QR_POLL_INTERVAL_MS = 2_000L
     }
 }
