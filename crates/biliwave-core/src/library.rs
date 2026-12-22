@@ -4,12 +4,13 @@
 //! `handle_patch_track`、`smart_clean_meta`、`handle_clean_names`、`handle_delete_track`、
 //! 歌单 CRUD 与 `handle_settings_patch` 的行为。持久化统一使用同目录临时文件加原子替换。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,7 @@ use uuid::Uuid;
 use crate::bilibili::ChapterTimeline;
 use crate::cache::{CacheManager, CacheStats};
 use crate::error::CoreError;
-use crate::util::python_round_to;
+use crate::util::{python_round_to, write_file_atomic};
 
 /// 默认优先 UP 列表：VV音乐局、JLRS-jayfm。
 pub fn default_priority_ups() -> Vec<PriorityUp> {
@@ -347,6 +348,14 @@ impl Default for Track {
 }
 
 impl Track {
+    /// 曲目实际音频缓存键：若设置了非空 `cacheKey`（拆章合集共享）则使用它，否则回退 `id`。
+    pub fn effective_cache_key(&self) -> &str {
+        self.cache_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .unwrap_or(&self.id)
+    }
+
     /// 曲目封面代理地址；无封面时为空字符串。
     pub fn cover_proxy(&self) -> String {
         if self.cover.is_empty() {
@@ -658,38 +667,89 @@ impl<T: PatchSource + ?Sized> PatchSource for &T {
 ///
 /// 本结构不内置互斥锁；写操作以 `&mut self` 串行化，调用方在多线程服务场景下
 /// 应使用 `Mutex`/`RwLock` 包裹实例，避免并发保存互相覆盖。
-#[derive(Debug, Clone)]
 pub struct LibraryStore {
     library_file: PathBuf,
     document: LibraryDocument,
+    dirty: AtomicBool,
+    degraded_from_corrupt: AtomicBool,
+    corrupt_backup_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for LibraryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LibraryStore")
+            .field("library_file", &self.library_file)
+            .field("document", &self.document)
+            .field("dirty", &self.is_dirty())
+            .field("degraded_from_corrupt", &self.is_degraded_from_corrupt())
+            .field("corrupt_backup_path", &self.corrupt_backup_path)
+            .finish()
+    }
+}
+
+impl Clone for LibraryStore {
+    fn clone(&self) -> Self {
+        Self {
+            library_file: self.library_file.clone(),
+            document: self.document.clone(),
+            dirty: AtomicBool::new(self.is_dirty()),
+            degraded_from_corrupt: AtomicBool::new(self.is_degraded_from_corrupt()),
+            corrupt_backup_path: self.corrupt_backup_path.clone(),
+        }
+    }
 }
 
 impl LibraryStore {
     /// 加载 `library.json`；文件不存在时创建默认文档并原子落盘。
     ///
-    /// 文件存在但 JSON 损坏时安全回退默认文档（不覆盖原文件，直到显式保存），
-    /// 避免启动崩溃；需要严格报错时使用 [`LibraryStore::load_strict`]。
+    /// 文件存在但 JSON 损坏或遇非 `NotFound` I/O 错误时：
+    /// 1. 将损坏原文件备份为同目录 `library.json.corrupt.<timestamp>`（不覆盖原文件）；
+    /// 2. 标记 `degraded_from_corrupt = true` 且 `dirty = false`；
+    /// 3. 安全回退默认文档，退出时配合 [`LibraryStore::save_if_dirty`] 避免空库覆写原文件。
+    ///
+    /// 需要严格报错时使用 [`LibraryStore::load_strict`]。
     pub fn load_or_init(library_file: PathBuf) -> Result<Self, CoreError> {
         match fs::read_to_string(&library_file) {
-            Ok(text) => {
-                let document = parse_library_json(&text).unwrap_or_default();
-                Ok(Self {
+            Ok(text) => match parse_library_json(&text) {
+                Ok(document) => Ok(Self {
                     library_file,
                     document,
-                })
-            }
+                    dirty: AtomicBool::new(false),
+                    degraded_from_corrupt: AtomicBool::new(false),
+                    corrupt_backup_path: None,
+                }),
+                Err(_) => {
+                    let backup = backup_corrupt_library_file(&library_file);
+                    Ok(Self {
+                        library_file,
+                        document: LibraryDocument::default(),
+                        dirty: AtomicBool::new(false),
+                        degraded_from_corrupt: AtomicBool::new(true),
+                        corrupt_backup_path: backup,
+                    })
+                }
+            },
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let document = LibraryDocument::default();
                 write_document_atomic(&library_file, &document)?;
                 Ok(Self {
                     library_file,
                     document,
+                    dirty: AtomicBool::new(false),
+                    degraded_from_corrupt: AtomicBool::new(false),
+                    corrupt_backup_path: None,
                 })
             }
-            Err(_) => Ok(Self {
-                library_file,
-                document: LibraryDocument::default(),
-            }),
+            Err(_) => {
+                let backup = backup_corrupt_library_file(&library_file);
+                Ok(Self {
+                    library_file,
+                    document: LibraryDocument::default(),
+                    dirty: AtomicBool::new(false),
+                    degraded_from_corrupt: AtomicBool::new(true),
+                    corrupt_backup_path: backup,
+                })
+            }
         }
     }
 
@@ -701,6 +761,9 @@ impl LibraryStore {
                 Ok(Self {
                     library_file,
                     document,
+                    dirty: AtomicBool::new(false),
+                    degraded_from_corrupt: AtomicBool::new(false),
+                    corrupt_backup_path: None,
                 })
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -709,6 +772,9 @@ impl LibraryStore {
                 Ok(Self {
                     library_file,
                     document,
+                    dirty: AtomicBool::new(false),
+                    degraded_from_corrupt: AtomicBool::new(false),
+                    corrupt_backup_path: None,
                 })
             }
             Err(err) => Err(CoreError::io(&library_file, err)),
@@ -720,6 +786,9 @@ impl LibraryStore {
         Self {
             library_file,
             document,
+            dirty: AtomicBool::new(false),
+            degraded_from_corrupt: AtomicBool::new(false),
+            corrupt_backup_path: None,
         }
     }
 
@@ -728,14 +797,53 @@ impl LibraryStore {
         &self.library_file
     }
 
+    /// 内存文档是否包含尚未落盘的写变更。
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    /// 显式将文档标记为脏态（供调用方在自定义修改后配合 `save_if_dirty` 使用）。
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// 本实例是否因 `library.json` 损坏或读取失败而降级为空库启动。
+    pub fn is_degraded_from_corrupt(&self) -> bool {
+        self.degraded_from_corrupt.load(Ordering::Acquire)
+    }
+
+    /// 若加载时因损坏触发了自动备份，返回生成的 `library.json.corrupt.<timestamp>` 路径。
+    pub fn corrupt_backup_path(&self) -> Option<&Path> {
+        self.corrupt_backup_path.as_deref()
+    }
+
     /// 当前文档引用。
     pub fn document(&self) -> &LibraryDocument {
         &self.document
     }
 
-    /// 当前文档可变引用（修改后需调用 [`LibraryStore::save`] 持久化）。
+    /// 当前文档可变引用（自动置脏；修改后可调用 [`LibraryStore::save`] 或 [`LibraryStore::save_if_dirty`] 持久化）。
     pub fn document_mut(&mut self) -> &mut LibraryDocument {
+        self.mark_dirty();
         &mut self.document
+    }
+
+    /// 收集当前曲库中所有曲目正在使用的音频缓存键（`id` 与非空 `cacheKey`）。
+    ///
+    /// 供删除曲目时传入 [`CacheManager::cleanup_track_files_with_refcheck`] 保护拆章共享缓存。
+    pub fn active_cache_keys(&self) -> HashSet<String> {
+        let mut keys = HashSet::with_capacity(self.document.tracks.len() * 2);
+        for track in &self.document.tracks {
+            if !track.id.is_empty() {
+                keys.insert(track.id.clone());
+            }
+            if let Some(cache_key) = track.cache_key.as_deref() {
+                if !cache_key.is_empty() {
+                    keys.insert(cache_key.to_string());
+                }
+            }
+        }
+        keys
     }
 
     /// 曲目列表。
@@ -798,9 +906,26 @@ impl LibraryStore {
             .collect()
     }
 
-    /// 原子保存当前文档到 `library.json`（同目录临时文件加替换，不残留 `.tmp`）。
+    /// 置脏并原子保存当前文档到 `library.json`（同目录唯一临时文件加原子替换，不残留 `.tmp`）。
+    ///
+    /// 写入成功后清除脏标记与降级标记；若写入失败则保留脏标记以便后续重试。
     pub fn save(&self) -> Result<(), CoreError> {
-        write_document_atomic(&self.library_file, &self.document)
+        self.dirty.store(true, Ordering::Release);
+        write_document_atomic(&self.library_file, &self.document)?;
+        self.dirty.store(false, Ordering::Release);
+        self.degraded_from_corrupt.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// 仅当内存文档存在未落盘写变更（`is_dirty() == true`）时才原子落盘。
+    ///
+    /// 返回 `Ok(true)` 表示执行了落盘，`Ok(false)` 表示未脏而跳过写盘（如损坏降级后直接退出）。
+    pub fn save_if_dirty(&self) -> Result<bool, CoreError> {
+        if !self.is_dirty() {
+            return Ok(false);
+        }
+        self.save()?;
+        Ok(true)
     }
 
     /// 导入曲目。
@@ -968,13 +1093,20 @@ impl LibraryStore {
         }
         self.save()?;
 
-        // 与基线一致：仅本地来源曲目才删除 local_path 指向的文件。
+        // 与基线一致：仅本地来源曲目才删除 local_path 指向的文件；
+        // 按剩余曲目引用计数保护拆章共享 cacheKey（C-P0-4）。
         let local_path = if track.source == "local" {
             track.local_path.as_deref()
         } else {
             None
         };
-        cache.cleanup_track_files(&track.id, track.cache_key.as_deref(), local_path);
+        let active_cache_keys = self.active_cache_keys();
+        cache.cleanup_track_files_with_refcheck(
+            &track.id,
+            track.cache_key.as_deref(),
+            local_path,
+            &active_cache_keys,
+        );
         Ok(cache.compute_cache_stats())
     }
 
@@ -1273,45 +1405,45 @@ pub fn parse_library_json(text: &str) -> Result<LibraryDocument, CoreError> {
         .map_err(|err| CoreError::parse(format!("library.json 解析失败：{err}")))
 }
 
-/// 原子写入文档：先写同目录 `.tmp`，再替换目标文件，失败时清理临时文件。
+/// 原子写入文档：先写同目录唯一临时文件并 `sync_all`，再原子替换目标文件。
 fn write_document_atomic(path: &Path, document: &LibraryDocument) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| CoreError::io(parent, err))?;
-        }
-    }
     let payload = serde_json::to_string_pretty(document)
         .map_err(|err| CoreError::parse(format!("library.json 序列化失败：{err}")))?;
-    let tmp_path = path.with_extension("tmp");
+    write_file_atomic(path, payload.as_bytes())
+}
 
-    let write_result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(payload.as_bytes())?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CoreError::io(&tmp_path, err));
+/// 将损坏的 `library.json` 非破坏性复制备份为 `library.json.corrupt.<timestamp>`。
+fn backup_corrupt_library_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
     }
-
-    if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        // Windows 兼容：若目标已存在导致替换失败，移除目标后重试一次。
-        let retry_result = if path.exists() {
-            match fs::remove_file(path) {
-                Ok(()) => fs::rename(&tmp_path, path),
-                Err(remove_err) => Err(remove_err),
-            }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("library.json");
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let parent = path.parent();
+    for attempt in 0u32..16 {
+        let backup_name = if attempt == 0 {
+            format!("{file_name}.corrupt.{ts_ms}")
         } else {
-            Err(rename_err)
+            format!("{file_name}.corrupt.{ts_ms}.{attempt}")
         };
-        if let Err(final_err) = retry_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(CoreError::io(path, final_err));
+        let candidate = match parent {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(backup_name),
+            _ => PathBuf::from(backup_name),
+        };
+        if !candidate.exists() {
+            if fs::copy(path, &candidate).is_ok() {
+                return Some(candidate);
+            }
+            return None;
         }
     }
-    Ok(())
+    None
 }
 
 fn now_unix_seconds() -> i64 {
@@ -2829,5 +2961,106 @@ mod tests {
         ));
         // 使用并让 tmp 参与生命周期，避免未使用告警。
         assert!(tmp.path().exists());
+    }
+
+    #[test]
+    fn corrupt_library_creates_backup_stays_clean_and_save_if_dirty_does_not_overwrite() {
+        let tmp = TempDir::new("library-corrupt-backup");
+        let paths = tmp.app_paths();
+        paths.ensure_directories().unwrap();
+        let corrupt_content = "{broken json with user tracks";
+        fs::write(&paths.library_file, corrupt_content).unwrap();
+
+        let mut store = LibraryStore::load_or_init(paths.library_file.clone()).unwrap();
+        assert!(store.is_degraded_from_corrupt());
+        assert!(!store.is_dirty());
+        let backup = store
+            .corrupt_backup_path()
+            .expect("损坏加载必须生成 .corrupt.* 备份")
+            .to_path_buf();
+        let backup_name = backup.file_name().unwrap().to_str().unwrap();
+        assert!(
+            backup_name.starts_with("library.json.corrupt."),
+            "备份文件名格式不符合预期：{backup_name}"
+        );
+        assert_eq!(fs::read_to_string(&backup).unwrap(), corrupt_content);
+
+        // 未发生任何写修改时，save_if_dirty() 不得落盘，原损坏文件完好无损。
+        assert!(!store.save_if_dirty().unwrap());
+        assert_eq!(
+            fs::read_to_string(&paths.library_file).unwrap(),
+            corrupt_content
+        );
+
+        // 非 UTF-8 损坏文件（触发非 NotFound I/O InvalidData 错误）同样触发备份且不覆盖原文件。
+        let bad_utf8_file = paths.data_dir.join("bad_utf8_library.json");
+        let bad_bytes = vec![0xFFu8, 0xFE, 0x00, 0x80];
+        fs::write(&bad_utf8_file, &bad_bytes).unwrap();
+        let bad_store = LibraryStore::load_or_init(bad_utf8_file.clone()).unwrap();
+        assert!(bad_store.is_degraded_from_corrupt());
+        assert!(!bad_store.is_dirty());
+        let utf8_backup = bad_store.corrupt_backup_path().expect("应备份非 UTF-8 损坏文件");
+        assert_eq!(fs::read(utf8_backup).unwrap(), bad_bytes);
+        assert!(!bad_store.save_if_dirty().unwrap());
+        assert_eq!(fs::read(&bad_utf8_file).unwrap(), bad_bytes);
+
+        // 显式通过 document_mut 修改后置脏，save_if_dirty() 落盘并清脏。
+        store.document_mut().tracks.push(sample_track("tr_after_fix"));
+        assert!(store.is_dirty());
+        assert!(store.save_if_dirty().unwrap());
+        assert!(!store.is_dirty());
+        assert!(!store.is_degraded_from_corrupt());
+        // 二次调用 save_if_dirty() 不再重复写盘。
+        assert!(!store.save_if_dirty().unwrap());
+        let disk = read_json(&paths.library_file);
+        assert_eq!(disk["tracks"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_track_preserves_shared_chapter_cache_until_last_track_deleted() {
+        let (_tmp, _paths, cache, mut store) = new_store("library-chapter-delete-cache");
+        let original = sample_track("tr_album_mix");
+        store.document_mut().tracks.push(original);
+        store.save().unwrap();
+
+        let timeline = ChapterTimeline {
+            cid: 555,
+            total_duration: 300,
+            chapters: vec![
+                Chapter {
+                    start: 0.0,
+                    end: 150.0,
+                    title: "第一章".to_string(),
+                },
+                Chapter {
+                    start: 150.0,
+                    end: 300.0,
+                    title: "第二章".to_string(),
+                },
+            ],
+        };
+        let split = store
+            .split_track_into_chapters("tr_album_mix", &timeline)
+            .unwrap();
+        let ch1_id = split.tracks[0].id.clone();
+        let ch2_id = split.tracks[1].id.clone();
+        assert_eq!(split.tracks[0].effective_cache_key(), "tr_album_mix");
+
+        // 写入共享音频缓存（按原曲 id / cacheKey 命名）。
+        let shared_audio = cache.audio_dir().join("tr_album_mix.m4a");
+        write_bytes(&shared_audio, 8192);
+
+        // 删第 1 章：仍有原曲与第 2 章引用，共享音频缓存必须保留。
+        store.delete_track(&ch1_id, &cache).unwrap();
+        assert!(shared_audio.exists(), "删单章不得破坏兄弟章节的共享缓存");
+
+        // 删原曲：仍有第 2 章通过 cacheKey 引用，共享音频缓存仍必须保留。
+        store.delete_track("tr_album_mix", &cache).unwrap();
+        assert!(shared_audio.exists(), "删原曲后仍有章节引用，共享缓存必须保留");
+
+        // 删最后 1 章：无任何引用，共享音频缓存彻底清理。
+        let stats = store.delete_track(&ch2_id, &cache).unwrap();
+        assert!(!shared_audio.exists(), "删除最后一章后应清理共享缓存");
+        assert_eq!(stats.cached_count, 0);
     }
 }

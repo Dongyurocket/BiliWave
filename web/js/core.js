@@ -1,0 +1,216 @@
+/* SPDX-License-Identifier: MIT */
+/* BiliWave Core Frontend Utilities, Desktop Bridge & API Client (Zero-Build) */
+
+(function initBiliWaveCore(global) {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  function fmtTime(sec) {
+    if (!isFinite(sec) || sec < 0) return "0:00";
+    const s = Math.floor(sec);
+    return `${Math.floor(s / 60)}:${(s % 60).toString().padStart(2, "0")}`;
+  }
+
+  function fmtBytes(bytes) {
+    if (!bytes) return "0 MB";
+    const mb = bytes / (1024 * 1024);
+    if (mb < 1) return `${(bytes / 1024).toFixed(0)} KB`;
+    return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
+  }
+
+  function fmtViews(n) {
+    if (!n) return "";
+    if (n >= 10000) return `${(n / 10000).toFixed(1)}万播放`;
+    return `${n}播放`;
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function looksLikeVideoInput(text) {
+    return /(BV1[0-9A-Za-z]{9}|b23\.tv\/|bilibili\.com\/video\/|youtu\.be\/|youtube\.com\/watch)/i.test(text);
+  }
+
+  function debounce(fn, delayMs) {
+    let timer = null;
+    return function debounced(...args) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn.apply(this, args);
+      }, delayMs);
+    };
+  }
+
+  function showToast(msg) {
+    const stack = $("toastStack");
+    if (!stack || !msg) return;
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity 0.25s ease";
+      setTimeout(() => el.remove(), 260);
+    }, 2400);
+  }
+
+  function getDesktopBridge() {
+    const cfg = global.__BILIWAVE_DESKTOP__;
+    return cfg && cfg.isDesktop && cfg.serverUrl ? cfg : null;
+  }
+
+  function getTauriInvoke() {
+    if (global.__TAURI__?.core?.invoke) return global.__TAURI__.core.invoke;
+    if (global.__TAURI_INTERNALS__?.invoke) return global.__TAURI_INTERNALS__.invoke;
+    return null;
+  }
+
+  function apiUrl(path) {
+    const bridge = getDesktopBridge();
+    if (!bridge || !path || /^https?:\/\//i.test(path)) return path;
+    return bridge.serverUrl.replace(/\/+$/, "") + path;
+  }
+
+  function mediaUrl(path) {
+    if (!path) return "";
+    const bridge = getDesktopBridge();
+    if (!bridge) return path;
+    const full = apiUrl(path);
+    if (!bridge.token || !path.startsWith("/api/")) return full;
+    const sep = full.includes("?") ? "&" : "?";
+    return `${full}${sep}token=${encodeURIComponent(bridge.token)}`;
+  }
+
+  async function api(path, opts = {}) {
+    const bridge = getDesktopBridge();
+    const reqOpts = { ...opts };
+    if (bridge && bridge.token) {
+      const headers = new Headers(opts.headers || {});
+      headers.set(bridge.tokenHeader || "X-BiliWave-Token", bridge.token);
+      reqOpts.headers = headers;
+    }
+    const res = await fetch(apiUrl(path), reqOpts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+    return data;
+  }
+
+  async function fetchBackendHealth() {
+    const data = await api("/api/health");
+    const rawCaps = data && typeof data.capabilities === "object" && data.capabilities !== null
+      ? data.capabilities
+      : null;
+    return {
+      ok: !!data?.ok,
+      appVersion: data?.appVersion || data?.version || "",
+      capabilities: {
+        // v1 server.py does not expose `capabilities`; default whisperTranscribe to true only when omitted.
+        whisperTranscribe: rawCaps ? rawCaps.whisperTranscribe !== false : true,
+        ytDlpConfigured: rawCaps ? !!rawCaps.ytDlpConfigured : false,
+      },
+    };
+  }
+
+  async function openInUserBrowser(url) {
+    if (!url) return;
+    const tauriOpener = global.__TAURI__?.opener?.openUrl;
+    if (typeof tauriOpener === "function") {
+      try {
+        await tauriOpener(url);
+        return;
+      } catch (_) {
+        // Fallback to local server external opener when plugin call fails.
+      }
+    }
+    try {
+      await api("/api/open_external", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+    } catch (_) {
+      global.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  let lastTrayKey = "";
+  function syncDesktopTrayPlayback(title, artist, isPlaying) {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    const safeTitle = String(title || "");
+    const safeArtist = String(artist || "");
+    const playing = !!isPlaying;
+    const key = `${safeTitle}\u0000${safeArtist}\u0000${playing ? 1 : 0}`;
+    if (key === lastTrayKey) return;
+    lastTrayKey = key;
+    invoke("update_tray_playback", {
+      title: safeTitle,
+      artist: safeArtist,
+      isPlaying: playing,
+    }).catch(() => {});
+  }
+
+  function prefersReducedMotion() {
+    return !!(global.matchMedia && global.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  /**
+   * Prevents duplicate submission on async buttons by disabling the control and
+   * showing a temporary busy label while the operation is in flight.
+   */
+  async function withBusy(btn, busyLabel, fn) {
+    if (!btn) return fn();
+    if (btn.dataset.busy === "1") return undefined;
+    btn.dataset.busy = "1";
+    const prevDisabled = btn.disabled;
+    const hasSvg = !!btn.querySelector("svg");
+    const labelSpan = hasSvg ? btn.querySelector("span") : null;
+    const prevText = labelSpan ? labelSpan.textContent : btn.textContent;
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    if (busyLabel) {
+      if (labelSpan) labelSpan.textContent = busyLabel;
+      else if (!hasSvg) btn.textContent = busyLabel;
+    }
+    try {
+      return await fn();
+    } finally {
+      delete btn.dataset.busy;
+      btn.disabled = prevDisabled;
+      btn.classList.remove("is-busy");
+      if (busyLabel) {
+        if (labelSpan) labelSpan.textContent = prevText;
+        else if (!hasSvg) btn.textContent = prevText;
+      }
+    }
+  }
+
+  global.BiliWaveCore = Object.freeze({
+    $,
+    fmtTime,
+    fmtBytes,
+    fmtViews,
+    escapeHtml,
+    looksLikeVideoInput,
+    debounce,
+    showToast,
+    prefersReducedMotion,
+    getDesktopBridge,
+    getTauriInvoke,
+    apiUrl,
+    mediaUrl,
+    api,
+    fetchBackendHealth,
+    openInUserBrowser,
+    syncDesktopTrayPlayback,
+    withBusy,
+  });
+})(window);

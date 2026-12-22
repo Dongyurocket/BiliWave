@@ -223,6 +223,10 @@ data class LyricSearchResult(
     val album: String = "",
     val source: String = "netease",
     val rawLrc: String = "",
+    val preview: String = "",
+    val lineCount: Int = 0,
+    val hasTrans: Boolean = false,
+    val lines: List<LyricLineItem> = emptyList(),
 )
 
 /**
@@ -232,12 +236,18 @@ data class LyricSearchResult(
 data class ResolvedStream(
     val trackId: String,
     val url: String,
+    val backupUrls: List<String> = emptyList(),
     val mimeType: String = "audio/mp4",
     val qualityLabel: String = "标准音质",
     val isLocalFile: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
     val expiresAtEpochSec: Long = 0L,
-)
+) {
+    fun isExpired(nowEpochSec: Long = System.currentTimeMillis() / 1000L, safetyMarginSec: Long = 120L): Boolean {
+        if (isLocalFile || expiresAtEpochSec <= 0L) return false
+        return nowEpochSec + safetyMarginSec >= expiresAtEpochSec
+    }
+}
 
 /**
  * Resolved Bilibili video/audio candidate returned before importing to library.

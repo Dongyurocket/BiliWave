@@ -41,10 +41,11 @@ interface BiliWaveCoreGateway {
     suspend fun clearCache(): CacheStatsData
 
     // Playback Stream & Lyrics
-    suspend fun resolveAudioStream(trackId: String): ResolvedStream
-    suspend fun getLyrics(trackId: String): LyricDocument
+    suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean = false): ResolvedStream
+    suspend fun getLyrics(trackId: String, refresh: Boolean = false): LyricDocument
     suspend fun searchLyrics(trackId: String, query: String): List<LyricSearchResult>
     suspend fun saveLyrics(trackId: String, rawLrc: String, offsetSec: Double = 0.0): LyricDocument
+    suspend fun deleteLyrics(trackId: String)
 
     // Bilibili Authentication
     suspend fun createQrLogin(): QrLoginState
@@ -56,11 +57,11 @@ interface BiliWaveCoreGateway {
     ): SettingsViewData
     suspend fun logout(): SettingsViewData
 
-    // Discover, Search & Favorites
-    suspend fun getDiscoverFeed(category: String = "recommend"): List<DiscoverItem>
-    suspend fun searchBilibili(keyword: String): List<DiscoverItem>
+    // Discover, Search & Favorites (with pagination)
+    suspend fun getDiscoverFeed(category: String = "recommend", page: Int = 1): List<DiscoverItem>
+    suspend fun searchBilibili(keyword: String, page: Int = 1): List<DiscoverItem>
     suspend fun getFavoriteFolders(): List<FavFolderItem>
-    suspend fun getFavoriteItems(folderId: Long): List<DiscoverItem>
+    suspend fun getFavoriteItems(folderId: Long, page: Int = 1): List<DiscoverItem>
 
     // Cross-platform sanitized library.json v1 export/import (ADR-002 & ADR-003)
     suspend fun exportSanitizedLibraryJson(): String

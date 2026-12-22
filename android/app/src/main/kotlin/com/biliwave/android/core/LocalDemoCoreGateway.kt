@@ -2,8 +2,14 @@ package com.biliwave.android.core
 
 import com.biliwave.android.playback.BiliHeaderConstants
 import com.biliwave.android.security.CredentialStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.UUID
 
@@ -12,7 +18,7 @@ import java.util.UUID
  *
  * Persists state atomically (`.tmp` + rename) inside `dataDir/library.json` without writing
  * sensitive Bilibili cookies to disk (delegated to [CredentialStore]). Used as a clean runtime
- * fallback before `crates/biliwave-ffi` lands and as a deterministic test double.
+ * fallback and as a deterministic JVM test double.
  */
 class LocalDemoCoreGateway(
     private val credentialStore: CredentialStore,
@@ -41,9 +47,11 @@ class LocalDemoCoreGateway(
         initialized = true
     }
 
-    override suspend fun loadLibrary(): LibrarySnapshot = mutex.withLock {
-        ensureInitialized()
-        snapshotUnlocked()
+    override suspend fun loadLibrary(): LibrarySnapshot = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            snapshotUnlocked()
+        }
     }
 
     override suspend fun resolveBilibiliUrl(input: String): List<ResolvedBiliCandidate> = mutex.withLock {
@@ -69,249 +77,285 @@ class LocalDemoCoreGateway(
         items: List<TrackImportInput>,
         playlistId: String?,
         newPlaylistName: String?,
-    ): List<TrackItem> = mutex.withLock {
-        ensureInitialized()
-        require(items.isNotEmpty()) { "导入曲目列表不能为空" }
+    ): List<TrackItem> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            require(items.isNotEmpty()) { "导入曲目列表不能为空" }
 
-        val mutableTracks = document.tracks.toMutableList()
-        val mutablePlaylists = document.playlists.toMutableList()
-        val addedOrReused = mutableListOf<TrackItem>()
-        val nowSec = System.currentTimeMillis() / 1000L
+            val mutableTracks = document.tracks.toMutableList()
+            val mutablePlaylists = document.playlists.toMutableList()
+            val addedOrReused = mutableListOf<TrackItem>()
+            val nowSec = System.currentTimeMillis() / 1000L
 
-        for (item in items) {
-            val existing = if (item.source == "bilibili" && item.bvid.isNotBlank()) {
-                mutableTracks.firstOrNull {
-                    it.source == "bilibili" && it.bvid == item.bvid && it.cid == item.cid && it.isChapter != true
+            for (item in items) {
+                val existing = if (item.source == "bilibili" && item.bvid.isNotBlank()) {
+                    mutableTracks.firstOrNull {
+                        it.source == "bilibili" && it.bvid == item.bvid && it.cid == item.cid && it.isChapter != true
+                    }
+                } else {
+                    null
                 }
-            } else {
-                null
+                if (existing != null) {
+                    addedOrReused += existing
+                } else {
+                    val created = TrackItem(
+                        id = "tr_${randomHex(10)}",
+                        source = item.source.ifBlank { "bilibili" },
+                        bvid = item.bvid,
+                        cid = item.cid,
+                        page = item.page.coerceAtLeast(1),
+                        title = item.title.ifBlank { "Untitled" },
+                        artist = item.artist.ifBlank { "Unknown" },
+                        album = item.album,
+                        cover = item.cover,
+                        duration = item.duration.coerceAtLeast(0L),
+                        sourceUrl = item.sourceUrl,
+                        addedAt = nowSec,
+                        localPath = item.localPath,
+                        quality = if (item.source == "local") "本地音频" else if (document.settings.enableHiRes) "Hi-Res" else "高品 192K",
+                    )
+                    mutableTracks.add(0, created)
+                    addedOrReused += created
+                }
             }
-            if (existing != null) {
-                addedOrReused += existing
-            } else {
-                val created = TrackItem(
-                    id = "tr_${randomHex(10)}",
-                    source = item.source.ifBlank { "bilibili" },
-                    bvid = item.bvid,
-                    cid = item.cid,
-                    page = item.page.coerceAtLeast(1),
-                    title = item.title.ifBlank { "Untitled" },
-                    artist = item.artist.ifBlank { "Unknown" },
-                    album = item.album,
-                    cover = item.cover,
-                    duration = item.duration.coerceAtLeast(0L),
-                    sourceUrl = item.sourceUrl,
-                    addedAt = nowSec,
-                    localPath = item.localPath,
-                    quality = if (document.settings.enableHiRes) "Hi-Res" else "高品 192K",
-                )
-                mutableTracks.add(0, created)
-                addedOrReused += created
-            }
-        }
 
-        val targetPlaylistId = when {
-            !newPlaylistName.isNullOrBlank() -> {
-                val pl = PlaylistItem(
-                    id = "pl_${randomHex(10)}",
-                    name = newPlaylistName.trim(),
-                    trackIds = addedOrReused.map { it.id }.distinct(),
-                    createdAt = nowSec,
-                )
-                mutablePlaylists.add(0, pl)
-                pl.id
+            val targetPlaylistId = when {
+                !newPlaylistName.isNullOrBlank() -> {
+                    val pl = PlaylistItem(
+                        id = "pl_${randomHex(10)}",
+                        name = newPlaylistName.trim(),
+                        trackIds = addedOrReused.map { it.id }.distinct(),
+                        createdAt = nowSec,
+                    )
+                    mutablePlaylists.add(0, pl)
+                    pl.id
+                }
+                !playlistId.isNullOrBlank() -> playlistId
+                else -> null
             }
-            !playlistId.isNullOrBlank() -> playlistId
-            else -> null
-        }
 
-        if (targetPlaylistId != null && newPlaylistName.isNullOrBlank()) {
-            val idx = mutablePlaylists.indexOfFirst { it.id == targetPlaylistId }
-            if (idx >= 0) {
-                val current = mutablePlaylists[idx]
-                val merged = (current.trackIds + addedOrReused.map { it.id }).distinct()
-                mutablePlaylists[idx] = current.copy(trackIds = merged)
+            if (targetPlaylistId != null && newPlaylistName.isNullOrBlank()) {
+                val idx = mutablePlaylists.indexOfFirst { it.id == targetPlaylistId }
+                if (idx >= 0) {
+                    val current = mutablePlaylists[idx]
+                    val merged = (current.trackIds + addedOrReused.map { it.id }).distinct()
+                    mutablePlaylists[idx] = current.copy(trackIds = merged)
+                }
             }
-        }
 
-        document = document.copy(tracks = mutableTracks, playlists = mutablePlaylists)
-        saveDocumentAtomic()
-        addedOrReused
+            document = document.copy(tracks = mutableTracks, playlists = mutablePlaylists)
+            saveDocumentAtomic()
+            addedOrReused
+        }
     }
 
-    override suspend fun patchTrack(trackId: String, patch: TrackPatch): TrackItem = mutex.withLock {
-        ensureInitialized()
-        val idx = document.tracks.indexOfFirst { it.id == trackId }
-        require(idx >= 0) { "未找到曲目：$trackId" }
-        val current = document.tracks[idx]
-        val updated = current.copy(
-            title = patch.title ?: current.title,
-            artist = patch.artist ?: current.artist,
-            album = patch.album ?: current.album,
-            favorite = patch.favorite ?: current.favorite,
-            trimStart = patch.trimStart?.coerceAtLeast(0.0) ?: current.trimStart,
-            trimEnd = patch.trimEnd?.coerceAtLeast(0.0) ?: current.trimEnd,
-            lyricOffset = patch.lyricOffset ?: current.lyricOffset,
-            playCount = if (patch.incrementPlayCount) current.playCount + 1 else current.playCount,
-        )
-        val nextTracks = document.tracks.toMutableList().apply { set(idx, updated) }
-        document = document.copy(tracks = nextTracks)
-        saveDocumentAtomic()
-        updated
-    }
-
-    override suspend fun deleteTrack(trackId: String) = mutex.withLock {
-        ensureInitialized()
-        val nextTracks = document.tracks.filterNot { it.id == trackId }
-        val nextPlaylists = document.playlists.map { pl ->
-            pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
-        }
-        lyricsMap.remove(trackId)
-        document = document.copy(tracks = nextTracks, playlists = nextPlaylists)
-        saveDocumentAtomic()
-    }
-
-    override suspend fun cleanTrackNames(): Int = mutex.withLock {
-        ensureInitialized()
-        var cleanedCount = 0
-        val bracketNoise = Regex("""【[^】]*(?:Hi-?Res|无损|4K|MV|官方|纯享|现场|Live|音频)[^】]*】""", RegexOption.IGNORE_CASE)
-        val nextTracks = document.tracks.map { track ->
-            val cleaned = bracketNoise.replace(track.title, "").replace(Regex("""\s{2,}"""), " ").trim()
-            if (cleaned.isNotBlank() && cleaned != track.title) {
-                cleanedCount++
-                track.copy(title = cleaned)
-            } else {
-                track
-            }
-        }
-        if (cleanedCount > 0) {
+    override suspend fun patchTrack(trackId: String, patch: TrackPatch): TrackItem = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val idx = document.tracks.indexOfFirst { it.id == trackId }
+            require(idx >= 0) { "未找到曲目：$trackId" }
+            val current = document.tracks[idx]
+            val updated = current.copy(
+                title = patch.title ?: current.title,
+                artist = patch.artist ?: current.artist,
+                album = patch.album ?: current.album,
+                favorite = patch.favorite ?: current.favorite,
+                trimStart = patch.trimStart?.coerceAtLeast(0.0) ?: current.trimStart,
+                trimEnd = patch.trimEnd?.coerceAtLeast(0.0) ?: current.trimEnd,
+                lyricOffset = patch.lyricOffset ?: current.lyricOffset,
+                playCount = if (patch.incrementPlayCount) current.playCount + 1 else current.playCount,
+            )
+            val nextTracks = document.tracks.toMutableList().apply { set(idx, updated) }
             document = document.copy(tracks = nextTracks)
             saveDocumentAtomic()
+            updated
         }
-        cleanedCount
     }
 
-    override suspend fun createPlaylist(name: String, trackIds: List<String>): PlaylistItem = mutex.withLock {
-        ensureInitialized()
-        val cleanName = name.trim()
-        require(cleanName.isNotEmpty()) { "歌单名称不能为空" }
-        val created = PlaylistItem(
-            id = "pl_${randomHex(10)}",
-            name = cleanName,
-            trackIds = trackIds.distinct(),
-            createdAt = System.currentTimeMillis() / 1000L,
-        )
-        document = document.copy(playlists = listOf(created) + document.playlists)
-        saveDocumentAtomic()
-        created
+    override suspend fun deleteTrack(trackId: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val nextTracks = document.tracks.filterNot { it.id == trackId }
+            val nextPlaylists = document.playlists.map { pl ->
+                pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
+            }
+            lyricsMap.remove(trackId)
+            document = document.copy(tracks = nextTracks, playlists = nextPlaylists)
+            saveDocumentAtomic()
+        }
+    }
+
+    override suspend fun cleanTrackNames(): Int = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            var cleanedCount = 0
+            val bracketNoise = Regex("""【[^】]*(?:Hi-?Res|无损|4K|MV|官方|纯享|现场|Live|音频)[^】]*】""", RegexOption.IGNORE_CASE)
+            val nextTracks = document.tracks.map { track ->
+                val cleaned = bracketNoise.replace(track.title, "").replace(Regex("""\s{2,}"""), " ").trim()
+                if (cleaned.isNotBlank() && cleaned != track.title) {
+                    cleanedCount++
+                    track.copy(title = cleaned)
+                } else {
+                    track
+                }
+            }
+            if (cleanedCount > 0) {
+                document = document.copy(tracks = nextTracks)
+                saveDocumentAtomic()
+            }
+            cleanedCount
+        }
+    }
+
+    override suspend fun createPlaylist(name: String, trackIds: List<String>): PlaylistItem = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val cleanName = name.trim()
+            require(cleanName.isNotEmpty()) { "歌单名称不能为空" }
+            val created = PlaylistItem(
+                id = "pl_${randomHex(10)}",
+                name = cleanName,
+                trackIds = trackIds.distinct(),
+                createdAt = System.currentTimeMillis() / 1000L,
+            )
+            document = document.copy(playlists = listOf(created) + document.playlists)
+            saveDocumentAtomic()
+            created
+        }
     }
 
     override suspend fun updatePlaylist(
         playlistId: String,
         name: String?,
         trackIds: List<String>?,
-    ): PlaylistItem = mutex.withLock {
-        ensureInitialized()
-        val idx = document.playlists.indexOfFirst { it.id == playlistId }
-        require(idx >= 0) { "未找到歌单：$playlistId" }
-        val current = document.playlists[idx]
-        val updated = current.copy(
-            name = name?.trim()?.takeIf { it.isNotEmpty() } ?: current.name,
-            trackIds = trackIds?.distinct() ?: current.trackIds,
-        )
-        val next = document.playlists.toMutableList().apply { set(idx, updated) }
-        document = document.copy(playlists = next)
-        saveDocumentAtomic()
-        updated
-    }
-
-    override suspend fun deletePlaylist(playlistId: String) = mutex.withLock {
-        ensureInitialized()
-        document = document.copy(playlists = document.playlists.filterNot { it.id == playlistId })
-        saveDocumentAtomic()
-    }
-
-    override suspend fun patchSettings(patch: SettingsPatch): SettingsViewData = mutex.withLock {
-        ensureInitialized()
-        val current = document.settings
-        val updated = current.copy(
-            volume = patch.volume?.coerceIn(0.0, 1.0) ?: current.volume,
-            playMode = patch.playMode ?: current.playMode,
-            visualizer = patch.visualizer ?: current.visualizer,
-            vinylMode = patch.vinylMode ?: current.vinylMode,
-            autoCache = patch.autoCache ?: current.autoCache,
-            maxCacheMB = patch.maxCacheMB ?: current.maxCacheMB,
-            preferredQn = patch.preferredQn ?: current.preferredQn,
-            enableHiRes = patch.enableHiRes ?: current.enableHiRes,
-            hasCookie = hasStoredCookie(),
-        )
-        document = document.copy(settings = updated)
-        saveDocumentAtomic()
-        updated
-    }
-
-    override suspend fun getCacheStats(): CacheStatsData = mutex.withLock {
-        computeCacheStatsUnlocked()
-    }
-
-    override suspend fun clearCache(): CacheStatsData = mutex.withLock {
-        val audioDir = cacheDir?.let { File(it, "audio") }
-        audioDir?.listFiles()?.forEach { file ->
-            if (file.isFile) file.delete()
+    ): PlaylistItem = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val idx = document.playlists.indexOfFirst { it.id == playlistId }
+            require(idx >= 0) { "未找到歌单：$playlistId" }
+            val current = document.playlists[idx]
+            val updated = current.copy(
+                name = name?.trim()?.takeIf { it.isNotEmpty() } ?: current.name,
+                trackIds = trackIds?.distinct() ?: current.trackIds,
+            )
+            val next = document.playlists.toMutableList().apply { set(idx, updated) }
+            document = document.copy(playlists = next)
+            saveDocumentAtomic()
+            updated
         }
-        computeCacheStatsUnlocked()
     }
 
-    override suspend fun resolveAudioStream(trackId: String): ResolvedStream = mutex.withLock {
-        ensureInitialized()
-        val track = document.tracks.firstOrNull { it.id == trackId }
-            ?: throw IllegalArgumentException("未找到曲目：$trackId")
+    override suspend fun deletePlaylist(playlistId: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            document = document.copy(playlists = document.playlists.filterNot { it.id == playlistId })
+            saveDocumentAtomic()
+        }
+    }
 
-        val localFile = track.localPath?.let(::File)?.takeIf { it.exists() && it.isFile }
-        if (localFile != null) {
-            return@withLock ResolvedStream(
+    override suspend fun patchSettings(patch: SettingsPatch): SettingsViewData = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val current = document.settings
+            val updated = current.copy(
+                volume = patch.volume?.coerceIn(0.0, 1.0) ?: current.volume,
+                playMode = patch.playMode ?: current.playMode,
+                visualizer = patch.visualizer ?: current.visualizer,
+                vinylMode = patch.vinylMode ?: current.vinylMode,
+                autoCache = patch.autoCache ?: current.autoCache,
+                maxCacheMB = patch.maxCacheMB ?: current.maxCacheMB,
+                preferredQn = patch.preferredQn ?: current.preferredQn,
+                enableHiRes = patch.enableHiRes ?: current.enableHiRes,
+                hasCookie = hasStoredCookie(),
+            )
+            document = document.copy(settings = updated)
+            saveDocumentAtomic()
+            updated
+        }
+    }
+
+    override suspend fun getCacheStats(): CacheStatsData = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            computeCacheStatsUnlocked()
+        }
+    }
+
+    override suspend fun clearCache(): CacheStatsData = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val audioDir = cacheDir?.let { File(it, "audio") }
+            audioDir?.listFiles()?.forEach { file ->
+                if (file.isFile) file.delete()
+            }
+            computeCacheStatsUnlocked()
+        }
+    }
+
+    override suspend fun resolveAudioStream(
+        trackId: String,
+        forceRefresh: Boolean,
+    ): ResolvedStream = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val track = document.tracks.firstOrNull { it.id == trackId }
+                ?: throw IllegalArgumentException("未找到曲目：$trackId")
+
+            val localFile = track.localPath?.let(::File)?.takeIf { it.exists() && it.isFile }
+            if (localFile != null) {
+                return@withLock ResolvedStream(
+                    trackId = track.id,
+                    url = localFile.toURI().toString(),
+                    mimeType = "audio/mpeg",
+                    qualityLabel = "本地无损",
+                    isLocalFile = true,
+                    headers = emptyMap(),
+                )
+            }
+
+            val cookieHeader = buildCookieHeader()
+            val headers = BiliHeaderConstants.defaultStreamHeaders(cookieHeader)
+            val url = track.sourceUrl.ifBlank {
+                if (track.bvid.isNotBlank()) "https://www.bilibili.com/video/${track.bvid}" else ""
+            }
+            ResolvedStream(
                 trackId = track.id,
-                url = localFile.toURI().toString(),
-                mimeType = "audio/mpeg",
-                qualityLabel = "本地无损",
-                isLocalFile = true,
-                headers = emptyMap(),
+                url = url,
+                mimeType = "audio/mp4",
+                qualityLabel = track.quality ?: if (document.settings.enableHiRes) "Hi-Res FLAC" else "192K AAC",
+                isLocalFile = false,
+                headers = headers,
+                expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 2400L,
             )
         }
-
-        val cookieHeader = buildCookieHeader()
-        val headers = BiliHeaderConstants.defaultStreamHeaders(cookieHeader)
-        val url = track.sourceUrl.ifBlank {
-            if (track.bvid.isNotBlank()) "https://www.bilibili.com/video/${track.bvid}" else ""
-        }
-        ResolvedStream(
-            trackId = track.id,
-            url = url,
-            mimeType = "audio/mp4",
-            qualityLabel = track.quality ?: if (document.settings.enableHiRes) "Hi-Res FLAC" else "192K AAC",
-            isLocalFile = false,
-            headers = headers,
-            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
-        )
     }
 
-    override suspend fun getLyrics(trackId: String): LyricDocument = mutex.withLock {
-        ensureInitialized()
-        val track = document.tracks.firstOrNull { it.id == trackId }
-        val stored = lyricsMap[trackId]
-        if (stored != null) {
-            return@withLock stored.copy(offsetSec = track?.lyricOffset ?: stored.offsetSec)
+    override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val track = document.tracks.firstOrNull { it.id == trackId }
+            if (!refresh) {
+                val stored = lyricsMap[trackId]
+                if (stored != null) {
+                    return@withLock stored.copy(offsetSec = track?.lyricOffset ?: stored.offsetSec)
+                }
+            } else {
+                lyricsMap.remove(trackId)
+            }
+            LyricDocument(
+                trackId = trackId,
+                source = "demo-bilingual",
+                offsetSec = track?.lyricOffset ?: 0.0,
+                lines = defaultDemoLyrics(track?.title ?: "BiliWave"),
+            )
         }
-        LyricDocument(
-            trackId = trackId,
-            source = "demo-bilingual",
-            offsetSec = track?.lyricOffset ?: 0.0,
-            lines = defaultDemoLyrics(track?.title ?: "BiliWave"),
-        )
     }
 
     override suspend fun searchLyrics(trackId: String, query: String): List<LyricSearchResult> = mutex.withLock {
         val clean = query.trim().ifBlank { "BiliWave" }
+        val demoLines = listOf(
+            LyricLineItem(0.0, clean, ""),
+            LyricLineItem(4.0, "光影落进夜色的窗台", "Light falls softly across the night window"),
+            LyricLineItem(12.0, "旋律在耳机里缓缓铺开", "Melody unfolds gently in the headphones"),
+        )
         listOf(
             LyricSearchResult(
                 id = "lrc_${stableHex(clean, 8)}",
@@ -320,6 +364,10 @@ class LocalDemoCoreGateway(
                 album = "BiliWave Lyrics",
                 source = "netease",
                 rawLrc = "[00:00.00]$clean\n[00:04.00]光影落进夜色的窗台\n[00:04.00]Light falls softly across the night window",
+                preview = "$clean / 光影落进夜色的窗台",
+                lineCount = demoLines.size,
+                hasTrans = true,
+                lines = demoLines,
             ),
         )
     }
@@ -328,24 +376,33 @@ class LocalDemoCoreGateway(
         trackId: String,
         rawLrc: String,
         offsetSec: Double,
-    ): LyricDocument = mutex.withLock {
-        ensureInitialized()
-        val lines = parseLrcLines(rawLrc)
-        val doc = LyricDocument(
-            trackId = trackId,
-            source = "custom",
-            offsetSec = offsetSec,
-            lines = lines,
-        )
-        lyricsMap[trackId] = doc
-        val idx = document.tracks.indexOfFirst { it.id == trackId }
-        if (idx >= 0) {
-            val next = document.tracks.toMutableList()
-            next[idx] = next[idx].copy(lyricOffset = offsetSec)
-            document = document.copy(tracks = next)
-            saveDocumentAtomic()
+    ): LyricDocument = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val lines = parseCandidateJsonLines(rawLrc) ?: parseLrcLines(rawLrc)
+            val doc = LyricDocument(
+                trackId = trackId,
+                source = "custom",
+                offsetSec = offsetSec,
+                lines = lines,
+            )
+            lyricsMap[trackId] = doc
+            val idx = document.tracks.indexOfFirst { it.id == trackId }
+            if (idx >= 0) {
+                val next = document.tracks.toMutableList()
+                next[idx] = next[idx].copy(lyricOffset = offsetSec)
+                document = document.copy(tracks = next)
+                saveDocumentAtomic()
+            }
+            doc
         }
-        doc
+    }
+
+    override suspend fun deleteLyrics(trackId: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            lyricsMap.remove(trackId)
+            Unit
+        }
     }
 
     override suspend fun createQrLogin(): QrLoginState = mutex.withLock {
@@ -385,51 +442,55 @@ class LocalDemoCoreGateway(
         sessdata: String,
         biliJct: String,
         dedeUserId: String,
-    ): SettingsViewData = mutex.withLock {
-        ensureInitialized()
-        require(sessdata.isNotBlank()) { "SESSDATA 不能为空" }
-        credentialStore.save(CredentialStore.KEY_SESSDATA, sessdata.trim())
-        if (biliJct.isNotBlank()) {
-            credentialStore.save(CredentialStore.KEY_BILI_JCT, biliJct.trim())
+    ): SettingsViewData = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            require(sessdata.isNotBlank()) { "SESSDATA 不能为空" }
+            credentialStore.save(CredentialStore.KEY_SESSDATA, sessdata.trim())
+            if (biliJct.isNotBlank()) {
+                credentialStore.save(CredentialStore.KEY_BILI_JCT, biliJct.trim())
+            }
+            if (dedeUserId.isNotBlank()) {
+                credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, dedeUserId.trim())
+            }
+            val uid = dedeUserId.trim().toLongOrNull() ?: 0L
+            val updated = document.settings.copy(
+                dedeUserId = dedeUserId.trim(),
+                hasCookie = true,
+                user = BiliUserInfo(
+                    mid = uid,
+                    uname = if (uid > 0L) "B站用户 $uid" else "已登录 B 站账号",
+                    vipLabel = if (document.settings.enableHiRes) "Hi-Res 就绪" else "",
+                ),
+            )
+            document = document.copy(settings = updated)
+            saveDocumentAtomic()
+            updated
         }
-        if (dedeUserId.isNotBlank()) {
-            credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, dedeUserId.trim())
+    }
+
+    override suspend fun logout(): SettingsViewData = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            credentialStore.clearAll()
+            val updated = document.settings.copy(
+                dedeUserId = "",
+                user = null,
+                hasCookie = false,
+            )
+            document = document.copy(settings = updated)
+            saveDocumentAtomic()
+            updated
         }
-        val uid = dedeUserId.trim().toLongOrNull() ?: 0L
-        val updated = document.settings.copy(
-            dedeUserId = dedeUserId.trim(),
-            hasCookie = true,
-            user = BiliUserInfo(
-                mid = uid,
-                uname = if (uid > 0L) "B站用户 $uid" else "已登录 B 站账号",
-                vipLabel = if (document.settings.enableHiRes) "Hi-Res 就绪" else "",
-            ),
-        )
-        document = document.copy(settings = updated)
-        saveDocumentAtomic()
-        updated
     }
 
-    override suspend fun logout(): SettingsViewData = mutex.withLock {
-        ensureInitialized()
-        credentialStore.clearAll()
-        val updated = document.settings.copy(
-            dedeUserId = "",
-            user = null,
-            hasCookie = false,
-        )
-        document = document.copy(settings = updated)
-        saveDocumentAtomic()
-        updated
+    override suspend fun getDiscoverFeed(category: String, page: Int): List<DiscoverItem> = mutex.withLock {
+        if (page > 1) emptyList() else defaultDiscoverFeed()
     }
 
-    override suspend fun getDiscoverFeed(category: String): List<DiscoverItem> = mutex.withLock {
-        defaultDiscoverFeed()
-    }
-
-    override suspend fun searchBilibili(keyword: String): List<DiscoverItem> = mutex.withLock {
+    override suspend fun searchBilibili(keyword: String, page: Int): List<DiscoverItem> = mutex.withLock {
         val q = keyword.trim()
-        if (q.isEmpty()) return@withLock defaultDiscoverFeed()
+        if (q.isEmpty() || page > 1) return@withLock emptyList()
         val filtered = defaultDiscoverFeed().filter {
             it.title.contains(q, ignoreCase = true) ||
                 it.artist.contains(q, ignoreCase = true) ||
@@ -460,28 +521,33 @@ class LocalDemoCoreGateway(
         )
     }
 
-    override suspend fun getFavoriteItems(folderId: Long): List<DiscoverItem> = mutex.withLock {
+    override suspend fun getFavoriteItems(folderId: Long, page: Int): List<DiscoverItem> = mutex.withLock {
+        if (page > 1) return@withLock emptyList()
         defaultDiscoverFeed().filterIndexed { idx, _ ->
             if (folderId == 1001L) idx % 2 == 0 else idx % 2 == 1
         }
     }
 
-    override suspend fun exportSanitizedLibraryJson(): String = mutex.withLock {
-        ensureInitialized()
-        LibrarySanitizer.exportSanitized(document)
+    override suspend fun exportSanitizedLibraryJson(): String = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            LibrarySanitizer.exportSanitized(document)
+        }
     }
 
-    override suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot = mutex.withLock {
-        ensureInitialized()
-        val imported = LibrarySanitizer.parseSanitizedImport(rawJson)
-        val mergedSettings = imported.settings.copy(
-            dedeUserId = document.settings.dedeUserId,
-            user = document.settings.user,
-            hasCookie = hasStoredCookie(),
-        )
-        document = imported.copy(settings = mergedSettings)
-        saveDocumentAtomic()
-        snapshotUnlocked()
+    override suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val imported = LibrarySanitizer.parseSanitizedImport(rawJson)
+            val mergedSettings = imported.settings.copy(
+                dedeUserId = document.settings.dedeUserId,
+                user = document.settings.user,
+                hasCookie = hasStoredCookie(),
+            )
+            document = imported.copy(settings = mergedSettings)
+            saveDocumentAtomic()
+            snapshotUnlocked()
+        }
     }
 
     private fun ensureInitialized() {
@@ -588,6 +654,24 @@ class LocalDemoCoreGateway(
         Integer.toHexString(seed.hashCode()).padStart(len, '0').take(len).uppercase()
 
     companion object {
+        private fun parseCandidateJsonLines(raw: String): List<LyricLineItem>? {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("{")) return null
+            return runCatching {
+                val obj = Json.parseToJsonElement(trimmed).jsonObject
+                val arr = obj["lines"]?.jsonArray ?: return null
+                arr.mapNotNull { el ->
+                    val lineObj = el.jsonObject
+                    val time = lineObj["time"]?.jsonPrimitive?.content?.toDoubleOrNull()
+                        ?: lineObj["timeSec"]?.jsonPrimitive?.content?.toDoubleOrNull()
+                        ?: 0.0
+                    val text = lineObj["text"]?.jsonPrimitive?.content.orEmpty()
+                    val trans = lineObj["trans"]?.jsonPrimitive?.content.orEmpty()
+                    if (text.isBlank()) null else LyricLineItem(timeSec = time, text = text, trans = trans)
+                }
+            }.getOrNull()
+        }
+
         internal fun parseLrcLines(rawLrc: String): List<LyricLineItem> {
             val regex = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?](.*)""")
             val grouped = linkedMapOf<Long, MutableList<String>>()
@@ -606,6 +690,13 @@ class LocalDemoCoreGateway(
                 if (text.isEmpty()) continue
                 val keyMs = (min * 60 + sec) * 1000L + millis
                 grouped.getOrPut(keyMs) { mutableListOf() }.add(text)
+            }
+            if (grouped.isEmpty()) {
+                // Fallback for plain text lyrics without timestamps
+                return rawLrc.lines()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .map { LyricLineItem(timeSec = 0.0, text = it) }
             }
             return grouped.entries
                 .sortedBy { it.key }

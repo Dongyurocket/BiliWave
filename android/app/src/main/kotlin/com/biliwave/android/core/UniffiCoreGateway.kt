@@ -3,6 +3,7 @@ package com.biliwave.android.core
 import android.content.Context
 import android.util.Log
 import com.biliwave.android.playback.StreamHeaderRegistry
+import com.biliwave.android.playback.StreamResolutionRegistry
 import com.biliwave.android.security.CredentialStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -14,6 +15,17 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import uniffi.biliwave_ffi.BiliWaveFfiCore
+import uniffi.biliwave_ffi.FfiException
+import java.io.IOException
+
+/**
+ * Clean user-facing exception unwrapped from UniFFI [FfiException.Core],
+ * stripping the generated `"detail="` prefix so UI error messages remain clean.
+ */
+class BiliWaveCoreException(
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
 
 /**
  * Production [BiliWaveCoreGateway] backed by the real Rust shared core
@@ -47,6 +59,7 @@ class UniffiCoreGateway(
     fun isUsingNativeCore(): Boolean = nativeCore != null
 
     override fun initPaths(dataDir: String, cacheDir: String) {
+        if (nativeCore != null) return
         val loaded = runCatching {
             val core = BiliWaveFfiCore(dataDir, cacheDir)
             val banner = core.coreVersion()
@@ -122,9 +135,13 @@ class UniffiCoreGateway(
     override suspend fun deleteTrack(trackId: String) = withNativeOrFallback(
         native = { core ->
             core.deleteTrack(trackId)
+            StreamResolutionRegistry.invalidate(trackId)
             Unit
         },
-        fallbackCall = { fallback.deleteTrack(trackId) },
+        fallbackCall = {
+            StreamResolutionRegistry.invalidate(trackId)
+            fallback.deleteTrack(trackId)
+        },
     )
 
     override suspend fun cleanTrackNames(): Int = withNativeOrFallback(
@@ -186,26 +203,43 @@ class UniffiCoreGateway(
         fallbackCall = { fallback.clearCache() },
     )
 
-    override suspend fun resolveAudioStream(trackId: String): ResolvedStream = withNativeOrFallback(
-        native = { core -> json.decodeFromString<ResolvedStream>(core.resolveAudioStreamJson(trackId)) },
-        fallbackCall = { fallback.resolveAudioStream(trackId) },
+    override suspend fun resolveAudioStream(
+        trackId: String,
+        forceRefresh: Boolean,
+    ): ResolvedStream = withNativeOrFallback(
+        native = { core ->
+            val raw = core.resolveAudioStreamFreshJson(trackId, forceRefresh)
+            json.decodeFromString<ResolvedStream>(raw)
+        },
+        fallbackCall = { fallback.resolveAudioStream(trackId, forceRefresh) },
     )
 
-    override suspend fun getLyrics(trackId: String): LyricDocument = withNativeOrFallback(
-        native = { core -> json.decodeFromString<LyricDocument>(core.getLyricsJson(trackId, false)) },
-        fallbackCall = { fallback.getLyrics(trackId) },
+    override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument = withNativeOrFallback(
+        native = { core -> json.decodeFromString<LyricDocument>(core.getLyricsJson(trackId, refresh)) },
+        fallbackCall = { fallback.getLyrics(trackId, refresh) },
     )
 
     override suspend fun searchLyrics(trackId: String, query: String): List<LyricSearchResult> = withNativeOrFallback(
         native = { core ->
             val candidates = json.decodeFromString<List<FfiLyricCandidateDto>>(core.searchLyricsJson(trackId, query))
             candidates.map { c ->
+                val convertedLines = c.lines.map { line ->
+                    LyricLineItem(
+                        timeSec = line.time,
+                        text = line.text,
+                        trans = line.trans,
+                    )
+                }
                 LyricSearchResult(
                     id = c.id,
                     title = c.title,
                     artist = c.artist,
                     source = c.source.ifBlank { c.provider },
                     rawLrc = c.preview.orEmpty(),
+                    preview = c.preview.orEmpty(),
+                    lineCount = if (c.lineCount > 0) c.lineCount else convertedLines.size,
+                    hasTrans = c.hasTrans || convertedLines.any { it.trans.isNotBlank() },
+                    lines = convertedLines,
                 )
             }
         },
@@ -221,6 +255,11 @@ class UniffiCoreGateway(
             json.decodeFromString<LyricDocument>(core.saveLyricsJson(trackId, rawLrc, offsetSec))
         },
         fallbackCall = { fallback.saveLyrics(trackId, rawLrc, offsetSec) },
+    )
+
+    override suspend fun deleteLyrics(trackId: String) = withNativeOrFallback(
+        native = { core -> core.deleteLyrics(trackId) },
+        fallbackCall = { fallback.deleteLyrics(trackId) },
     )
 
     override suspend fun createQrLogin(): QrLoginState = withNativeOrFallback(
@@ -253,6 +292,8 @@ class UniffiCoreGateway(
                 dto.dedeUserId?.takeIf { it.isNotBlank() }?.let {
                     credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, it)
                 }
+                StreamHeaderRegistry.clear()
+                StreamResolutionRegistry.clear()
             }
             val effectiveKey = dto.qrKey.ifBlank { qrKey }
             val preservedUrl = dto.qrUrl.ifBlank { qrUrlByKey[effectiveKey].orEmpty() }
@@ -281,56 +322,92 @@ class UniffiCoreGateway(
         biliJct: String,
         dedeUserId: String,
     ): SettingsViewData {
-        credentialStore.save(CredentialStore.KEY_SESSDATA, sessdata.trim())
-        if (biliJct.isNotBlank()) {
-            credentialStore.save(CredentialStore.KEY_BILI_JCT, biliJct.trim())
-        }
-        if (dedeUserId.isNotBlank()) {
-            credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, dedeUserId.trim())
+        val cleanSess = sessdata.trim()
+        val cleanJct = biliJct.trim()
+        val cleanUid = dedeUserId.trim()
+        if (cleanSess.isEmpty()) {
+            throw BiliWaveCoreException("SESSDATA 不能为空")
         }
         val combined = buildString {
-            append("SESSDATA=").append(sessdata.trim())
-            if (biliJct.isNotBlank()) append("; bili_jct=").append(biliJct.trim())
-            if (dedeUserId.isNotBlank()) append("; DedeUserID=").append(dedeUserId.trim())
+            append("SESSDATA=").append(cleanSess)
+            if (cleanJct.isNotBlank()) append("; bili_jct=").append(cleanJct)
+            if (cleanUid.isNotBlank()) append("; DedeUserID=").append(cleanUid)
         }
         return withNativeOrFallback(
             native = { core ->
-                val resultJson = runCatching {
+                val resultJson = try {
                     core.loginWithCookieJson(combined, true)
-                }.getOrElse {
-                    // If offline or unreachable during cookie entry, keep encrypted cookie locally.
-                    core.loginWithCookieJson(combined, false)
+                } catch (err: FfiException.Core) {
+                    // Reject invalid / expired cookies (-101 / 未登录 / 无效) instead of silently saving.
+                    if (isAuthRejectionMessage(err.detail)) {
+                        throw BiliWaveCoreException(err.detail, err)
+                    }
+                    // Allow offline local save only when the network itself is unreachable.
+                    if (isNetworkUnreachableMessage(err.detail)) {
+                        core.loginWithCookieJson(combined, false)
+                    } else {
+                        throw BiliWaveCoreException(err.detail, err)
+                    }
                 }
-                json.decodeFromString<SettingsViewData>(resultJson)
+                val settings = json.decodeFromString<SettingsViewData>(resultJson)
+                // Persist into Keystore on IO thread ONLY after validation succeeds.
+                credentialStore.save(CredentialStore.KEY_SESSDATA, cleanSess)
+                if (cleanJct.isNotBlank()) {
+                    credentialStore.save(CredentialStore.KEY_BILI_JCT, cleanJct)
+                }
+                val effectiveUid = settings.dedeUserId.ifBlank { cleanUid }
+                if (effectiveUid.isNotBlank()) {
+                    credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, effectiveUid)
+                }
+                StreamHeaderRegistry.clear()
+                StreamResolutionRegistry.clear()
+                settings
             },
-            fallbackCall = { fallback.loginWithCookie(sessdata, biliJct, dedeUserId) },
+            fallbackCall = {
+                withContext(Dispatchers.IO) {
+                    fallback.loginWithCookie(cleanSess, cleanJct, cleanUid)
+                }
+            },
         )
     }
 
     override suspend fun logout(): SettingsViewData {
-        // Immediately purge in-memory stream Cookie headers & Keystore credentials (ADR-003).
-        StreamHeaderRegistry.clear()
-        credentialStore.clearAll()
         return withNativeOrFallback(
-            native = { core -> json.decodeFromString<SettingsViewData>(core.logoutJson()) },
-            fallbackCall = { fallback.logout() },
+            native = { core ->
+                StreamHeaderRegistry.clear()
+                StreamResolutionRegistry.clear()
+                credentialStore.clearAll()
+                json.decodeFromString<SettingsViewData>(core.logoutJson())
+            },
+            fallbackCall = {
+                withContext(Dispatchers.IO) {
+                    StreamHeaderRegistry.clear()
+                    StreamResolutionRegistry.clear()
+                    credentialStore.clearAll()
+                    fallback.logout()
+                }
+            },
         )
     }
 
-    override suspend fun getDiscoverFeed(category: String): List<DiscoverItem> = withNativeOrFallback(
+    override suspend fun getDiscoverFeed(category: String, page: Int): List<DiscoverItem> = withNativeOrFallback(
         native = { core ->
-            val items = json.decodeFromString<List<FfiBiliVideoDto>>(core.getDiscoverFeedJson(category, 1L))
+            val items = json.decodeFromString<List<FfiBiliVideoDto>>(
+                core.getDiscoverFeedJson(category, page.coerceAtLeast(1).toLong()),
+            )
             items.map { it.toDiscoverItem() }
         },
-        fallbackCall = { fallback.getDiscoverFeed(category) },
+        fallbackCall = { fallback.getDiscoverFeed(category, page) },
     )
 
-    override suspend fun searchBilibili(keyword: String): List<DiscoverItem> = withNativeOrFallback(
+    override suspend fun searchBilibili(keyword: String, page: Int): List<DiscoverItem> = withNativeOrFallback(
         native = { core ->
-            val items = json.decodeFromString<List<FfiBiliVideoDto>>(core.searchBilibiliJson(keyword, 1L))
+            val items = json.decodeFromString<List<FfiBiliVideoDto>>(
+                core.searchBilibiliJson(keyword, page.coerceAtLeast(1).toLong()),
+            )
             items.map { it.toDiscoverItem() }
         },
-        fallbackCall = { fallback.searchBilibili(keyword) },
+        fallbackCall = { fallback.searchBilibili(keyword, page) },
     )
 
     override suspend fun getFavoriteFolders(): List<FavFolderItem> = withNativeOrFallback(
@@ -343,12 +420,14 @@ class UniffiCoreGateway(
         fallbackCall = { fallback.getFavoriteFolders() },
     )
 
-    override suspend fun getFavoriteItems(folderId: Long): List<DiscoverItem> = withNativeOrFallback(
+    override suspend fun getFavoriteItems(folderId: Long, page: Int): List<DiscoverItem> = withNativeOrFallback(
         native = { core ->
-            val items = json.decodeFromString<List<FfiBiliVideoDto>>(core.getFavoriteItemsJson(folderId, 1L))
+            val items = json.decodeFromString<List<FfiBiliVideoDto>>(
+                core.getFavoriteItemsJson(folderId, page.coerceAtLeast(1).toLong()),
+            )
             items.map { it.toDiscoverItem() }
         },
-        fallbackCall = { fallback.getFavoriteItems(folderId) },
+        fallbackCall = { fallback.getFavoriteItems(folderId, page) },
     )
 
     override suspend fun exportSanitizedLibraryJson(): String = withNativeOrFallback(
@@ -373,9 +452,25 @@ class UniffiCoreGateway(
         crossinline native: (BiliWaveFfiCore) -> T,
         crossinline fallbackCall: suspend () -> T,
     ): T {
-        val core = nativeCore ?: return fallbackCall()
-        return withContext(Dispatchers.IO) { native(core) }
+        val core = nativeCore ?: return runUnwrappedSuspend { fallbackCall() }
+        return withContext(Dispatchers.IO) {
+            runUnwrapped { native(core) }
+        }
     }
+
+    internal inline fun <T> runUnwrapped(block: () -> T): T =
+        try {
+            block()
+        } catch (e: FfiException.Core) {
+            throw BiliWaveCoreException(e.detail, e)
+        }
+
+    internal suspend inline fun <T> runUnwrappedSuspend(crossinline block: suspend () -> T): T =
+        try {
+            block()
+        } catch (e: FfiException.Core) {
+            throw BiliWaveCoreException(e.detail, e)
+        }
 
     @Serializable
     private data class FfiLibrarySnapshotDto(
@@ -418,12 +513,22 @@ class UniffiCoreGateway(
     )
 
     @Serializable
+    private data class FfiLyricLineDto(
+        val time: Double = 0.0,
+        val text: String = "",
+        val trans: String = "",
+    )
+
+    @Serializable
     private data class FfiLyricCandidateDto(
         val id: String = "",
         val provider: String = "",
         val title: String = "",
         val artist: String = "",
         val source: String = "",
+        val lineCount: Int = 0,
+        val hasTrans: Boolean = false,
+        val lines: List<FfiLyricLineDto> = emptyList(),
         val preview: String? = null,
     )
 
@@ -443,6 +548,28 @@ class UniffiCoreGateway(
     companion object {
         private const val TAG = "BiliWaveFFI"
 
+        internal fun isAuthRejectionMessage(detail: String): Boolean {
+            val lower = detail.lowercase()
+            return lower.contains("-101") ||
+                lower.contains("未登录") ||
+                lower.contains("无效") ||
+                lower.contains("失效") ||
+                lower.contains("过期") ||
+                lower.contains("unauthorized") ||
+                lower.contains("cookie")
+        }
+
+        internal fun isNetworkUnreachableMessage(detail: String): Boolean {
+            val lower = detail.lowercase()
+            return lower.contains("dns") ||
+                lower.contains("connect") ||
+                lower.contains("timeout") ||
+                lower.contains("timed out") ||
+                lower.contains("network") ||
+                lower.contains("连接失败") ||
+                lower.contains("超时")
+        }
+
         /**
          * Probes whether `libbiliwave_ffi.so` is loadable on the current platform.
          */
@@ -450,6 +577,38 @@ class UniffiCoreGateway(
             System.loadLibrary("biliwave_ffi")
             true
         }.getOrDefault(false)
+
+        /**
+         * Serializes a multi-source [LyricSearchResult] into the JSON payload accepted by
+         * `BiliWaveFfiCore::save_lyrics_json` so bilingual `lines` + `trans` are preserved losslessly.
+         */
+        fun buildCandidateSavePayload(candidate: LyricSearchResult): String {
+            if (candidate.lines.isEmpty()) {
+                return candidate.rawLrc
+            }
+            val payload = CandidateSavePayload(
+                lines = candidate.lines.map {
+                    CandidateSaveLine(time = it.timeSec, text = it.text, trans = it.trans)
+                },
+                source = candidate.source.ifBlank { "手动选择歌词" },
+                custom = false,
+            )
+            return Json.encodeToString(payload)
+        }
+
+        @Serializable
+        private data class CandidateSaveLine(
+            val time: Double,
+            val text: String,
+            val trans: String = "",
+        )
+
+        @Serializable
+        private data class CandidateSavePayload(
+            val lines: List<CandidateSaveLine>,
+            val source: String,
+            val custom: Boolean = false,
+        )
     }
 }
 

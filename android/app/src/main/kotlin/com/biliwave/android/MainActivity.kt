@@ -11,9 +11,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.biliwave.android.ui.BiliWaveApp
 import com.biliwave.android.ui.BiliWaveViewModel
+import com.biliwave.android.ui.theme.AppThemeMode
 import com.biliwave.android.ui.theme.BiliWaveTheme
 
 class MainActivity : ComponentActivity() {
@@ -27,15 +32,43 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-        )
+        enableEdgeToEdge()
         requestNotificationsIfNeeded()
-        dispatchShareIntent(intent)
+        // A-09: Only process launch share Intent on fresh creation (not on rotation / config change).
+        if (savedInstanceState == null) {
+            dispatchAndConsumeShareIntent(intent)
+        }
 
         setContent {
-            BiliWaveTheme {
+            val themePref by viewModel.themePreference.collectAsStateWithLifecycle()
+            val systemDark = isSystemInDarkTheme()
+            val darkTheme = when (themePref.mode) {
+                AppThemeMode.SYSTEM -> systemDark
+                AppThemeMode.DARK -> true
+                AppThemeMode.LIGHT -> false
+            }
+
+            // A-12: Dynamically sync status & navigation bar icon contrast with active light/dark theme.
+            DisposableEffect(darkTheme) {
+                val barStyle = if (darkTheme) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(
+                        android.graphics.Color.TRANSPARENT,
+                        android.graphics.Color.TRANSPARENT,
+                    )
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle,
+                )
+                onDispose {}
+            }
+
+            BiliWaveTheme(
+                darkTheme = darkTheme,
+                dynamicColor = themePref.dynamicColor,
+            ) {
                 BiliWaveApp(viewModel = viewModel)
             }
         }
@@ -44,30 +77,20 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        dispatchShareIntent(intent)
+        dispatchAndConsumeShareIntent(intent)
     }
 
-    private fun dispatchShareIntent(intent: Intent?) {
+    private fun dispatchAndConsumeShareIntent(intent: Intent?) {
         if (intent == null) return
-        when (intent.action) {
-            Intent.ACTION_SEND -> if (intent.type == "text/plain") {
-                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("text/") == true) {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            // Consume immediately so future config changes never replay this share intent.
+            intent.action = null
+            intent.removeExtra(Intent.EXTRA_TEXT)
+            if (!sharedText.isNullOrBlank()) {
                 viewModel.handleIncomingShareText(sharedText)
             }
-            ACTION_PLAY_LOCAL_AUDIO -> {
-                val path = intent.getStringExtra(EXTRA_FILE_PATH)
-                val title = intent.getStringExtra(EXTRA_TITLE)
-                if (!path.isNullOrBlank()) {
-                    viewModel.importAndPlayLocalAudio(path, title)
-                }
-            }
         }
-    }
-
-    companion object {
-        const val ACTION_PLAY_LOCAL_AUDIO = "com.biliwave.android.ACTION_PLAY_LOCAL_AUDIO"
-        const val EXTRA_FILE_PATH = "file_path"
-        const val EXTRA_TITLE = "title"
     }
 
     private fun requestNotificationsIfNeeded() {

@@ -1,8 +1,11 @@
 [package]
 name = "biliwave-desktop"
-version = "2.0.1"
+version = "2.1.0"
 description = "BiliWave Windows Tauri v2 desktop shell"
-authors = ["BiliWave Contributors"]
+authors = ["Dongyurocket", "BiliWave Contributors"]
+license = "MIT"
+repository = "https://github.com/Dongyurocket/BiliWave"
+homepage = "https://github.com/Dongyurocket/BiliWave"
 edition = "2021"
 rust-version = "1.77"
 
@@ -28,7 +31,9 @@ tauri-plugin-window-state = "2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
   "Win32_Security_Cryptography",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

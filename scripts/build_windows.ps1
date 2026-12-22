@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Build BiliWave Windows Tauri v2 release binary, NSIS installer, portable ZIP, and SHA256SUMS.
 .DESCRIPTION
@@ -6,7 +6,7 @@
       1. Runs `npx tauri build --bundles nsis` inside `desktop/`.
       2. Copies the NSIS installer to `dist/BiliWave_<ver>_x64-setup.exe`.
       3. Assembles `dist/BiliWave_<ver>_x64-portable.zip` containing `BiliWave.exe`,
-         empty `portable.flag`, and `README-portable.txt`.
+         empty `portable.flag`, `LICENSE`, `NOTICE`, and `README-portable.txt`.
       4. Emits `dist/SHA256SUMS.txt` and `dist/build-manifest.json`.
 #>
 [CmdletBinding()]
@@ -36,6 +36,19 @@ function Find-FirstExistingPath {
         }
     }
     return $null
+}
+
+function ConvertTo-RepoRelativePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$BasePath,
+        [Parameter(Mandatory = $true)][string]$TargetPath
+    )
+    $normBase = [System.IO.Path]::GetFullPath($BasePath).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $normTarget = [System.IO.Path]::GetFullPath($TargetPath)
+    if ($normTarget.StartsWith($normBase, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $normTarget.Substring($normBase.Length).Replace('\', '/')
+    }
+    return [System.IO.Path]::GetFileName($normTarget)
 }
 
 $RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
@@ -134,6 +147,15 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 try {
     Copy-Item -LiteralPath $BinaryPath -Destination (Join-Path $StageDir "BiliWave.exe") -Force
 
+    # Carry MIT License & attribution notice inside every portable archive
+    foreach ($legalFile in @("LICENSE", "NOTICE")) {
+        $legalSrc = Join-Path $RepoRoot $legalFile
+        if (-not (Test-Path -LiteralPath $legalSrc)) {
+            throw "Missing required legal file for portable bundle: $legalSrc"
+        }
+        Copy-Item -LiteralPath $legalSrc -Destination (Join-Path $StageDir $legalFile) -Force
+    }
+
     # Empty portable.flag activates RuntimeMode::Portable (data stored in ./data)
     Write-Utf8NoBom -Path (Join-Path $StageDir "portable.flag") -Content ""
 
@@ -152,7 +174,13 @@ try {
         "",
         "System Requirements:",
         "- Windows 10/11 (x64) with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).",
-        "- Optional external yt-dlp.exe path can be configured in Settings if needed."
+        "- Optional external yt-dlp.exe path can be configured in Settings if needed.",
+        "",
+        "Attribution & Open-Source License:",
+        "- Current Maintainer (v2.x): Dongyurocket (https://github.com/Dongyurocket/BiliWave)",
+        "- Issues & Feedback: https://github.com/Dongyurocket/BiliWave/issues",
+        "- Original Project Attribution: Based on BiliWave v1.0.0 by sunyiming122-ai (Bilibili: 极其极其极其Cat, https://space.bilibili.com/512412890).",
+        "- Distributed under the MIT License. See bundled LICENSE and NOTICE files for full terms."
     )
     Write-Utf8NoBom -Path (Join-Path $StageDir "README-portable.txt") -Content (($ReadmeLines -join "`r`n") + "`r`n")
 
@@ -198,20 +226,30 @@ $Artifacts.Add([PSCustomObject]@{
     sha256 = $ZipHash
 }) | Out-Null
 
-# 3. Emit SHA256SUMS.txt and build-manifest.json
-$ShaLines = New-Object System.Collections.Generic.List[string]
-foreach ($art in $Artifacts) {
-    $ShaLines.Add(("{0}  {1}" -f $art.sha256, $art.name)) | Out-Null
-}
+# 3. Emit SHA256SUMS.txt (via unified release_checksums.ps1 when available) and build-manifest.json
 $ShaPath = Join-Path $DistDir "SHA256SUMS.txt"
-Write-Utf8NoBom -Path $ShaPath -Content (($ShaLines -join "`r`n") + "`r`n")
+$ChecksumsScript = Join-Path $PSScriptRoot "release_checksums.ps1"
+if (Test-Path -LiteralPath $ChecksumsScript) {
+    & $ChecksumsScript -OutputDir $DistDir -Version $Version
+    if ($LASTEXITCODE -ne 0) {
+        throw "release_checksums.ps1 failed with exit code $LASTEXITCODE"
+    }
+} else {
+    $ShaLines = New-Object System.Collections.Generic.List[string]
+    foreach ($art in $Artifacts) {
+        $ShaLines.Add(("{0}  {1}" -f $art.sha256, $art.name)) | Out-Null
+    }
+    Write-Utf8NoBom -Path $ShaPath -Content (($ShaLines -join "`n") + "`n")
+}
+
+$BinaryRelPath = ConvertTo-RepoRelativePath -BasePath $RepoRoot -TargetPath $BinaryPath
 
 $Manifest = [PSCustomObject]@{
     product     = "BiliWave"
     version     = $Version
     builtAtUtc  = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
     binary      = [PSCustomObject]@{
-        sourcePath = $BinaryPath
+        sourcePath = $BinaryRelPath
         bytes      = [int64]$BinInfo.Length
         mb         = [math]::Round($BinInfo.Length / 1MB, 2)
         sha256     = $BinHash
@@ -223,6 +261,6 @@ Write-Utf8NoBom -Path $ManifestPath -Content (($Manifest | ConvertTo-Json -Depth
 
 Write-Host ""
 Write-Host "BiliWave v$Version Windows packaging complete:"
-Write-Host ("  Binary : {0} ({1:N0} bytes / {2} MB)" -f $BinaryPath, $BinInfo.Length, ([math]::Round($BinInfo.Length / 1MB, 2)))
+Write-Host ("  Binary : {0} ({1:N0} bytes / {2} MB)" -f $BinaryRelPath, $BinInfo.Length, ([math]::Round($BinInfo.Length / 1MB, 2)))
 $Artifacts | Format-Table -Property name, kind, bytes, mb, sha256 -AutoSize
 Write-Host "  Checksums: $ShaPath"

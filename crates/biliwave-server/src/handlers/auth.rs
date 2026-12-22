@@ -17,6 +17,9 @@ use crate::handlers::{
 use crate::state::{lock_unpoison, AppState};
 
 /// `GET /api/auth/status`：返回登录状态，按需刷新用户资料。
+///
+/// 对齐 `server.py:637-640`（`C-P1-6`）：当无 Cookie 时同步清理残留的 `settings.user`，
+/// 并在单次锁内完成状态更新与落盘（`C-P1-4`）。
 pub(crate) async fn auth_status(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -26,25 +29,23 @@ pub(crate) async fn auth_status(
         .map(|value| value.trim() == "1")
         .unwrap_or(false);
     let mut effective = state.effective_settings();
+    let has_cookie = !effective.sessdata.trim().is_empty();
+    if !has_cookie {
+        effective.user = None;
+    }
     let value = state.bili.auth_status(refresh, &mut effective).await;
-    let new_user = effective.user.clone();
-    let changed = {
+    let new_user = if has_cookie { effective.user } else { None };
+    let save_result = {
         let mut store = lock_unpoison(&state.store);
         if store.document().settings.user != new_user {
             store.document_mut().settings.user = new_user;
-            true
+            store.save()
         } else {
-            false
+            Ok(())
         }
     };
-    if changed {
-        let result = {
-            let store = lock_unpoison(&state.store);
-            store.save()
-        };
-        if let Err(err) = result {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err));
-        }
+    if let Err(err) = save_result {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err));
     }
     json_response(value)
 }
@@ -86,6 +87,7 @@ pub(crate) async fn qr_poll(
     ) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err));
     }
+    state.bili.clear_auth_caches();
 
     let dede = poll
         .dede_user_id
@@ -108,9 +110,24 @@ pub(crate) async fn qr_poll(
     let user_value = match state.bili.fetch_user_profile(&effective).await {
         Ok(Some(profile)) => {
             let value = profile.to_value();
+            let fallback_dede = if dede.is_none() {
+                match &profile.mid {
+                    Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+                    Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(uid) = fallback_dede.as_deref() {
+                let _ = state.save_login_credentials("", None, Some(uid));
+            }
             let result = {
                 let mut store = lock_unpoison(&state.store);
                 store.document_mut().settings.user = Some(value.clone());
+                if let Some(uid) = fallback_dede {
+                    store.document_mut().settings.dede_user_id = uid;
+                }
                 store.save()
             };
             if let Err(err) = result {
@@ -176,6 +193,7 @@ pub(crate) async fn auth_cookie(
     ) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err));
     }
+    state.bili.clear_auth_caches();
 
     let result = {
         let mut store = lock_unpoison(&state.store);
@@ -207,6 +225,6 @@ pub(crate) async fn auth_logout(State(state): State<Arc<AppState>>) -> Response 
     if let Err(err) = result {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err));
     }
-    state.bili.clear_stream_url_cache();
+    state.bili.clear_auth_caches();
     json_response(serde_json::json!({ "ok": true }))
 }

@@ -2,6 +2,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use biliwave_core::{
     AppPaths, BiliEndpoints, CoreError, CredentialStore, LyricsEndpoints, MemoryCredentialStore,
@@ -15,6 +16,9 @@ pub const DEFAULT_BIND_HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 /// 默认端口：0 表示由操作系统分配空闲端口。
 pub const DEFAULT_PORT: u16 = 0;
+
+/// 外部 `yt-dlp` 解析默认超时（20 秒，`C-P2-3`）。
+pub const DEFAULT_YTDLP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 外部链接打开器接缝。
 ///
@@ -35,30 +39,99 @@ impl ExternalOpener for NoopExternalOpener {
     }
 }
 
+/// 校验外部或代理 HTTP/HTTPS 链接：拒绝控制字符（`< 0x20` / `0x7F`）、非 `http`/`https` 协议及空 host。
+pub fn validate_http_url(raw: &str) -> Option<url::Url> {
+    if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    match parsed.host_str() {
+        Some(host) if !host.is_empty() => Some(parsed),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn open_url_windows(url: &str) -> Result<(), CoreError> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let operation: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    // SAFETY: `operation` and `target` are NUL-terminated UTF-16 buffers alive for the duration of
+    // the call; null pointers are permitted by Win32 `ShellExecuteW` documentation.
+    let result = unsafe {
+        ShellExecuteW(
+            0,
+            operation.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(CoreError::Io {
+            path: None,
+            source: std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("ShellExecuteW failed with code {result}"),
+            ),
+        })
+    }
+}
+
 /// 使用操作系统默认浏览器打开外部链接的实现。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemExternalOpener;
 
 impl ExternalOpener for SystemExternalOpener {
     fn open(&self, url: &str) -> Result<(), CoreError> {
-        use std::process::Command;
+        if validate_http_url(url).is_none() {
+            return Err(CoreError::InvalidArgument("无效的外部链接".to_string()));
+        }
 
         #[cfg(target_os = "windows")]
-        let child = {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW：避免在桌面应用中闪出命令行窗口。
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut command = Command::new("cmd");
-            command.args(["/C", "start", "", url]);
-            command.creation_flags(CREATE_NO_WINDOW);
-            command.spawn()
-        };
+        {
+            open_url_windows(url)
+        }
         #[cfg(target_os = "macos")]
-        let child = Command::new("open").arg(url).spawn();
+        {
+            std::process::Command::new("open")
+                .arg(url)
+                .spawn()
+                .map(|_| ())
+                .map_err(|source| CoreError::Io { path: None, source })
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
-        let child = Command::new("xdg-open").arg(url).spawn();
-
-        child.map(|_| ()).map_err(|source| CoreError::Io { path: None, source })
+        {
+            std::process::Command::new("xdg-open")
+                .arg(url)
+                .spawn()
+                .map(|_| ())
+                .map_err(|source| CoreError::Io { path: None, source })
+        }
     }
 }
 
@@ -77,6 +150,8 @@ pub struct ServerConfig {
     pub web_dir: PathBuf,
     /// 可选外部 `yt-dlp` 可执行文件路径（ADR-004：不打包进主包）。
     pub yt_dlp_path: Option<PathBuf>,
+    /// 外部 `yt-dlp` 执行超时时长（默认 20 秒）。
+    pub yt_dlp_timeout: Duration,
     /// B 站 API 与 Passport 端点（离线测试可指向本地回环桩）。
     pub endpoints: BiliEndpoints,
     /// 歌词多源检索端点（离线测试可指向本地回环桩）。
@@ -85,6 +160,10 @@ pub struct ServerConfig {
     pub credential_store: Arc<dyn CredentialStore + Send + Sync>,
     /// 外部链接打开器（测试可注入 no-op 实现）。
     pub external_opener: Arc<dyn ExternalOpener + Send + Sync>,
+    /// `/api/img_proxy` 与封面代理追加允许的主机白名单（生产默认空，仅允许 `hdslb.com`/`*.hdslb.com`）。
+    pub img_proxy_allowed_hosts: Vec<String>,
+    /// 是否为测试注入的白名单主机放宽 `https` 与回环/私网校验（生产默认 `false`）。
+    pub img_proxy_allow_insecure_for_tests: bool,
 }
 
 impl ServerConfig {
@@ -105,10 +184,13 @@ impl ServerConfig {
             app_paths,
             web_dir: PathBuf::from("web"),
             yt_dlp_path: None,
+            yt_dlp_timeout: DEFAULT_YTDLP_TIMEOUT,
             endpoints: BiliEndpoints::default(),
             lyrics_endpoints: LyricsEndpoints::default(),
             credential_store: Arc::new(MemoryCredentialStore::new()),
             external_opener: Arc::new(SystemExternalOpener),
+            img_proxy_allowed_hosts: Vec::new(),
+            img_proxy_allow_insecure_for_tests: false,
         }
     }
 
@@ -139,6 +221,12 @@ impl ServerConfig {
     /// 覆盖可选外部 `yt-dlp` 路径。
     pub fn with_yt_dlp_path(mut self, yt_dlp_path: Option<PathBuf>) -> Self {
         self.yt_dlp_path = yt_dlp_path;
+        self
+    }
+
+    /// 覆盖外部 `yt-dlp` 超时时长（默认 20 秒，便于离线测试验证超时终止）。
+    pub fn with_yt_dlp_timeout(mut self, timeout: Duration) -> Self {
+        self.yt_dlp_timeout = timeout;
         self
     }
 
@@ -175,6 +263,18 @@ impl ServerConfig {
     /// 使用无副作用的 no-op 外部链接打开器（供离线集成测试）。
     pub fn with_noop_external_opener(mut self) -> Self {
         self.external_opener = Arc::new(NoopExternalOpener);
+        self
+    }
+
+    /// 追加 `/api/img_proxy` 与封面代理允许的主机白名单（离线测试专用）。
+    pub fn with_img_proxy_allowed_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.img_proxy_allowed_hosts = hosts;
+        self
+    }
+
+    /// 离线测试专用：允许白名单主机使用 `http://` 及回环地址（生产必须保持 `false`）。
+    pub fn with_img_proxy_allow_insecure_for_tests(mut self, allow: bool) -> Self {
+        self.img_proxy_allow_insecure_for_tests = allow;
         self
     }
 
@@ -220,10 +320,16 @@ impl fmt::Debug for ServerConfig {
             .field("app_paths", &self.app_paths)
             .field("web_dir", &self.web_dir)
             .field("yt_dlp_path", &self.yt_dlp_path)
+            .field("yt_dlp_timeout", &self.yt_dlp_timeout)
             .field("endpoints", &self.endpoints)
             .field("lyrics_endpoints", &self.lyrics_endpoints)
             .field("credential_store", &"<redacted>")
             .field("external_opener", &"<redacted>")
+            .field("img_proxy_allowed_hosts", &self.img_proxy_allowed_hosts)
+            .field(
+                "img_proxy_allow_insecure_for_tests",
+                &self.img_proxy_allow_insecure_for_tests,
+            )
             .finish()
     }
 }
@@ -296,5 +402,20 @@ mod tests {
     #[test]
     fn noop_external_opener_is_noop() {
         assert!(NoopExternalOpener.open("https://example.com").is_ok());
+    }
+
+    #[test]
+    fn validate_http_url_rejects_control_chars_and_preserves_query_metachars() {
+        assert!(validate_http_url("https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=30").is_some());
+        assert!(validate_http_url("https://example.com/path?a=1&b=2|c=%COMSPEC%").is_some());
+        assert!(validate_http_url("https://example.com/a\nb").is_none());
+        assert!(validate_http_url("https://example.com/a\rb").is_none());
+        assert!(validate_http_url("https://example.com/a\0b").is_none());
+        assert!(validate_http_url("https://example.com/a\tb").is_none());
+        assert!(validate_http_url("https://example.com/a\x7fb").is_none());
+        assert!(validate_http_url("file:///C:/Windows/win.ini").is_none());
+        assert!(SystemExternalOpener
+            .open("https://example.com/a\r\nb")
+            .is_err());
     }
 }

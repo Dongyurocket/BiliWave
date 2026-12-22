@@ -2,17 +2,20 @@
 .SYNOPSIS
     Verify BiliWave Windows desktop release in a clean Python-free environment.
 .DESCRIPTION
-    PowerShell 5.1 compatible Phase 3 acceptance verifier implementing ADR-004 & Plan §5:
+    PowerShell 5.1 compatible Windows acceptance verifier implementing ADR-004 & Plan §5/§6:
       1. Records binary / NSIS installer / portable ZIP sizes and SHA-256 hashes.
-      2. Runs Portable-mode pass (`BiliWave.exe` + `portable.flag`) under a sanitized Python-free
+      2. Verifies MIT compliance: non-empty `LICENSE` & `NOTICE` inside portable bundle
+         (and NSIS `tauri.conf.json` resource mapping) plus EXE PE `LegalCopyright`,
+         `CompanyName`, and `FileVersion`/`ProductVersion` assertions.
+      3. Runs Portable-mode pass (`BiliWave.exe` + `portable.flag`) under a sanitized Python-free
          PATH and verifies `./data/library.json` v1 creation & zero plaintext secrets.
-      3. Runs Installed-mode pass (`BiliWave.exe` without `portable.flag`, with `APPDATA` and
+      4. Runs Installed-mode pass (`BiliWave.exe` without `portable.flag`, with `APPDATA` and
          `LOCALAPPDATA` redirected to isolated temp dirs) and verifies
          `%APPDATA%\BiliWave\library.json` and `%LOCALAPPDATA%\BiliWave\cache` creation without
          touching the user's real AppData or writing `./data`.
-      4. Asserts zero `python`/`pythonw` child processes, repo `data/` untouched, and 0 lingering
+      5. Asserts zero `python`/`pythonw` child processes, repo `data/` untouched, and 0 lingering
          `BiliWave.exe` processes after exit.
-      5. Prints a concise summary table and JSON report.
+      6. Prints a concise summary table and JSON report.
 #>
 [CmdletBinding()]
 param(
@@ -262,15 +265,122 @@ function Invoke-ModeVerification {
     }
 }
 
+function Test-LegalFilesInDirectory {
+    param([Parameter(Mandatory = $true)][string]$DirPath)
+
+    $licensePath = Join-Path $DirPath "LICENSE"
+    $noticePath = Join-Path $DirPath "NOTICE"
+    $licenseOk = $false
+    $noticeOk = $false
+    $notes = New-Object System.Collections.Generic.List[string]
+
+    if ((Test-Path -LiteralPath $licensePath) -and ((Get-Item -LiteralPath $licensePath).Length -gt 0)) {
+        $licText = Get-Content -LiteralPath $licensePath -Raw -Encoding UTF8
+        if (($licText -match "MIT License") -and ($licText -match "Dongyurocket")) {
+            $licenseOk = $true
+        } else {
+            $notes.Add("Bundled LICENSE missing MIT License or Dongyurocket attribution.") | Out-Null
+        }
+    } else {
+        $notes.Add("Bundled LICENSE missing or empty in $DirPath.") | Out-Null
+    }
+
+    if ((Test-Path -LiteralPath $noticePath) -and ((Get-Item -LiteralPath $noticePath).Length -gt 0)) {
+        $notText = Get-Content -LiteralPath $noticePath -Raw -Encoding UTF8
+        if ($notText -match "Dongyurocket") {
+            $noticeOk = $true
+        } else {
+            $notes.Add("Bundled NOTICE missing Dongyurocket attribution.") | Out-Null
+        }
+    } else {
+        $notes.Add("Bundled NOTICE missing or empty in $DirPath.") | Out-Null
+    }
+
+    return [PSCustomObject]@{
+        licensePresent = $licenseOk
+        noticePresent  = $noticeOk
+        passed         = ($licenseOk -and $noticeOk)
+        notes          = $notes.ToArray()
+    }
+}
+
+function Test-ExePeMetadata {
+    param(
+        [Parameter(Mandatory = $true)][string]$BinaryPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion,
+        [string]$ExpectedCompany = "Dongyurocket",
+        [string]$ExpectedCopyrightToken = "Dongyurocket",
+        [bool]$RequireCompany = $true
+    )
+
+    $vi = (Get-Item -LiteralPath $BinaryPath).VersionInfo
+    $company = if ($null -ne $vi.CompanyName) { $vi.CompanyName.Trim() } else { "" }
+    $copyright = if ($null -ne $vi.LegalCopyright) { $vi.LegalCopyright.Trim() } else { "" }
+    $fileVer = if ($null -ne $vi.FileVersion) { $vi.FileVersion.Trim() } else { "" }
+    $prodVer = if ($null -ne $vi.ProductVersion) { $vi.ProductVersion.Trim() } else { "" }
+
+    $companyOk = if ($RequireCompany) {
+        (-not [string]::IsNullOrWhiteSpace($company)) -and ($company -eq $ExpectedCompany)
+    } else {
+        [string]::IsNullOrWhiteSpace($company) -or ($company -eq $ExpectedCompany)
+    }
+    $copyrightOk = (-not [string]::IsNullOrWhiteSpace($copyright)) -and ($copyright -match [regex]::Escape($ExpectedCopyrightToken))
+    $verRegex = '^' + [regex]::Escape($ExpectedVersion) + '(\.0)?(\b|$)'
+    $versionOk = ($fileVer -match $verRegex) -or ($prodVer -match $verRegex)
+
+    $notes = New-Object System.Collections.Generic.List[string]
+    if (-not $companyOk) {
+        $notes.Add(("PE CompanyName mismatch on {0}: actual='{1}', expected='{2}'." -f (Split-Path -Leaf $BinaryPath), $company, $ExpectedCompany)) | Out-Null
+    }
+    if (-not $copyrightOk) {
+        $notes.Add(("PE LegalCopyright missing or lacks '{0}' on {1}: actual='{2}'." -f $ExpectedCopyrightToken, (Split-Path -Leaf $BinaryPath), $copyright)) | Out-Null
+    }
+    if (-not $versionOk) {
+        $notes.Add(("PE Version mismatch on {0}: FileVersion='{1}', ProductVersion='{2}', expected='{3}'." -f (Split-Path -Leaf $BinaryPath), $fileVer, $prodVer, $ExpectedVersion)) | Out-Null
+    }
+
+    return [PSCustomObject]@{
+        path           = (Split-Path -Leaf $BinaryPath)
+        companyName    = $company
+        legalCopyright = $copyright
+        fileVersion    = $fileVer
+        productVersion = $prodVer
+        companyOk      = $companyOk
+        copyrightOk    = $copyrightOk
+        versionOk      = $versionOk
+        passed         = ($companyOk -and $copyrightOk -and $versionOk)
+        notes          = $notes.ToArray()
+    }
+}
+
 $RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 $DesktopDir = Join-Path $RepoRoot "desktop"
 $TauriConfPath = Join-Path $DesktopDir "src-tauri\tauri.conf.json"
 
-$Version = "2.0.0"
+$Version = "2.0.1"
+$ExpectedPublisher = "Dongyurocket"
+$TauriConf = $null
+$InstallerLegalConfigOk = $true
 if (Test-Path -LiteralPath $TauriConfPath) {
     $TauriConf = Get-Content -LiteralPath $TauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ((Has-JsonProperty -Object $TauriConf -Name "version") -and (-not [string]::IsNullOrWhiteSpace([string]$TauriConf.version))) {
         $Version = [string]$TauriConf.version
+    }
+    if ((Has-JsonProperty -Object $TauriConf -Name "bundle") -and ($null -ne $TauriConf.bundle)) {
+        if ((Has-JsonProperty -Object $TauriConf.bundle -Name "publisher") -and (-not [string]::IsNullOrWhiteSpace([string]$TauriConf.bundle.publisher))) {
+            $ExpectedPublisher = [string]$TauriConf.bundle.publisher
+        }
+        $hasLicFile = (Has-JsonProperty -Object $TauriConf.bundle -Name "licenseFile") -and (-not [string]::IsNullOrWhiteSpace([string]$TauriConf.bundle.licenseFile))
+        $hasRes = (Has-JsonProperty -Object $TauriConf.bundle -Name "resources") -and ($null -ne $TauriConf.bundle.resources)
+        $hasLicRes = $false
+        $hasNoticeRes = $false
+        if ($hasRes) {
+            foreach ($prop in $TauriConf.bundle.resources.PSObject.Properties) {
+                if ([string]$prop.Value -eq "LICENSE") { $hasLicRes = $true }
+                if ([string]$prop.Value -eq "NOTICE") { $hasNoticeRes = $true }
+            }
+        }
+        $InstallerLegalConfigOk = ($hasLicFile -and $hasLicRes -and $hasNoticeRes)
     }
 }
 
@@ -329,18 +439,33 @@ $BinaryBytes = $null
 $BinarySha = $null
 $PortableResult = $null
 $InstalledResult = $null
+$PortableLegalCheck = $null
+$ExePeCheck = $null
+$InstallerPeCheck = $null
 $RepoDataUntouched = $false
 $TopNotes = New-Object System.Collections.Generic.List[string]
 
+if (-not $InstallerLegalConfigOk) {
+    $TopNotes.Add("tauri.conf.json missing bundle.licenseFile or bundle.resources mapping for LICENSE/NOTICE.") | Out-Null
+}
+
 try {
+    $UsedPortableZip = $false
     if (-not [string]::IsNullOrWhiteSpace($ExePath)) {
         if (-not (Test-Path -LiteralPath $ExePath)) {
             throw "Specified -ExePath does not exist: $ExePath"
         }
         Copy-Item -LiteralPath $ExePath -Destination $PortableExe -Force
         [System.IO.File]::WriteAllBytes($PortableFlag, [byte[]]@())
+        foreach ($lf in @("LICENSE", "NOTICE")) {
+            $adjacent = Join-Path (Split-Path -Parent $ExePath) $lf
+            if (Test-Path -LiteralPath $adjacent) {
+                Copy-Item -LiteralPath $adjacent -Destination (Join-Path $PortableDir $lf) -Force
+            }
+        }
     } elseif ($PortableZipInfo) {
         Expand-Archive -LiteralPath $PortableZipInfo.FullName -DestinationPath $PortableDir -Force
+        $UsedPortableZip = $true
     } else {
         $FallbackExe = Find-FirstExistingPath @(
             (Join-Path $DesktopDir "src-tauri\target\release\BiliWave.exe"),
@@ -361,6 +486,40 @@ try {
     }
     if (-not (Test-Path -LiteralPath $PortableFlag)) {
         throw "portable.flag missing in portable sandbox: $PortableFlag"
+    }
+
+    # Verify bundled LICENSE & NOTICE (mandatory for portable ZIP; checked when present otherwise)
+    $PortableLegalCheck = Test-LegalFilesInDirectory -DirPath $PortableDir
+    if (-not $UsedPortableZip -and (-not $PortableLegalCheck.passed)) {
+        $TopNotes.Add("Portable ZIP not used; LICENSE/NOTICE not found adjacent to standalone EXE.") | Out-Null
+    }
+    foreach ($n in $PortableLegalCheck.notes) {
+        $TopNotes.Add($n) | Out-Null
+    }
+
+    # Verify EXE PE VersionInfo (LegalCopyright, CompanyName, Version)
+    $ExePeCheck = Test-ExePeMetadata `
+        -BinaryPath $PortableExe `
+        -ExpectedVersion $Version `
+        -ExpectedCompany $ExpectedPublisher `
+        -ExpectedCopyrightToken $ExpectedPublisher
+    foreach ($n in $ExePeCheck.notes) {
+        $TopNotes.Add($n) | Out-Null
+    }
+
+    if ($InstallerInfo) {
+        # Tauri v2's built-in NSIS template writes LegalCopyright and FileVersion/ProductVersion
+        # into the setup bootstrapper PE header (and Publisher into the Uninstall registry key),
+        # while omitting VIAddVersionKey CompanyName; enforce CompanyName strictly on BiliWave.exe.
+        $InstallerPeCheck = Test-ExePeMetadata `
+            -BinaryPath $InstallerInfo.FullName `
+            -ExpectedVersion $Version `
+            -ExpectedCompany $ExpectedPublisher `
+            -ExpectedCopyrightToken $ExpectedPublisher `
+            -RequireCompany $false
+        foreach ($n in $InstallerPeCheck.notes) {
+            $TopNotes.Add($n) | Out-Null
+        }
     }
 
     # Stage Installed-mode copy explicitly WITHOUT portable.flag
@@ -403,7 +562,9 @@ finally {
 
 $TotalLingering = $PortableResult.lingeringProcesses + $InstalledResult.lingeringProcesses
 $TotalPythonChildren = $PortableResult.pythonChildrenDetected + $InstalledResult.pythonChildrenDetected
-$Passed = $PythonExcluded -and $PortableResult.passed -and $InstalledResult.passed -and $RepoDataUntouched
+$LegalFilesOk = $InstallerLegalConfigOk -and ($null -ne $PortableLegalCheck) -and $PortableLegalCheck.passed
+$PeMetadataOk = ($null -ne $ExePeCheck) -and $ExePeCheck.passed -and (($null -eq $InstallerPeCheck) -or $InstallerPeCheck.passed)
+$Passed = $PythonExcluded -and $LegalFilesOk -and $PeMetadataOk -and $PortableResult.passed -and $InstalledResult.passed -and $RepoDataUntouched
 
 $AllNotes = @($TopNotes) + @($PortableResult.notes) + @($InstalledResult.notes)
 
@@ -413,6 +574,12 @@ $Report = [PSCustomObject]@{
     verifiedAtUtc          = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
     pythonExcluded         = $PythonExcluded
     pythonChildrenDetected = $TotalPythonChildren
+    legalFilesOk           = $LegalFilesOk
+    installerLegalConfigOk = $InstallerLegalConfigOk
+    portableLegalCheck     = $PortableLegalCheck
+    peMetadataOk           = $PeMetadataOk
+    exePeMetadata          = $ExePeCheck
+    installerPeMetadata    = $InstallerPeCheck
     repoDataUntouched      = $RepoDataUntouched
     lingeringProcesses     = $TotalLingering
     portable               = $PortableResult
@@ -433,6 +600,8 @@ if ($Json) {
     $SummaryRows = @(
         [PSCustomObject]@{ Check = "Python excluded from PATH"; Result = $PythonExcluded },
         [PSCustomObject]@{ Check = "Python child processes spawned"; Result = $TotalPythonChildren },
+        [PSCustomObject]@{ Check = "MIT LICENSE & NOTICE bundled (non-empty)"; Result = $LegalFilesOk },
+        [PSCustomObject]@{ Check = "EXE PE LegalCopyright/CompanyName/Version"; Result = $PeMetadataOk },
         [PSCustomObject]@{ Check = "Portable mode pass (./data/library.json)"; Result = $PortableResult.passed },
         [PSCustomObject]@{ Check = "Installed mode pass (AppData + LocalAppData/cache)"; Result = $InstalledResult.passed },
         [PSCustomObject]@{ Check = "Repo data/ untouched"; Result = $RepoDataUntouched },

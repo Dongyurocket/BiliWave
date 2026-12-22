@@ -102,6 +102,7 @@ pub fn sign_wbi_params(params: &[(String, String)], mixin_key: &str) -> String {
 /// 调试输出不打印密钥内容。
 pub struct WbiKeyCache {
     inner: Mutex<Option<CachedWbiKey>>,
+    refresh_lock: tokio::sync::Mutex<()>,
     ttl: Duration,
 }
 
@@ -120,6 +121,7 @@ impl WbiKeyCache {
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             inner: Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
             ttl,
         }
     }
@@ -156,6 +158,38 @@ impl WbiKeyCache {
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = None;
+    }
+
+    /// 仅当当前缓存密钥等于 `stale_key` 时清除，防止并发重签时误清其他任务刚刷新的新密钥。
+    pub fn clear_if_matches(&self, stale_key: &str) -> bool {
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.as_ref().map(|cached| cached.key.as_str()) == Some(stale_key) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 读取有效密钥；缺失或过期时在异步单飞互斥锁保护下执行一次刷新（防并发惊群）。
+    pub async fn get_or_refresh<F, Fut>(&self, fetch: F) -> Result<String, CoreError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, CoreError>>,
+    {
+        if let Some(key) = self.get() {
+            return Ok(key);
+        }
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if let Some(key) = self.get() {
+            return Ok(key);
+        }
+        let key = fetch().await?;
+        self.set(key.clone());
+        Ok(key)
     }
 
     /// 判断缓存当前是否持有有效密钥。

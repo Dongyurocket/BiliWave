@@ -8,46 +8,228 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.TransferListener
-import java.util.concurrent.ConcurrentHashMap
+import androidx.media3.datasource.cache.CacheDataSink
+import androidx.media3.datasource.cache.CacheDataSource
+import com.biliwave.android.core.BiliWaveCoreGateway
+import com.biliwave.android.core.ResolvedStream
+import kotlinx.coroutines.runBlocking
+import java.io.IOException
+import java.net.URI
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
- * Process-local registry mapping active Bilibili stream URIs to their per-stream HTTP headers
- * (including `User-Agent`, `Referer`, `Origin`, and optional `Cookie`).
- *
- * Keeping cookies out of `MediaItem` public metadata prevents sensitive credentials from
- * leaking via MediaSession broadcasts or system logs.
+ * Custom internal URI scheme for Media3 Timeline entries (`biliwave://track/{trackId}`),
+ * allowing ALL online Bilibili tracks in the queue to live inside ExoPlayer's native Timeline
+ * and resolve fresh CDN URLs lazily via [ResolvingDataSource] during playback or track switch.
  */
-object StreamHeaderRegistry {
-    private val headersByUri = ConcurrentHashMap<String, Map<String, String>>()
+object BiliWaveStreamUri {
+    const val SCHEME = "biliwave"
+    const val HOST_TRACK = "track"
 
-    fun register(url: String, headers: Map<String, String>) {
-        if (url.isBlank()) return
-        headersByUri[url] = headers.toMap()
+    fun buildTrackUri(trackId: String): Uri =
+        Uri.Builder()
+            .scheme(SCHEME)
+            .authority(HOST_TRACK)
+            .appendPath(trackId)
+            .build()
+
+    fun buildTrackUriString(trackId: String): String = "$SCHEME://$HOST_TRACK/$trackId"
+
+    fun extractTrackId(uri: Uri?): String? {
+        if (uri == null || uri.scheme != SCHEME || uri.host != HOST_TRACK) return null
+        return uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() }
     }
 
-    fun resolveFor(uri: Uri?): Map<String, String> {
-        val base = BiliHeaderConstants.defaultStreamHeaders()
-        val extra = uri?.toString()?.let { headersByUri[it] } ?: return base
-        return base + extra
-    }
-
-    fun clear() {
-        headersByUri.clear()
+    fun extractTrackIdFromString(rawUri: String?): String? {
+        if (rawUri.isNullOrBlank()) return null
+        val prefix = "$SCHEME://$HOST_TRACK/"
+        if (!rawUri.startsWith(prefix)) return null
+        return rawUri.removePrefix(prefix).substringBefore('?').substringBefore('/').takeIf { it.isNotBlank() }
     }
 }
 
 /**
- * Custom Media3 [DataSource.Factory] wrapping [DefaultHttpDataSource.Factory] + [DefaultDataSource.Factory].
+ * Bounded process-local LRU registry mapping active Bilibili stream URLs/trackIds to their
+ * per-stream HTTP headers (`User-Agent`, `Referer`, `Origin`, and optional `Cookie`).
  *
- * - For HTTP/HTTPS URLs: attaches Bilibili `User-Agent`, `Referer: https://www.bilibili.com/`,
- *   `Origin: https://www.bilibili.com`, and per-stream `Cookie` headers via [StreamHeaderRegistry].
- * - For `file://` and `content://` URIs: delegates seamlessly to local file data sources.
+ * - Bounded to [MAX_ENTRIES] (32) entries so long listening sessions never grow memory unboundedly.
+ * - Cookies are strictly restricted to trusted Bilibili CDN/API hosts.
+ */
+object StreamHeaderRegistry {
+    const val MAX_ENTRIES = 32
+
+    private val lock = Any()
+    private val headersByKey = object : LinkedHashMap<String, Map<String, String>>(MAX_ENTRIES + 4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean {
+            return size > MAX_ENTRIES
+        }
+    }
+
+    fun register(url: String, headers: Map<String, String>, trackId: String? = null) {
+        if (url.isBlank() && trackId.isNullOrBlank()) return
+        val copy = headers.toMap()
+        synchronized(lock) {
+            if (url.isNotBlank()) {
+                headersByKey[url] = copy
+            }
+            if (!trackId.isNullOrBlank()) {
+                headersByKey["track:$trackId"] = copy
+            }
+        }
+    }
+
+    fun resolveFor(uri: Uri?, trackId: String? = null): Map<String, String> =
+        resolveForUrl(uri?.toString(), trackId)
+
+    fun resolveForUrl(rawUrl: String?, trackId: String? = null): Map<String, String> {
+        val base = BiliHeaderConstants.defaultStreamHeaders()
+        val extra = synchronized(lock) {
+            rawUrl?.let { headersByKey[it] }
+                ?: trackId?.let { headersByKey["track:$it"] }
+        } ?: return base
+
+        val host = extractHost(rawUrl)
+        val trustedForCookie = isTrustedBilibiliHost(host)
+        val merged = LinkedHashMap<String, String>(base.size + extra.size)
+        merged.putAll(base)
+        for ((k, v) in extra) {
+            if (k.equals(BiliHeaderConstants.HEADER_COOKIE, ignoreCase = true) && !trustedForCookie) {
+                continue
+            }
+            merged[k] = v
+        }
+        return merged
+    }
+
+    fun size(): Int = synchronized(lock) { headersByKey.size }
+
+    fun clear() {
+        synchronized(lock) {
+            headersByKey.clear()
+        }
+    }
+
+    internal fun extractHost(rawUrl: String?): String {
+        if (rawUrl.isNullOrBlank()) return ""
+        return runCatching { URI(rawUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+    }
+
+    internal fun isTrustedBilibiliHost(host: String): Boolean {
+        val clean = host.trim().lowercase()
+        if (clean.isEmpty()) return false
+        return TRUSTED_HOST_SUFFIXES.any { suffix ->
+            clean == suffix || clean.endsWith(".$suffix")
+        }
+    }
+
+    private val TRUSTED_HOST_SUFFIXES = listOf(
+        "bilibili.com",
+        "bilivideo.com",
+        "bilivideo.cn",
+        "hdslb.com",
+        "acgvideo.com",
+        "akamaized.net",
+    )
+}
+
+/**
+ * Bounded process-local cache of resolved streams with proactive expiration tracking and
+ * `forceRefresh` signaling between [PlaybackController] (403 recovery) and [ResolvingDataSource].
+ */
+object StreamResolutionRegistry {
+    const val MAX_ENTRIES = 64
+
+    fun interface Listener {
+        fun onStreamResolved(trackId: String, stream: ResolvedStream)
+    }
+
+    private val lock = Any()
+    private val resolvedByTrack = object : LinkedHashMap<String, ResolvedStream>(MAX_ENTRIES + 4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ResolvedStream>?): Boolean {
+            return size > MAX_ENTRIES
+        }
+    }
+    private val forceRefreshPending = mutableSetOf<String>()
+    private val listeners = CopyOnWriteArraySet<Listener>()
+
+    fun addListener(listener: Listener) {
+        listeners += listener
+    }
+
+    fun removeListener(listener: Listener) {
+        listeners -= listener
+    }
+
+    fun put(trackId: String, stream: ResolvedStream) {
+        synchronized(lock) {
+            resolvedByTrack[trackId] = stream
+            forceRefreshPending.remove(trackId)
+        }
+        if (stream.headers.isNotEmpty()) {
+            StreamHeaderRegistry.register(stream.url, stream.headers, trackId = trackId)
+        }
+        listeners.forEach { it.onStreamResolved(trackId, stream) }
+    }
+
+    fun getValid(trackId: String, nowEpochSec: Long = System.currentTimeMillis() / 1000L): ResolvedStream? {
+        synchronized(lock) {
+            if (forceRefreshPending.contains(trackId)) return null
+            val cached = resolvedByTrack[trackId] ?: return null
+            if (cached.isExpired(nowEpochSec = nowEpochSec, safetyMarginSec = 120L)) {
+                resolvedByTrack.remove(trackId)
+                return null
+            }
+            return cached
+        }
+    }
+
+    fun requestForceRefresh(trackId: String) {
+        synchronized(lock) {
+            resolvedByTrack.remove(trackId)
+            forceRefreshPending.add(trackId)
+        }
+    }
+
+    fun consumeForceRefresh(trackId: String): Boolean {
+        synchronized(lock) {
+            return forceRefreshPending.remove(trackId)
+        }
+    }
+
+    fun invalidate(trackId: String) {
+        synchronized(lock) {
+            resolvedByTrack.remove(trackId)
+            forceRefreshPending.remove(trackId)
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            resolvedByTrack.clear()
+            forceRefreshPending.clear()
+        }
+    }
+}
+
+/**
+ * Custom Media3 [DataSource.Factory] wrapping:
+ * 1. Local `file://` / `content://` direct pass-through via [DefaultDataSource] (avoids duplicating local audio into cache).
+ * 2. Media3 [CacheDataSource] backed by [MediaCacheManager.cache] (`SimpleCache`) using per-track cache keys
+ *    so cached tracks play 100% offline with zero network calls and zero double-downloads.
+ * 3. Upstream [ResolvingDataSource] that resolves `biliwave://track/{trackId}` lazily via [BiliWaveCoreGateway]
+ *    (with proactive TTL refresh and 403 force-refresh support) and injects Bilibili CDN headers via [StreamHeaderRegistry].
  */
 @OptIn(UnstableApi::class)
 class BiliHttpDataSourceFactory(
     private val context: Context,
+    private val gatewayProvider: () -> BiliWaveCoreGateway,
+    private val cacheManager: MediaCacheManager,
+    private val onCacheUpdated: (() -> Unit)? = null,
 ) : DataSource.Factory {
+
+    private val appContext = context.applicationContext
 
     private val httpFactory: DefaultHttpDataSource.Factory = DefaultHttpDataSource.Factory()
         .setUserAgent(BiliHeaderConstants.DEFAULT_USER_AGENT)
@@ -56,10 +238,125 @@ class BiliHttpDataSourceFactory(
         .setReadTimeoutMs(20_000)
         .setDefaultRequestProperties(BiliHeaderConstants.defaultStreamHeaders())
 
+    private val localDataSourceFactory = DefaultDataSource.Factory(appContext)
+
+    private val resolvingUpstreamFactory: DataSource.Factory = ResolvingDataSource.Factory(
+        DataSource.Factory {
+            val perStreamHttp = PerStreamHeaderHttpDataSource(httpFactory)
+            DefaultDataSource.Factory(appContext, DataSource.Factory { perStreamHttp }).createDataSource()
+        },
+        object : ResolvingDataSource.Resolver {
+            override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
+                val trackId = BiliWaveStreamUri.extractTrackId(dataSpec.uri) ?: return dataSpec
+                val shouldForceRefresh = StreamResolutionRegistry.consumeForceRefresh(trackId)
+                val cached = if (!shouldForceRefresh) {
+                    StreamResolutionRegistry.getValid(trackId)
+                } else {
+                    null
+                }
+
+                val resolved = cached ?: try {
+                    runBlocking {
+                        gatewayProvider().resolveAudioStream(trackId, forceRefresh = shouldForceRefresh)
+                    }.also { fresh ->
+                        StreamResolutionRegistry.put(trackId, fresh)
+                    }
+                } catch (err: Throwable) {
+                    throw IOException(err.message ?: "音频流解析失败", err)
+                }
+
+                if (resolved.url.isBlank()) {
+                    throw IOException("解析到空音频流地址")
+                }
+
+                val resolvedUri = Uri.parse(resolved.url)
+                val cacheKey = dataSpec.key ?: MediaCacheManager.cacheKeyForTrackId(trackId)
+                return dataSpec.buildUpon()
+                    .setUri(resolvedUri)
+                    .setKey(cacheKey)
+                    .build()
+            }
+        },
+    )
+
     override fun createDataSource(): DataSource {
-        val perStreamHttp = PerStreamHeaderHttpDataSource(httpFactory)
-        return DefaultDataSource.Factory(context.applicationContext, DataSource.Factory { perStreamHttp })
-            .createDataSource()
+        val cacheSource = buildCacheDataSource()
+        val localSource = localDataSourceFactory.createDataSource()
+        return RoutingDataSource(
+            localSource = localSource,
+            cachedOnlineSource = cacheSource,
+            onClosedAfterOnlineRead = {
+                cacheManager.refreshStats()
+                onCacheUpdated?.invoke()
+            },
+        )
+    }
+
+    private fun buildCacheDataSource(): DataSource {
+        val builder = CacheDataSource.Factory()
+            .setCache(cacheManager.cache)
+            .setUpstreamDataSourceFactory(resolvingUpstreamFactory)
+            .setCacheReadDataSourceFactory(DefaultDataSource.Factory(appContext))
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
+        if (cacheManager.isAutoCacheEnabled()) {
+            builder.setCacheWriteDataSinkFactory(
+                CacheDataSink.Factory()
+                    .setCache(cacheManager.cache)
+                    .setFragmentSize(CacheDataSink.DEFAULT_FRAGMENT_SIZE),
+            )
+        } else {
+            builder.setCacheWriteDataSinkFactory(null)
+        }
+        return builder.createDataSource()
+    }
+
+    /**
+     * Routes `file://` and `content://` directly to local storage while sending `biliwave://`
+     * and `http(s)://` through [CacheDataSource] -> [ResolvingDataSource].
+     */
+    private class RoutingDataSource(
+        private val localSource: DataSource,
+        private val cachedOnlineSource: DataSource,
+        private val onClosedAfterOnlineRead: () -> Unit,
+    ) : DataSource {
+
+        private var activeSource: DataSource = cachedOnlineSource
+        private var openedOnline: Boolean = false
+        private val transferListeners = mutableListOf<TransferListener>()
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            transferListeners += transferListener
+            localSource.addTransferListener(transferListener)
+            cachedOnlineSource.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            val scheme = dataSpec.uri.scheme?.lowercase()
+            val isDirectLocal = scheme == "file" || scheme == "content"
+            activeSource = if (isDirectLocal) localSource else cachedOnlineSource
+            openedOnline = !isDirectLocal
+            return activeSource.open(dataSpec)
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            activeSource.read(buffer, offset, length)
+
+        override fun getUri(): Uri? = activeSource.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> = activeSource.responseHeaders
+
+        override fun close() {
+            val notify = openedOnline
+            openedOnline = false
+            try {
+                activeSource.close()
+            } finally {
+                if (notify) {
+                    runCatching { onClosedAfterOnlineRead() }
+                }
+            }
+        }
     }
 
     private class PerStreamHeaderHttpDataSource(
@@ -75,7 +372,8 @@ class BiliHttpDataSourceFactory(
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val headers = StreamHeaderRegistry.resolveFor(dataSpec.uri)
+            val trackId = dataSpec.key?.removePrefix(MediaCacheManager.CACHE_KEY_PREFIX)
+            val headers = StreamHeaderRegistry.resolveFor(dataSpec.uri, trackId = trackId)
             val source = delegateFactory.createDataSource()
             headers.forEach { (key, value) ->
                 source.setRequestProperty(key, value)

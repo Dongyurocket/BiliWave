@@ -23,7 +23,17 @@ async fn health_library_defaults_and_v1_disk_schema() {
     assert_eq!(status, 200);
     assert_eq!(
         health,
-        json!({"ok": true, "app": "BiliWave", "version": "1.0.0", "tracks": 0})
+        json!({
+            "ok": true,
+            "app": "BiliWave",
+            "version": "1.0.0",
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "tracks": 0,
+            "capabilities": {
+                "whisperTranscribe": false,
+                "ytDlpConfigured": false
+            }
+        })
     );
 
     let (status, library) = env.get_json("/api/library").await;
@@ -879,6 +889,10 @@ async fn open_external_validates_scheme_and_uses_injected_opener() {
         "http://",
         "/relative/path",
         "",
+        "https://example.com/a\nb",
+        "https://example.com/a\r\nb",
+        "https://example.com/a\0b",
+        "https://example.com/a\x7fb",
     ];
     for url in unsafe_urls {
         let (status, body) = env
@@ -904,11 +918,18 @@ async fn open_external_validates_scheme_and_uses_injected_opener() {
         )
         .await;
     assert_eq!(status, 200);
+    // 含 shell 元字符（& / | / %COMSPEC%）的合法 URL 原样单字符串传递给 opener，不经 cmd 拆分。
+    let metachar_url = "https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=30&x=a|b&env=%COMSPEC%";
+    let (status, _) = env
+        .post_json("/api/open_external", json!({"url": metachar_url}))
+        .await;
+    assert_eq!(status, 200);
     assert_eq!(
         *urls.lock().unwrap(),
         vec![
             "https://example.com/watch?v=1".to_string(),
-            "http://localhost:8080/path".to_string()
+            "http://localhost:8080/path".to_string(),
+            metachar_url.to_string(),
         ]
     );
 }
@@ -986,7 +1007,7 @@ async fn resolve_bilibili_links_and_external_ytdlp() {
         "非 B 站链接需要配置外部 yt-dlp 支持"
     );
 
-    // 配置假 yt-dlp 可执行脚本后走 --dump-single-json。
+    // 配置假 yt-dlp 可执行文件后走 --dump-single-json；Windows 禁止 .cmd/.bat 脚本。
     let tools = common::TempDir::new("fake-ytdlp");
     let fixture = tools.path().join("fixture.json");
     std::fs::write(
@@ -1001,16 +1022,59 @@ async fn resolve_bilibili_links_and_external_ytdlp() {
         .unwrap(),
     )
     .unwrap();
+    #[cfg(windows)]
+    {
+        let marker = tools.path().join("should_not_run.txt");
+        let cmd_script = tools.path().join("evil-ytdlp.cmd");
+        std::fs::write(
+            &cmd_script,
+            format!("@echo off\r\necho pwned > \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        let env_cmd = TestLayout::new("resolve-ytdlp-reject-cmd")
+            .start(move |config| config.with_yt_dlp_path(Some(cmd_script)))
+            .await;
+        let (status, rejected) = env_cmd
+            .post_json(
+                "/api/resolve",
+                json!({"input": "https://example.com/watch?v=1&x=%COMSPEC%"}),
+            )
+            .await;
+        assert_eq!(status, 400);
+        assert!(rejected["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(".bat/.cmd"));
+        assert!(!marker.exists(), ".cmd 脚本绝不能被执行");
+    }
     let script = {
         #[cfg(windows)]
         {
-            let path = tools.path().join("fake-ytdlp.cmd");
+            let src = tools.path().join("fake_ytdlp.rs");
+            let exe = tools.path().join("fake-ytdlp.exe");
             std::fs::write(
-                &path,
-                "@echo off\r\nif \"%1\"==\"--dump-single-json\" (\r\n  type \"%~dp0fixture.json\"\r\n) else (\r\n  exit /b 9\r\n)\r\n",
+                &src,
+                r#"fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) != Some("--dump-single-json") {
+        std::process::exit(9);
+    }
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let content = std::fs::read_to_string(dir.join("fixture.json")).unwrap();
+    print!("{content}");
+}
+"#,
             )
             .unwrap();
-            path
+            let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+            let compiled = std::process::Command::new(rustc)
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("编译测试用 fake-ytdlp.exe");
+            assert!(compiled.success(), "编译 fake-ytdlp.exe 失败");
+            exe
         }
         #[cfg(unix)]
         {
@@ -1495,4 +1559,235 @@ async fn ups_add_deduplicates_lists_and_deletes_with_mock_card() {
     let disk: Value =
         serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
     assert_eq!(disk["settings"]["priorityUps"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn patch_settings_empty_sessdata_and_auth_status_clear_stale_user_and_invalid_patch_preserves_credentials() {
+    let layout = TestLayout::new("settings-auth-consistency");
+    std::fs::create_dir_all(&layout.data_dir).unwrap();
+    // 模拟历史 library.json 残留 settings.user，但凭据存储里已无 SESSDATA。
+    let stale_doc = json!({
+        "version": 1,
+        "tracks": [],
+        "playlists": [],
+        "settings": {
+            "user": {"mid": 123456, "uname": "陈旧残留用户"}
+        }
+    });
+    std::fs::write(
+        layout.data_dir.join("library.json"),
+        serde_json::to_string_pretty(&stale_doc).unwrap(),
+    )
+    .unwrap();
+    let env = layout.start(|config| config).await;
+
+    // GET /api/auth/status 无 Cookie 时同步清理残留 settings.user（对齐 server.py C-P1-6）。
+    let (status, auth) = env.get_json("/api/auth/status").await;
+    assert_eq!(status, 200);
+    assert_eq!(auth["loggedIn"], false);
+    assert_eq!(auth["hasCookie"], false);
+    assert_eq!(auth["user"], Value::Null);
+    let disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
+    assert_eq!(disk["settings"]["user"], Value::Null);
+
+    // 写入凭据与 user 资料。
+    let (status, _) = env
+        .patch_json(
+            "/api/settings",
+            json!({
+                "sessdata": "placeholder-valid-sess",
+                "user": {"mid": 999, "uname": "已登录用户"}
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        env.layout.credentials.load("SESSDATA").unwrap().as_deref(),
+        Some("placeholder-valid-sess")
+    );
+
+    // 非法设置补丁（volume 类型非法）不得脏写凭据存储（C-P1-4）。
+    let (status, bad_patch) = env
+        .patch_json(
+            "/api/settings",
+            json!({
+                "sessdata": "placeholder-dirty-sess",
+                "volume": "not-a-number"
+            }),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert!(bad_patch["error"].is_string());
+    assert_eq!(
+        env.layout.credentials.load("SESSDATA").unwrap().as_deref(),
+        Some("placeholder-valid-sess"),
+        "非法设置补丁不得污染 CredentialStore"
+    );
+
+    // PATCH /api/settings 传空 sessdata 时同步删除凭据并清理 settings.user（C-P1-6）。
+    let (status, cleared) = env
+        .patch_json("/api/settings", json!({"sessdata": "   "}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(cleared["settings"]["hasCookie"], false);
+    assert_eq!(cleared["settings"]["user"], Value::Null);
+    assert_eq!(env.layout.credentials.load("SESSDATA").unwrap(), None);
+    let disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
+    assert_eq!(disk["settings"]["user"], Value::Null);
+}
+
+#[tokio::test]
+async fn dynamic_ytdlp_settings_priority_health_capability_and_timeout_kills_process() {
+    use std::time::{Duration, Instant};
+
+    let tools = common::TempDir::new("dynamic-ytdlp");
+    let fixture = tools.path().join("fixture.json");
+    std::fs::write(
+        &fixture,
+        serde_json::to_string(&json!({
+            "title": "动态配置曲目",
+            "uploader": "动态UP",
+            "thumbnail": "http://127.0.0.1/thumb.jpg",
+            "duration": 99,
+            "url": "http://127.0.0.1/dynamic.m4a"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (fast_exe, slow_exe) = {
+        #[cfg(windows)]
+        {
+            let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+            let fast_src = tools.path().join("fast_ytdlp.rs");
+            let fast_exe = tools.path().join("fast-ytdlp.exe");
+            std::fs::write(
+                &fast_src,
+                r#"fn main() {
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let content = std::fs::read_to_string(dir.join("fixture.json")).unwrap();
+    print!("{content}");
+}
+"#,
+            )
+            .unwrap();
+            assert!(std::process::Command::new(&rustc)
+                .arg(&fast_src)
+                .arg("-o")
+                .arg(&fast_exe)
+                .status()
+                .unwrap()
+                .success());
+
+            let slow_src = tools.path().join("slow_ytdlp.rs");
+            let slow_exe = tools.path().join("slow-ytdlp.exe");
+            std::fs::write(
+                &slow_src,
+                r#"fn main() {
+    std::thread::sleep(std::time::Duration::from_secs(10));
+}
+"#,
+            )
+            .unwrap();
+            assert!(std::process::Command::new(&rustc)
+                .arg(&slow_src)
+                .arg("-o")
+                .arg(&slow_exe)
+                .status()
+                .unwrap()
+                .success());
+            (fast_exe, slow_exe)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fast = tools.path().join("fast-ytdlp.sh");
+            std::fs::write(&fast, "#!/bin/sh\ncat \"$(dirname \"$0\")/fixture.json\"\n").unwrap();
+            let mut perms = std::fs::metadata(&fast).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fast, perms).unwrap();
+
+            let slow = tools.path().join("slow-ytdlp.sh");
+            std::fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
+            let mut perms = std::fs::metadata(&slow).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&slow, perms).unwrap();
+            (fast, slow)
+        }
+    };
+
+    let env = TestLayout::new("dynamic-ytdlp-env")
+        .start(|config| config.with_yt_dlp_timeout(Duration::from_millis(300)))
+        .await;
+
+    // 初始未配置 yt-dlp：/api/health 能力位为 false。
+    let (status, health) = env.get_json("/api/health").await;
+    assert_eq!(status, 200);
+    assert_eq!(health["capabilities"]["ytDlpConfigured"], false);
+    assert_eq!(health["capabilities"]["whisperTranscribe"], false);
+
+    // 动态写入 Settings.extra["ytDlpPath"] 后无需重启即可生效并反映在 /api/health。
+    let (status, _) = env
+        .patch_json(
+            "/api/settings",
+            json!({"ytDlpPath": fast_exe.to_string_lossy().to_string()}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, health) = env.get_json("/api/health").await;
+    assert_eq!(status, 200);
+    assert_eq!(health["capabilities"]["ytDlpConfigured"], true);
+
+    let (status, resolved) = env
+        .post_json(
+            "/api/resolve",
+            json!({"input": "https://example.com/dynamic"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(resolved["title"], "动态配置曲目");
+    assert_eq!(resolved["items"][0]["directUrl"], "http://127.0.0.1/dynamic.m4a");
+
+    // 动态配置为 .cmd 脚本被拒绝且能力位回落 false。
+    let bad_cmd = tools.path().join("bad-ytdlp.cmd");
+    std::fs::write(&bad_cmd, "@echo off\r\necho bad\r\n").unwrap();
+    let (status, _) = env
+        .patch_json(
+            "/api/settings",
+            json!({"ytDlpPath": bad_cmd.to_string_lossy().to_string()}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (_, health) = env.get_json("/api/health").await;
+    assert_eq!(health["capabilities"]["ytDlpConfigured"], false);
+    let (status, rejected) = env
+        .post_json("/api/resolve", json!({"input": "https://example.com/bad"}))
+        .await;
+    assert_eq!(status, 400);
+    assert!(rejected["error"].as_str().unwrap_or("").contains(".bat/.cmd"));
+
+    // 超时进程在配置的超时门限内返回错误并经 kill_on_drop 终止。
+    let (status, _) = env
+        .patch_json(
+            "/api/settings",
+            json!({"ytDlpPath": slow_exe.to_string_lossy().to_string()}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let started = Instant::now();
+    let (status, timed_out) = env
+        .post_json("/api/resolve", json!({"input": "https://example.com/slow"}))
+        .await;
+    assert_eq!(status, 400);
+    assert!(
+        timed_out["error"].as_str().unwrap_or("").contains("超时"),
+        "expected timeout message, got: {timed_out}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "yt-dlp 超时后未及时返回：{:?}",
+        started.elapsed()
+    );
 }

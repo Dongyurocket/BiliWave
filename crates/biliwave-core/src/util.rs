@@ -1,6 +1,13 @@
 //! 跨模块内部工具：Python 对齐的 URL 编码/舍入/HTML 反转义与 JSON 宽松解析。
 
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
+use uuid::Uuid;
+
+use crate::error::CoreError;
 
 /// 按 Python `urllib.parse.quote` / `quote_plus` 规则做 UTF-8 百分号编码。
 ///
@@ -210,6 +217,95 @@ pub(crate) fn collapse_whitespace(input: &str) -> String {
 /// 去除字符串中所有空白字符（对齐 `re.sub(r"\s+", "", s)`）。
 pub(crate) fn strip_all_whitespace(input: &str) -> String {
     input.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+/// 生成与目标文件同目录、进程+UUID 唯一的临时文件路径，避免并发写互相覆盖。
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let temp_name = format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+        _ => PathBuf::from(temp_name),
+    }
+}
+
+/// 跨平台原子文件替换。
+///
+/// Windows 下直接调用 Win32 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`，
+/// 消除「先删目标再重命名」的非原子丢失窗口；非 Windows 平台使用 `fs::rename`。
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `src_w` 与 `dst_w` 均为以 NUL 结尾的有效 UTF-16 缓冲区，
+    // 并在整个 `MoveFileExW` 调用期间保持存活。
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(tmp, dst)
+}
+
+/// 原子写入字节到目标文件：先写入同目录唯一临时文件并 `sync_all`，关闭句柄后原子替换目标。
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| CoreError::io(parent, err))?;
+        }
+    }
+    let tmp_path = unique_temp_path(path);
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::io(&tmp_path, err));
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::io(path, err));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

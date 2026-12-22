@@ -3,9 +3,22 @@ resolver = "2"
 members = [
     "crates/biliwave-core",
     "crates/biliwave-server",
+    "crates/biliwave-ffi",
+]
+exclude = [
+    "desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "2.0.1"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
+authors = ["BiliWave Contributors", "Dongyurocket"]
+repository = "https://github.com/Dongyurocket/BiliWave"
+homepage = "https://github.com/Dongyurocket/BiliWave"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true

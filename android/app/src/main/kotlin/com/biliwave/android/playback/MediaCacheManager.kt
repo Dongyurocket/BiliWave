@@ -1,0 +1,280 @@
+package com.biliwave.android.playback
+
+import android.content.Context
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.datasource.cache.CacheEvictor
+import androidx.media3.datasource.cache.CacheSpan
+import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.cache.SimpleCache
+import com.biliwave.android.core.CacheStatsData
+import com.biliwave.android.core.TrackItem
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.util.TreeSet
+
+/**
+ * Dynamic LRU [CacheEvictor] whose capacity limit can be changed at runtime from Settings
+ * without releasing or recreating [SimpleCache] while playback is active.
+ */
+@OptIn(UnstableApi::class)
+class DynamicLruCacheEvictor(
+    initialMaxBytes: Long,
+) : CacheEvictor {
+
+    @Volatile
+    private var maxBytes: Long = initialMaxBytes
+
+    private val lock = Any()
+    private val leastRecentlyUsed = TreeSet<CacheSpan> { lhs, rhs ->
+        val d = lhs.lastTouchTimestamp - rhs.lastTouchTimestamp
+        if (d == 0L) lhs.compareTo(rhs) else if (d < 0L) -1 else 1
+    }
+    private var currentSize: Long = 0L
+
+    fun setMaxBytes(newMaxBytes: Long) {
+        maxBytes = newMaxBytes
+    }
+
+    fun getMaxBytes(): Long = maxBytes
+
+    override fun requiresCacheSpanTouches(): Boolean = true
+
+    override fun onCacheInitialized() = Unit
+
+    override fun onStartFile(cache: Cache, key: String, position: Long, length: Long) {
+        if (length != C.LENGTH_UNSET.toLong()) {
+            evictCache(cache, length)
+        }
+    }
+
+    override fun onSpanAdded(cache: Cache, span: CacheSpan) {
+        synchronized(lock) {
+            leastRecentlyUsed.add(span)
+            currentSize += span.length
+        }
+        evictCache(cache, 0L)
+    }
+
+    override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
+        synchronized(lock) {
+            if (leastRecentlyUsed.remove(span)) {
+                currentSize = (currentSize - span.length).coerceAtLeast(0L)
+            }
+        }
+    }
+
+    override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) {
+        onSpanRemoved(cache, oldSpan)
+        onSpanAdded(cache, newSpan)
+    }
+
+    fun enforceLimit(cache: Cache) {
+        evictCache(cache, 0L)
+    }
+
+    private fun evictCache(cache: Cache, requiredSpace: Long) {
+        val limit = maxBytes
+        if (limit <= 0L || limit == Long.MAX_VALUE) return
+        while (true) {
+            val candidate = synchronized(lock) {
+                if (currentSize + requiredSpace <= limit || leastRecentlyUsed.isEmpty()) {
+                    null
+                } else {
+                    leastRecentlyUsed.first()
+                }
+            } ?: break
+            runCatching { cache.removeSpan(candidate) }
+                .onFailure {
+                    synchronized(lock) {
+                        leastRecentlyUsed.remove(candidate)
+                    }
+                }
+        }
+    }
+}
+
+/**
+ * Process-scoped Media3 [SimpleCache] manager implementing DEC-03 Plan A ("边播边缓存").
+ *
+ * - Stores streamed Bilibili audio chunks under deterministic per-track cache keys
+ *   (`bw_track_<cacheKeyOrTrackId>`), so CDN URL rotation never invalidates cached tracks.
+ * - Supports live `autoCache` toggle, dynamic `maxCacheMB` limit (0 = unlimited),
+ *   accurate disk usage & cached-track inventory, and one-click cache wipe.
+ */
+@OptIn(UnstableApi::class)
+class MediaCacheManager(
+    context: Context,
+) {
+    private val appContext = context.applicationContext
+    private val cacheRoot = File(appContext.cacheDir, CACHE_DIR_NAME)
+    private val legacyAudioCacheDir = File(appContext.cacheDir, "audio")
+
+    @Volatile
+    private var autoCacheEnabled: Boolean = true
+
+    @Volatile
+    private var maxCacheMb: Long = DEFAULT_MAX_CACHE_MB
+
+    private val evictor = DynamicLruCacheEvictor(mbToBytes(DEFAULT_MAX_CACHE_MB))
+
+    private val databaseProvider by lazy { StandaloneDatabaseProvider(appContext) }
+
+    val cache: SimpleCache by lazy {
+        cacheRoot.mkdirs()
+        SimpleCache(cacheRoot, evictor, databaseProvider)
+    }
+
+    private val _stats = MutableStateFlow(CacheStatsData())
+    val stats: StateFlow<CacheStatsData> = _stats.asStateFlow()
+
+    private val _cachedKeys = MutableStateFlow<Set<String>>(emptySet())
+    val cachedKeys: StateFlow<Set<String>> = _cachedKeys.asStateFlow()
+
+    fun isAutoCacheEnabled(): Boolean = autoCacheEnabled
+
+    fun maxCacheMB(): Long = maxCacheMb
+
+    fun updateSettings(autoCache: Boolean, maxCacheMB: Long) {
+        autoCacheEnabled = autoCache
+        maxCacheMb = maxCacheMB.coerceAtLeast(0L)
+        evictor.setMaxBytes(mbToBytes(maxCacheMb))
+        runCatching {
+            evictor.enforceLimit(cache)
+            refreshStats()
+        }
+    }
+
+    fun isTrackCached(track: TrackItem): Boolean {
+        if (!track.localPath.isNullOrBlank()) return true
+        val key = cacheKeyForTrack(track)
+        if (_cachedKeys.value.contains(key)) return true
+        return isKeyCachedOnDisk(key)
+    }
+
+    fun isKeyCachedOnDisk(cacheKey: String): Boolean {
+        return runCatching {
+            val spans = cache.getCachedSpans(cacheKey)
+            if (spans.isEmpty()) return false
+            val cachedBytes = spans.sumOf { it.length }
+            val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
+            if (contentLength > 0L) {
+                cachedBytes >= contentLength
+            } else {
+                cachedBytes > 0L
+            }
+        }.getOrDefault(false)
+    }
+
+    fun hasAnyCachedBytes(cacheKey: String): Boolean {
+        return runCatching {
+            cache.getCachedSpans(cacheKey).any { it.length > 0L }
+        }.getOrDefault(false)
+    }
+
+    fun removeTrackCache(track: TrackItem) {
+        val key = cacheKeyForTrack(track)
+        runCatching {
+            cache.removeResource(key)
+            refreshStats()
+        }
+    }
+
+    fun removeCacheKey(cacheKey: String) {
+        runCatching {
+            cache.removeResource(cacheKey)
+            refreshStats()
+        }
+    }
+
+    fun refreshStats(): CacheStatsData {
+        val computed = computeStats()
+        _stats.value = computed
+        return computed
+    }
+
+    fun computeStats(): CacheStatsData {
+        var count = 0
+        var bytes = 0L
+        val keys = linkedSetOf<String>()
+        runCatching {
+            val allKeys = cache.keys.toList()
+            for (key in allKeys) {
+                val spans = cache.getCachedSpans(key)
+                val keyBytes = spans.sumOf { it.length }
+                if (keyBytes > 0L) {
+                    count++
+                    bytes += keyBytes
+                    keys += key
+                }
+            }
+        }
+        // Include any legacy Rust `cache/audio` files if present so reported usage is honest.
+        runCatching {
+            val legacyFiles = legacyAudioCacheDir.listFiles()
+                ?.filter { it.isFile && !it.name.endsWith(".part") }
+                .orEmpty()
+            for (file in legacyFiles) {
+                count++
+                bytes += file.length()
+                keys += CACHE_KEY_PREFIX + file.nameWithoutExtension
+            }
+        }
+        _cachedKeys.value = keys
+        val result = CacheStatsData(cachedCount = count, cachedBytes = bytes)
+        _stats.value = result
+        return result
+    }
+
+    fun clearAll(): CacheStatsData {
+        runCatching {
+            val allKeys = cache.keys.toList()
+            for (key in allKeys) {
+                runCatching { cache.removeResource(key) }
+            }
+        }
+        runCatching {
+            legacyAudioCacheDir.listFiles()?.forEach { file ->
+                if (file.isFile) file.delete()
+            }
+        }
+        _cachedKeys.value = emptySet()
+        val empty = CacheStatsData(cachedCount = 0, cachedBytes = 0L)
+        _stats.value = empty
+        return empty
+    }
+
+    companion object {
+        const val CACHE_DIR_NAME = "media3_audio_cache"
+        const val CACHE_KEY_PREFIX = "bw_track_"
+        const val DEFAULT_MAX_CACHE_MB = 500L
+
+        val CACHE_LIMIT_OPTIONS_MB: List<Long> = listOf(300L, 500L, 1024L, 2048L, 0L)
+
+        fun formatCacheLimitLabel(mb: Long): String = when {
+            mb <= 0L -> "不限"
+            mb >= 1024L && mb % 1024L == 0L -> "${mb / 1024L} GB"
+            else -> "$mb MB"
+        }
+
+        fun cacheKeyForTrack(track: TrackItem): String {
+            val logicalId = track.cacheKey?.takeIf { it.isNotBlank() } ?: track.id
+            return "$CACHE_KEY_PREFIX$logicalId"
+        }
+
+        fun cacheKeyForTrackId(trackId: String, sharedCacheKey: String? = null): String {
+            val logicalId = sharedCacheKey?.takeIf { it.isNotBlank() } ?: trackId
+            return "$CACHE_KEY_PREFIX$logicalId"
+        }
+
+        internal fun mbToBytes(mb: Long): Long {
+            if (mb <= 0L) return Long.MAX_VALUE
+            return mb * 1024L * 1024L
+        }
+    }
+}

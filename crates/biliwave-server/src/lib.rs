@@ -4,7 +4,8 @@
 //! 仅监听本机回环地址；提供会话令牌鉴权、收紧 CORS、凭据接缝、
 //! Range 流代理（本地/缓存/在线）与受取消令牌管理的后台静默缓存。
 
-#![forbid(unsafe_code)]
+// 除 Windows 外链调用 Win32 `ShellExecuteW` 的最小 FFI 封装外，禁止任何 unsafe 代码。
+#![deny(unsafe_code)]
 
 pub mod config;
 pub mod security;

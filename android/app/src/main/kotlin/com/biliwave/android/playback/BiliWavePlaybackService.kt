@@ -8,34 +8,52 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.biliwave.android.BiliWaveApplication
 import com.biliwave.android.MainActivity
+import com.google.common.util.concurrent.ListeningExecutorService
+import com.google.common.util.concurrent.MoreExecutors
+import java.util.concurrent.Executors
 
 /**
  * Native AndroidX Media3 Foreground Playback Service.
  *
- * Guarantees continuous lockscreen audio playback, system media notification controls,
- * Bluetooth AVRCP media button handling (Play/Pause/Next/Prev even when UI Activity is
- * backgrounded or swiped away), AudioFocus pause/resume, and automatic pause on unplug.
+ * Guarantees continuous lockscreen audio playback across full online + local queues,
+ * system media notification controls, Bluetooth AVRCP media button handling (Play/Pause/Next/Prev
+ * even when UI Activity is backgrounded or swiped away), AudioFocus pause/resume, automatic pause
+ * on unplug, and real Media3 `SimpleCache` stream-through caching (DEC-03 Plan A).
  */
 @OptIn(UnstableApi::class)
 class BiliWavePlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
+    private var bitmapExecutor: ListeningExecutorService? = null
 
     override fun onCreate() {
         super.onCreate()
+
+        val app = application as BiliWaveApplication
+        app.startInitializationAsync()
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        val dataSourceFactory = BiliHttpDataSourceFactory(this)
+        val dataSourceFactory = BiliHttpDataSourceFactory(
+            context = this,
+            gatewayProvider = {
+                app.ensureCoreReadyBlocking()
+                app.gateway
+            },
+            cacheManager = app.mediaCacheManager,
+        )
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
         val player = ExoPlayer.Builder(this)
@@ -44,32 +62,14 @@ class BiliWavePlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build().apply {
-                // Default to playlist looping so lockscreen/AVRCP Next & auto-advance stay alive.
                 repeatMode = Player.REPEAT_MODE_ALL
             }
         exoPlayer = player
 
-        // ForwardingPlayer keeps Next/Previous queue commands advertised & functional
-        // on lockscreen notifications and Bluetooth AVRCP even when Activity is absent.
-        val sessionPlayer = object : ForwardingPlayer(player) {
-            override fun seekToNext() {
-                if (hasNextMediaItem()) {
-                    super.seekToNext()
-                } else if (mediaItemCount > 0) {
-                    seekTo(0, C.TIME_UNSET)
-                }
-            }
-
-            override fun seekToPrevious() {
-                if (currentPosition > 3_000L) {
-                    seekTo(0L)
-                } else if (hasPreviousMediaItem()) {
-                    super.seekToPrevious()
-                } else if (mediaItemCount > 0) {
-                    seekTo(mediaItemCount - 1, C.TIME_UNSET)
-                }
-            }
-        }
+        // ForwardingPlayer exposes Next/Previous queue commands to lockscreen notifications
+        // and Bluetooth AVRCP whenever the queue has items, and handles explicit Next/Prev
+        // cleanly even while in REPEAT_MODE_ONE.
+        val sessionPlayer = QueueAwareForwardingPlayer(player)
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -81,8 +81,19 @@ class BiliWavePlaybackService : MediaSessionService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        // A-06: Anti-hotlink BitmapLoader so lockscreen & notification media cards load *.hdslb.com covers.
+        val executor = MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(2))
+        bitmapExecutor = executor
+        val artworkBitmapLoader = CacheBitmapLoader(
+            DataSourceBitmapLoader(
+                executor,
+                BiliImageHeaders.createArtworkDataSourceFactory(this),
+            ),
+        )
+
         mediaSession = MediaSession.Builder(this, sessionPlayer)
             .setSessionActivity(sessionActivityIntent)
+            .setBitmapLoader(artworkBitmapLoader)
             .build()
     }
 
@@ -104,6 +115,86 @@ class BiliWavePlaybackService : MediaSessionService() {
         mediaSession = null
         exoPlayer?.release()
         exoPlayer = null
+        bitmapExecutor?.shutdown()
+        bitmapExecutor = null
         super.onDestroy()
+    }
+
+    private class QueueAwareForwardingPlayer(
+        player: Player,
+    ) : ForwardingPlayer(player) {
+
+        override fun getAvailableCommands(): Player.Commands {
+            val base = super.getAvailableCommands()
+            if (mediaItemCount <= 0) return base
+            val builder = base.buildUpon()
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            if (mediaItemCount > 1) {
+                builder
+                    .add(Player.COMMAND_SEEK_TO_NEXT)
+                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            }
+            return builder.build()
+        }
+
+        override fun isCommandAvailable(command: Int): Boolean {
+            return when (command) {
+                Player.COMMAND_SEEK_TO_NEXT,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                -> mediaItemCount > 1 || super.isCommandAvailable(command)
+
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                -> mediaItemCount > 0 || super.isCommandAvailable(command)
+
+                else -> super.isCommandAvailable(command)
+            }
+        }
+
+        override fun seekToNext() {
+            seekToNextMediaItem()
+        }
+
+        override fun seekToNextMediaItem() {
+            if (mediaItemCount <= 0) return
+            if (repeatMode == Player.REPEAT_MODE_ONE && mediaItemCount > 1) {
+                val nextIndex = (currentMediaItemIndex + 1) % mediaItemCount
+                seekTo(nextIndex, 0L)
+                return
+            }
+            if (hasNextMediaItem()) {
+                super.seekToNextMediaItem()
+            } else if (mediaItemCount > 1) {
+                seekTo(0, 0L)
+            } else {
+                seekTo(0L)
+            }
+        }
+
+        override fun seekToPrevious() {
+            if (mediaItemCount <= 0) return
+            if (currentPosition > 3_000L) {
+                seekTo(0L)
+                return
+            }
+            seekToPreviousMediaItem()
+        }
+
+        override fun seekToPreviousMediaItem() {
+            if (mediaItemCount <= 0) return
+            if (repeatMode == Player.REPEAT_MODE_ONE && mediaItemCount > 1) {
+                val prevIndex = if (currentMediaItemIndex - 1 < 0) mediaItemCount - 1 else currentMediaItemIndex - 1
+                seekTo(prevIndex, 0L)
+                return
+            }
+            if (hasPreviousMediaItem()) {
+                super.seekToPreviousMediaItem()
+            } else if (mediaItemCount > 1) {
+                seekTo(mediaItemCount - 1, 0L)
+            } else {
+                seekTo(0L)
+            }
+        }
     }
 }

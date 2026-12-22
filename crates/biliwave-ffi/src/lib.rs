@@ -4,18 +4,21 @@
 //! `BiliWaveFfiCore` (injected from Android Keystore) and are NEVER persisted in plaintext
 //! to `library.json` or exported backups.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use biliwave_core::{
-    build_request_headers, clear_login_settings, default_priority_ups,
-    extract_bili_cookie_fields, parse_library_json, BiliClient, CacheManager, CoreError,
-    LibraryStore, LyricsService, Settings, TrackImportItem,
+    build_default_http_client, build_request_headers, clear_login_settings, default_priority_ups,
+    extract_bili_cookie_fields, parse_library_json, resolve_managed_local_path, BiliClient,
+    BiliEndpoints, BiliUserProfile, CacheManager, CoreError, LibraryStore, LyricsEndpoints,
+    LyricsService, Playlist, Settings, TrackImportItem, WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
 };
 use serde_json::{json, Map, Value};
 use tokio::runtime::Runtime;
+use url::Url;
 
 uniffi::setup_scaffolding!();
 
@@ -80,6 +83,7 @@ pub struct BiliWaveFfiCore {
     bili: BiliClient,
     lyrics: LyricsService,
     library_file: PathBuf,
+    local_audio_dir: PathBuf,
 }
 
 #[uniffi::export]
@@ -87,60 +91,7 @@ impl BiliWaveFfiCore {
     /// Creates a new core instance rooted at Android's private `data_dir` and `cache_dir`.
     #[uniffi::constructor]
     pub fn new(data_dir: String, cache_dir: String) -> Result<Arc<Self>, FfiError> {
-        let data_path = PathBuf::from(data_dir.trim());
-        let cache_path = PathBuf::from(cache_dir.trim());
-        if data_path.as_os_str().is_empty() || cache_path.as_os_str().is_empty() {
-            return Err(FfiError::Core {
-                detail: "data_dir 与 cache_dir 不能为空".to_string(),
-            });
-        }
-
-        for dir in [
-            data_path.clone(),
-            data_path.join("local_audio"),
-            cache_path.clone(),
-            cache_path.join("audio"),
-            cache_path.join("covers"),
-            cache_path.join("lyrics"),
-        ] {
-            fs::create_dir_all(&dir).map_err(|err| FfiError::Core {
-                detail: format!("创建目录失败 ({}): {err}", dir.display()),
-            })?;
-        }
-
-        let library_file = data_path.join("library.json");
-        let mut store = LibraryStore::load_or_init(library_file.clone())?;
-        // Ensure on-disk library.json never retains plaintext cookies on Android.
-        let mut had_plaintext_cookie = false;
-        if !store.settings().sessdata.is_empty() || !store.settings().bili_jct.is_empty() {
-            had_plaintext_cookie = true;
-            store.document_mut().settings.sessdata.clear();
-            store.document_mut().settings.bili_jct.clear();
-        }
-        if had_plaintext_cookie {
-            store.save()?;
-        }
-
-        let cache = CacheManager::from_cache_dir(&cache_path);
-        let bili = BiliClient::new()?;
-        let lyrics = LyricsService::new(cache.lyric_dir())?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|err| FfiError::Core {
-                detail: format!("初始化 Tokio 运行时失败：{err}"),
-            })?;
-
-        Ok(Arc::new(Self {
-            runtime,
-            store: Mutex::new(store),
-            creds: Mutex::new(RuntimeCredentials::default()),
-            cache,
-            bili,
-            lyrics,
-            library_file,
-        }))
+        Self::new_with_endpoints(data_dir, cache_dir, BiliEndpoints::default())
     }
 
     /// Returns core version banner (used to verify native `.so` load in Android logcat/UI).
@@ -161,7 +112,7 @@ impl BiliWaveFfiCore {
             creds.bili_jct = bili_jct.trim().to_string();
             creds.dede_user_id = dede_user_id.trim().to_string();
         }
-        self.bili.clear_stream_url_cache();
+        self.bili.clear_auth_caches();
         let store = self.lock_store()?;
         let settings = self.effective_settings_locked(&store)?;
         to_json_string(&settings.view())
@@ -198,18 +149,73 @@ impl BiliWaveFfiCore {
         new_playlist_name: Option<String>,
     ) -> Result<String, FfiError> {
         let raw_items: Vec<Value> = serde_json::from_str(&items_json)?;
+        let effective = self.effective_settings()?;
         let mut import_items = Vec::with_capacity(raw_items.len());
         let mut local_paths: Vec<Option<String>> = Vec::with_capacity(raw_items.len());
         for raw in &raw_items {
-            let item = TrackImportItem::from_value(raw)?;
+            let mut item = TrackImportItem::from_value(raw)?;
+            // Align with `biliwave-server/src/handlers/library.rs`:
+            // Backfill missing `cid` (and metadata) for Bilibili tracks from discover/search/favorites
+            // so deduplication, playback (`playurl`), and Bilibili subtitles work from import time.
+            if item.source == "bilibili" && !item.bvid.is_empty() && item.cid <= 0 {
+                if let Ok(view) = self
+                    .runtime
+                    .block_on(self.bili.resolve_view(Some(&item.bvid), None, &effective))
+                {
+                    let chosen = if item.page > 0 {
+                        view.items
+                            .iter()
+                            .find(|candidate| candidate.page == item.page)
+                            .or_else(|| view.items.first())
+                            .cloned()
+                    } else {
+                        view.items.into_iter().next()
+                    };
+                    if let Some(resolved) = chosen {
+                        item.source = resolved.source;
+                        item.bvid = resolved.bvid;
+                        item.cid = resolved.cid;
+                        item.page = resolved.page;
+                        if !resolved.title.is_empty() {
+                            item.title = resolved.title;
+                        }
+                        if !resolved.artist.is_empty() {
+                            item.artist = resolved.artist;
+                        }
+                        if let Some(album) = resolved.album {
+                            item.album = album;
+                        }
+                        if !resolved.cover.is_empty() {
+                            item.cover = resolved.cover;
+                        }
+                        if resolved.duration > 0 {
+                            item.duration = resolved.duration;
+                        }
+                        if !resolved.source_url.is_empty() {
+                            item.source_url = resolved.source_url;
+                        }
+                    }
+                }
+            }
+
             let local_path = raw
                 .get("localPath")
                 .or_else(|| raw.get("local_path"))
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let validated_local_path = match local_path {
+                Some(path) => {
+                    let safe = resolve_managed_local_path(&path, &self.local_audio_dir)
+                        .ok_or_else(|| FfiError::Core {
+                            detail: "本地音频路径不在受管目录内，已拒绝导入".to_string(),
+                        })?;
+                    Some(safe.to_string_lossy().to_string())
+                }
+                None => None,
+            };
             import_items.push(item);
-            local_paths.push(local_path);
+            local_paths.push(validated_local_path);
         }
 
         let mut store = self.lock_store()?;
@@ -265,7 +271,9 @@ impl BiliWaveFfiCore {
         to_json_string(&enriched)
     }
 
-    /// Deletes a track, removes it from all playlists, cleans cache files, and returns updated cache stats JSON.
+    /// Deletes a track, removes it from all playlists, cleans cache files (protecting shared chapter
+    /// `cache_key` references via `LibraryStore::delete_track` -> `cleanup_track_files_with_refcheck`),
+    /// and returns updated cache stats JSON.
     pub fn delete_track(&self, track_id: String) -> Result<String, FfiError> {
         let mut store = self.lock_store()?;
         let stats = store.delete_track(&track_id, &self.cache)?;
@@ -299,24 +307,43 @@ impl BiliWaveFfiCore {
         to_json_string(&split)
     }
 
-    /// Creates a playlist with optional initial `track_ids_json` (JSON array of strings).
+    /// Creates a playlist with optional initial `track_ids_json` (JSON array of strings)
+    /// in a single transaction + single atomic disk write (`C-P1-5`).
     pub fn create_playlist_json(
         &self,
         name: String,
         track_ids_json: String,
     ) -> Result<String, FfiError> {
-        let track_ids: Vec<String> = if track_ids_json.trim().is_empty() {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidArgument("歌单名不能为空".to_string()).into());
+        }
+        let raw_track_ids: Vec<String> = if track_ids_json.trim().is_empty() {
             Vec::new()
         } else {
             serde_json::from_str(&track_ids_json)?
         };
-        let mut store = self.lock_store()?;
-        let mut created = store.create_playlist(&name)?;
-        if !track_ids.is_empty() {
-            for tid in track_ids {
-                created = store.patch_playlist(&created.id, json!({ "addTrackId": tid }))?;
+        let mut deduped = Vec::with_capacity(raw_track_ids.len());
+        for tid in raw_track_ids {
+            if !tid.is_empty() && !deduped.contains(&tid) {
+                deduped.push(tid);
             }
         }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let id = format!("pl_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let created = Playlist {
+            id,
+            name: trimmed.to_string(),
+            track_ids: deduped,
+            created_at: now,
+            extra: BTreeMap::new(),
+        };
+        let mut store = self.lock_store()?;
+        store.document_mut().playlists.push(created.clone());
+        self.save_sanitized_locked(&mut store)?;
         to_json_string(&created)
     }
 
@@ -390,7 +417,22 @@ impl BiliWaveFfiCore {
     }
 
     /// Resolves playable audio stream (local file, cached file, or Bilibili DASH CDN stream + headers).
+    ///
+    /// Preserves the existing UniFFI signature for Android Kotlin compatibility; delegates to
+    /// [`Self::resolve_audio_stream_fresh_json`] with `force_refresh = false`.
     pub fn resolve_audio_stream_json(&self, track_id: String) -> Result<String, FfiError> {
+        self.resolve_audio_stream_fresh_json(track_id, false)
+    }
+
+    /// Resolves playable audio stream with explicit `force_refresh` control (`C-P1-5`):
+    /// - Local/cached `file://` URLs are percent-encoded via `Url::from_file_path` (handles spaces/`#`/`%`);
+    /// - Disk cache hit checks `preferred_qn` / `enable_hi_res` consistency and refreshes LRU `mtime`;
+    /// - When `force_refresh` is `true`, bypasses disk cache and in-memory stream URL cache.
+    pub fn resolve_audio_stream_fresh_json(
+        &self,
+        track_id: String,
+        force_refresh: bool,
+    ) -> Result<String, FfiError> {
         let (track, settings) = {
             let store = self.lock_store()?;
             let track = store
@@ -401,38 +443,46 @@ impl BiliWaveFfiCore {
             (track, settings)
         };
 
-        // 1. Local imported audio file
+        // 1. Local imported audio file (strictly bounded within managed local_audio_dir)
         if let Some(local_path) = track.local_path.as_deref().filter(|p| !p.is_empty()) {
-            let path = Path::new(local_path);
-            if path.is_file() {
-                let uri = format!("file://{}", path.to_string_lossy());
+            if let Some(safe_path) = resolve_managed_local_path(local_path, &self.local_audio_dir) {
+                let uri = path_to_file_url(&safe_path)?;
                 return to_json_string(&json!({
                     "trackId": track.id,
                     "url": uri,
-                    "mimeType": guess_mime_from_path(path),
+                    "mimeType": guess_mime_from_path(&safe_path),
                     "qualityLabel": track.quality.clone().unwrap_or_else(|| "本地音频".to_string()),
                     "isLocalFile": true,
                     "headers": {},
                     "expiresAtEpochSec": 0
                 }));
             }
+            if Path::new(local_path).exists() {
+                return Err(FfiError::Core {
+                    detail: "本地音频路径越界，已拒绝读取".to_string(),
+                });
+            }
         }
 
-        // 2. Cached audio file on disk
-        if let Some(cached_path) = self
-            .cache
-            .get_cached_audio_path(&track.id, track.cache_key.as_deref())
-        {
-            let uri = format!("file://{}", cached_path.to_string_lossy());
-            return to_json_string(&json!({
-                "trackId": track.id,
-                "url": uri,
-                "mimeType": guess_mime_from_path(&cached_path),
-                "qualityLabel": track.quality.clone().unwrap_or_else(|| "已缓存".to_string()),
-                "isLocalFile": true,
-                "headers": {},
-                "expiresAtEpochSec": 0
-            }));
+        // 2. Cached audio file on disk (only when not force_refresh and quality preference matches cache policy)
+        let use_cache = (settings.preferred_qn == 0 || settings.preferred_qn >= 112)
+            && settings.enable_hi_res;
+        if !force_refresh && use_cache {
+            if let Some(cached_path) = self
+                .cache
+                .record_audio_hit(&track.id, track.cache_key.as_deref())
+            {
+                let uri = path_to_file_url(&cached_path)?;
+                return to_json_string(&json!({
+                    "trackId": track.id,
+                    "url": uri,
+                    "mimeType": guess_mime_from_path(&cached_path),
+                    "qualityLabel": track.quality.clone().unwrap_or_else(|| "已缓存".to_string()),
+                    "isLocalFile": true,
+                    "headers": {},
+                    "expiresAtEpochSec": 0
+                }));
+            }
         }
 
         // 3. Direct Bilibili DASH audio stream with authenticated headers
@@ -442,13 +492,67 @@ impl BiliWaveFfiCore {
             });
         }
 
-        let info = self.runtime.block_on(self.bili.resolve_audio_url(
+        // Heal legacy `cid <= 0` tracks (prefer matching `track.page`) and persist back to library.json.
+        let mut cid = track.cid;
+        let mut cid_healed = false;
+        if cid <= 0 {
+            cid = self.runtime.block_on(self.bili.ensure_cid(
+                &track.bvid,
+                track.cid,
+                track.page,
+                &settings,
+            ))?;
+            cid_healed = cid != track.cid;
+        }
+
+        let info_result = self.runtime.block_on(self.bili.resolve_audio_url_fresh(
             &track.bvid,
-            track.cid,
+            cid,
             settings.preferred_qn,
             settings.enable_hi_res,
             &settings,
-        ))?;
+            force_refresh,
+        ));
+        let info = match info_result {
+            Ok(info) => info,
+            Err(err) => {
+                if cid_healed {
+                    if let Ok(mut store) = self.lock_store() {
+                        if let Some(stored) = store
+                            .document_mut()
+                            .tracks
+                            .iter_mut()
+                            .find(|stored| stored.id == track.id)
+                        {
+                            stored.cid = cid;
+                            let _ = self.save_sanitized_locked(&mut store);
+                        }
+                    }
+                }
+                return Err(err.into());
+            }
+        };
+
+        let quality_changed =
+            !info.quality.is_empty() && track.quality.as_deref() != Some(info.quality.as_str());
+        if cid_healed || quality_changed {
+            let mut store = self.lock_store()?;
+            if let Some(stored) = store
+                .document_mut()
+                .tracks
+                .iter_mut()
+                .find(|stored| stored.id == track.id)
+            {
+                if cid_healed {
+                    stored.cid = cid;
+                }
+                if quality_changed {
+                    stored.quality = Some(info.quality.clone());
+                }
+                let _ = self.save_sanitized_locked(&mut store);
+            }
+        }
+
         let bili_headers = build_request_headers(&settings);
         let mut header_map = Map::new();
         for (k, v) in bili_headers.header_pairs() {
@@ -463,6 +567,7 @@ impl BiliWaveFfiCore {
         to_json_string(&json!({
             "trackId": track.id,
             "url": info.url,
+            "backupUrls": info.backup_urls,
             "mimeType": info.mime,
             "qualityLabel": info.quality,
             "isLocalFile": false,
@@ -518,28 +623,43 @@ impl BiliWaveFfiCore {
         to_json_string(&resp.candidates)
     }
 
-    /// Saves custom LRC/SRT/plain lyrics and offset for a track.
+    /// Saves custom LRC/SRT/plain lyrics OR multi-source candidate JSON (`lines` with bilingual `trans`)
+    /// and offset for a track.
+    ///
+    /// Validates and persists the lyrics payload FIRST before mutating `track.lyricOffset` in `library.json`,
+    /// eliminating partial persistence on invalid input (`C-P1-5`).
     pub fn save_lyrics_json(
         &self,
         track_id: String,
         raw_lrc: String,
         offset_sec: f64,
     ) -> Result<String, FfiError> {
-        let track = {
-            let mut store = self.lock_store()?;
-            store.patch_track(&track_id, json!({ "lyricOffset": offset_sec }))?
+        let mut preview_track = {
+            let store = self.lock_store()?;
+            store
+                .get_track(&track_id)
+                .cloned()
+                .ok_or_else(|| CoreError::not_found("曲目不存在"))?
         };
-        let payload = self.runtime.block_on(
-            self.lyrics
-                .save_track_lyrics(&track, &json!({ "rawText": raw_lrc })),
-        )?;
+        preview_track.lyric_offset = Some(offset_sec);
+
+        let body = build_lyrics_save_body(&raw_lrc);
+        let payload = self
+            .runtime
+            .block_on(self.lyrics.save_track_lyrics(&preview_track, &body))?;
+
+        {
+            let mut store = self.lock_store()?;
+            store.patch_track(&track_id, json!({ "lyricOffset": offset_sec }))?;
+        }
+
         let lines: Vec<Value> = payload
             .lines
             .iter()
             .map(|l| json!({ "timeSec": l.time, "text": l.text, "trans": l.trans }))
             .collect();
         to_json_string(&json!({
-            "trackId": track.id,
+            "trackId": preview_track.id,
             "source": payload.source,
             "offsetSec": offset_sec,
             "lines": lines
@@ -576,6 +696,12 @@ impl BiliWaveFfiCore {
             _ => "ERROR",
         };
         let mut user_val: Option<Value> = None;
+        let mut final_uid: Option<String> = poll
+            .dede_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if poll.is_success() {
             {
                 let mut creds = self.lock_creds()?;
@@ -585,24 +711,36 @@ impl BiliWaveFfiCore {
                 if let Some(j) = &poll.bili_jct {
                     creds.bili_jct = j.clone();
                 }
-                if let Some(u) = &poll.dede_user_id {
+                if let Some(u) = &final_uid {
                     creds.dede_user_id = u.clone();
                 }
             }
-            self.bili.clear_stream_url_cache();
+            self.bili.clear_auth_caches();
             let effective = self.effective_settings()?;
-            if let Ok(Some(profile)) = self
+            let profile = self
                 .runtime
                 .block_on(self.bili.fetch_user_profile(&effective))
-            {
-                let v = profile.to_value();
+                .ok()
+                .flatten();
+            if final_uid.is_none() {
+                final_uid = profile.as_ref().and_then(profile_mid_string);
+                if let Some(uid) = &final_uid {
+                    let mut creds = self.lock_creds()?;
+                    creds.dede_user_id = uid.clone();
+                }
+            }
+            if let Some(profile) = profile {
+                user_val = Some(profile.to_value());
+            }
+            if final_uid.is_some() || user_val.is_some() {
                 let mut store = self.lock_store()?;
-                store.document_mut().settings.user = Some(v.clone());
-                if let Some(uid) = &poll.dede_user_id {
+                if let Some(uid) = &final_uid {
                     store.document_mut().settings.dede_user_id = uid.clone();
                 }
+                if let Some(v) = &user_val {
+                    store.document_mut().settings.user = Some(v.clone());
+                }
                 self.save_sanitized_locked(&mut store)?;
-                user_val = Some(v);
             }
         }
         to_json_string(&json!({
@@ -612,7 +750,7 @@ impl BiliWaveFfiCore {
             "user": user_val,
             "sessdata": poll.sessdata,
             "biliJct": poll.bili_jct,
-            "dedeUserId": poll.dede_user_id
+            "dedeUserId": final_uid
         }))
     }
 
@@ -627,16 +765,23 @@ impl BiliWaveFfiCore {
             let login = self
                 .runtime
                 .block_on(self.bili.verify_cookie_login(&raw_cookie_input))?;
+            let final_uid = login
+                .dede_user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| profile_mid_string(&login.profile));
             {
                 let mut creds = self.lock_creds()?;
                 creds.sessdata = login.sessdata.clone();
                 creds.bili_jct = login.bili_jct.clone().unwrap_or_default();
-                creds.dede_user_id = login.dede_user_id.clone().unwrap_or_default();
+                creds.dede_user_id = final_uid.clone().unwrap_or_default();
             }
-            self.bili.clear_stream_url_cache();
+            self.bili.clear_auth_caches();
             let mut store = self.lock_store()?;
             store.document_mut().settings.user = Some(login.profile.to_value());
-            if let Some(uid) = &login.dede_user_id {
+            if let Some(uid) = &final_uid {
                 store.document_mut().settings.dede_user_id = uid.clone();
             }
             self.save_sanitized_locked(&mut store)?;
@@ -662,7 +807,7 @@ impl BiliWaveFfiCore {
             creds.bili_jct = bili_jct;
             creds.dede_user_id = dede_user_id.clone();
         }
-        self.bili.clear_stream_url_cache();
+        self.bili.clear_auth_caches();
         let mut store = self.lock_store()?;
         store.document_mut().settings.dede_user_id = dede_user_id;
         self.save_sanitized_locked(&mut store)?;
@@ -670,13 +815,13 @@ impl BiliWaveFfiCore {
         to_json_string(&effective.view())
     }
 
-    /// Clears in-memory credentials, stream URL cache, and user profile metadata.
+    /// Clears in-memory credentials, stream URL cache, WBI cache, and user profile metadata.
     pub fn logout_json(&self) -> Result<String, FfiError> {
         {
             let mut creds = self.lock_creds()?;
             *creds = RuntimeCredentials::default();
         }
-        self.bili.clear_stream_url_cache();
+        self.bili.clear_auth_caches();
         let mut store = self.lock_store()?;
         clear_login_settings(&mut store.document_mut().settings);
         self.save_sanitized_locked(&mut store)?;
@@ -745,6 +890,10 @@ impl BiliWaveFfiCore {
             });
         }
         clear_login_settings(&mut doc.settings);
+        // Strip external `local_path` from imported backups to prevent arbitrary file access/deletion.
+        for track in &mut doc.tracks {
+            track.local_path = None;
+        }
         if doc.settings.priority_ups.is_empty() {
             doc.settings.priority_ups = default_priority_ups();
         }
@@ -761,6 +910,84 @@ impl BiliWaveFfiCore {
 }
 
 impl BiliWaveFfiCore {
+    fn new_with_endpoints(
+        data_dir: String,
+        cache_dir: String,
+        endpoints: BiliEndpoints,
+    ) -> Result<Arc<Self>, FfiError> {
+        let data_path = PathBuf::from(data_dir.trim());
+        let cache_path = PathBuf::from(cache_dir.trim());
+        if data_path.as_os_str().is_empty() || cache_path.as_os_str().is_empty() {
+            return Err(FfiError::Core {
+                detail: "data_dir 与 cache_dir 不能为空".to_string(),
+            });
+        }
+
+        let local_audio_dir = data_path.join("local_audio");
+        for dir in [
+            data_path.clone(),
+            local_audio_dir.clone(),
+            cache_path.clone(),
+            cache_path.join("audio"),
+            cache_path.join("covers"),
+            cache_path.join("lyrics"),
+        ] {
+            fs::create_dir_all(&dir).map_err(|err| FfiError::Core {
+                detail: format!("创建目录失败 ({}): {err}", dir.display()),
+            })?;
+        }
+
+        let library_file = data_path.join("library.json");
+        let mut store = LibraryStore::load_or_init(library_file.clone())?;
+        // Ensure on-disk library.json never retains plaintext cookies on Android.
+        let mut had_plaintext_cookie = false;
+        if !store.settings().sessdata.is_empty() || !store.settings().bili_jct.is_empty() {
+            had_plaintext_cookie = true;
+            store.document_mut().settings.sessdata.clear();
+            store.document_mut().settings.bili_jct.clear();
+        }
+        if had_plaintext_cookie {
+            store.save()?;
+        }
+
+        let cache = CacheManager::from_cache_dir(&cache_path)
+            .with_local_audio_dir(local_audio_dir.clone());
+        let _ = cache.cleanup_orphan_parts(DEFAULT_ORPHAN_PART_MAX_AGE);
+
+        // Share a single rustls HTTP pool and `WbiKeyCache` between `BiliClient` and `LyricsService`.
+        let shared_http = build_default_http_client()?;
+        let shared_wbi = Arc::new(WbiKeyCache::new());
+        let bili = BiliClient::from_shared(
+            shared_http.clone(),
+            endpoints,
+            Arc::clone(&shared_wbi),
+        );
+        let lyrics = LyricsService::from_shared(
+            cache.lyric_dir(),
+            LyricsEndpoints::default(),
+            shared_http,
+            shared_wbi,
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .map_err(|err| FfiError::Core {
+                detail: format!("初始化 Tokio 运行时失败：{err}"),
+            })?;
+
+        Ok(Arc::new(Self {
+            runtime,
+            store: Mutex::new(store),
+            creds: Mutex::new(RuntimeCredentials::default()),
+            cache,
+            bili,
+            lyrics,
+            library_file,
+            local_audio_dir,
+        }))
+    }
+
     fn lock_store(&self) -> Result<MutexGuard<'_, LibraryStore>, FfiError> {
         self.store.lock().map_err(|_| FfiError::Core {
             detail: "曲库锁不可用".to_string(),
@@ -808,6 +1035,90 @@ impl BiliWaveFfiCore {
 
 fn to_json_string<T: serde::Serialize>(value: &T) -> Result<String, FfiError> {
     Ok(serde_json::to_string(value)?)
+}
+
+fn profile_mid_string(profile: &BiliUserProfile) -> Option<String> {
+    match &profile.mid {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// Converts a local filesystem path into a properly percent-encoded `file://` URL
+/// (encoding spaces, `#`, `%`, and non-ASCII segments via `Url::from_file_path`).
+fn path_to_file_url(path: &Path) -> Result<String, FfiError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        fs::canonicalize(path).or_else(|_| std::env::current_dir().map(|cwd| cwd.join(path)))
+            .map_err(|err| FfiError::Core {
+                detail: format!("解析本地音频绝对路径失败：{err}"),
+            })?
+    };
+    Url::from_file_path(&abs)
+        .map(|u| u.to_string())
+        .map_err(|_| FfiError::Core {
+            detail: format!("无法将本地路径转换为 file:// URL：{}", abs.display()),
+        })
+}
+
+/// Normalizes lyric line JSON objects so both `time` (core/desktop) and `timeSec` (Android DTO)
+/// deserialize cleanly into `biliwave_core::LyricLine` while preserving bilingual `trans`.
+fn normalize_lyric_lines_array(arr: &[Value]) -> Value {
+    let mut normalized = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Value::Object(map) = item {
+            let mut copy = map.clone();
+            if !copy.contains_key("time") {
+                if let Some(time_sec) = copy.remove("timeSec") {
+                    copy.insert("time".to_string(), time_sec);
+                }
+            }
+            normalized.push(Value::Object(copy));
+        } else {
+            normalized.push(item.clone());
+        }
+    }
+    Value::Array(normalized)
+}
+
+/// Builds a `LyricsService::save_track_lyrics` payload from either:
+/// - JSON object containing `"lines": [...]` (multi-source candidate with bilingual `trans`),
+/// - JSON array of lyric lines `[{time/timeSec, text, trans}]`, or
+/// - plain LRC / SRT / raw text.
+fn build_lyrics_save_body(raw_input: &str) -> Value {
+    let trimmed = raw_input.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            match parsed {
+                Value::Object(mut map) if map.get("lines").is_some_and(Value::is_array) => {
+                    if let Some(Value::Array(arr)) = map.get("lines") {
+                        let normalized = normalize_lyric_lines_array(arr);
+                        map.insert("lines".to_string(), normalized);
+                    }
+                    return Value::Object(map);
+                }
+                Value::Array(arr)
+                    if arr.is_empty()
+                        || arr
+                            .first()
+                            .and_then(Value::as_object)
+                            .is_some_and(|obj| obj.contains_key("text")) =>
+                {
+                    return json!({
+                        "lines": normalize_lyric_lines_array(&arr),
+                        "source": "手动选择歌词",
+                        "custom": false
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    json!({ "rawText": raw_input })
 }
 
 fn strip_sensitive_json_keys(value: &mut Value) {
@@ -1104,5 +1415,850 @@ mod tests {
         let logged_out: Value = serde_json::from_str(&core.logout_json().unwrap()).unwrap();
         assert_eq!(logged_out["hasCookie"], Value::Bool(false));
         assert_eq!(logged_out["dedeUserId"], Value::String(String::new()));
+    }
+
+    struct MiniMockRequest {
+        path: String,
+        query: String,
+    }
+
+    impl MiniMockRequest {
+        fn query_param(&self, key: &str) -> Option<&str> {
+            self.query.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                if k == key {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+        }
+    }
+
+    struct MiniMockServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<MiniMockRequest>>>,
+        _rt: Runtime,
+    }
+
+    impl MiniMockServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&MiniMockRequest) -> (u16, String) + Send + Sync + 'static,
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let requests_clone = requests.clone();
+            let handler = Arc::new(handler);
+
+            let addr = rt.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let requests = requests_clone.clone();
+                        let handler = handler.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            let Ok(n) = stream.read(&mut buf).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                            let (path, query) = match target.split_once('?') {
+                                Some((p, q)) => (p.to_string(), q.to_string()),
+                                None => (target.to_string(), String::new()),
+                            };
+                            let req = MiniMockRequest { path, query };
+                            let (status, body) = handler(&req);
+                            requests.lock().unwrap().push(req);
+                            let resp = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+                addr
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                _rt: rt,
+            }
+        }
+
+        fn requests(&self) -> Vec<(String, String)> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| (r.path.clone(), r.query.clone()))
+                .collect()
+        }
+    }
+
+    fn mock_nav_json() -> String {
+        json!({
+            "code": 0,
+            "data": {
+                "isLogin": false,
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn import_tracks_json_backfills_missing_cid_via_mock_view() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/web-interface/view" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1JLRS00001",
+                        "title": "《二次元歌曲合集》百万豪装录音棚大声听",
+                        "pic": "http://i0.hdslb.com/bfs/archive/jlrs.jpg",
+                        "duration": 2972,
+                        "owner": {"name": "JLRS-LeoFM"},
+                        "cid": 987654321,
+                        "pages": [
+                            {"page": 1, "cid": 987654321, "part": "合集P1", "duration": 2972}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            _ => (404, json!({"code": -404, "message": "not found"}).to_string()),
+        });
+
+        let dirs = TestDirs::new("p0-import-backfill");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // Simulate importing a discover/search/favorites card with cid = 0.
+        let card_json = json!([{
+            "source": "bilibili",
+            "bvid": "BV1JLRS00001",
+            "cid": 0,
+            "page": 1,
+            "title": "原始搜索标题",
+            "artist": "JLRS-LeoFM",
+            "duration": 2972
+        }])
+        .to_string();
+
+        let added_first: Vec<Value> =
+            serde_json::from_str(&core.import_tracks_json(card_json.clone(), None, None).unwrap())
+                .unwrap();
+        assert_eq!(added_first.len(), 1);
+        assert_eq!(added_first[0]["cid"], Value::from(987654321));
+        assert_eq!(
+            added_first[0]["title"],
+            Value::String("《二次元歌曲合集》百万豪装录音棚大声听".to_string())
+        );
+        assert_eq!(
+            added_first[0]["cover"],
+            Value::String("https://i0.hdslb.com/bfs/archive/jlrs.jpg".to_string())
+        );
+        assert_eq!(
+            added_first[0]["sourceUrl"],
+            Value::String("https://www.bilibili.com/video/BV1JLRS00001".to_string())
+        );
+
+        // On-disk library.json has real non-zero cid persisted.
+        let disk: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(disk["tracks"][0]["cid"], Value::from(987654321));
+
+        // Importing the same bvid again with cid = 0 deduplicates instead of creating a duplicate track.
+        let added_second: Vec<Value> =
+            serde_json::from_str(&core.import_tracks_json(card_json, None, None).unwrap())
+                .unwrap();
+        assert_eq!(added_second.len(), 1);
+        assert_eq!(added_second[0]["id"], added_first[0]["id"]);
+        let disk_after: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk_after["tracks"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_audio_stream_json_heals_legacy_zero_cid_and_persists_quality() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/web-interface/nav" => (200, mock_nav_json()),
+            "/x/web-interface/view" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1LEGACY001",
+                        "title": "多P老歌合集",
+                        "pic": "https://i0.hdslb.com/bfs/archive/legacy.jpg",
+                        "duration": 600,
+                        "owner": {"name": "JLRS-LeoFM"},
+                        "pages": [
+                            {"page": 1, "cid": 111111, "part": "第一首", "duration": 250},
+                            {"page": 2, "cid": 222222, "part": "第二首", "duration": 350}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/player/wbi/playurl" => {
+                let cid = req.query_param("cid").unwrap_or("0");
+                if cid == "0" {
+                    (200, json!({"code": -400, "message": "请求错误"}).to_string())
+                } else {
+                    (
+                        200,
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "quality": 80,
+                                "accept_quality": [80, 64],
+                                "accept_description": ["1080P 高清", "720P 准高清"],
+                                "dash": {
+                                    "audio": [{
+                                        "id": 30280,
+                                        "bandwidth": 192000,
+                                        "baseUrl": "https://cdn.invalid/legacy_p2.m4a"
+                                    }]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            _ => (404, json!({"code": -404, "message": "not found"}).to_string()),
+        });
+
+        let dirs = TestDirs::new("p0-heal-legacy");
+        // Manually seed a legacy library.json with a cid=0, page=2 track.
+        let legacy_doc = json!({
+            "version": 1,
+            "tracks": [{
+                "id": "tr_legacy0001",
+                "source": "bilibili",
+                "bvid": "BV1LEGACY001",
+                "cid": 0,
+                "page": 2,
+                "title": "第二首",
+                "artist": "JLRS-LeoFM",
+                "album": "多P老歌合集",
+                "cover": "https://i0.hdslb.com/bfs/archive/legacy.jpg",
+                "duration": 350,
+                "sourceUrl": "https://www.bilibili.com/video/BV1LEGACY001?p=2",
+                "favorite": false,
+                "trimStart": 0.0,
+                "trimEnd": 0.0,
+                "playCount": 0,
+                "addedAt": 1700000000
+            }],
+            "playlists": [],
+            "settings": {}
+        });
+        fs::write(
+            dirs.data.join("library.json"),
+            serde_json::to_string_pretty(&legacy_doc).unwrap(),
+        )
+        .unwrap();
+
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        let stream: Value = serde_json::from_str(
+            &core
+                .resolve_audio_stream_json("tr_legacy0001".to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stream["isLocalFile"], Value::Bool(false));
+        assert_eq!(
+            stream["url"],
+            Value::String("https://cdn.invalid/legacy_p2.m4a".to_string())
+        );
+        assert_eq!(
+            stream["qualityLabel"],
+            Value::String("AAC 192k".to_string())
+        );
+
+        // Assert playurl received page-2 cid (222222), NEVER cid=0.
+        let playurl_reqs: Vec<String> = mock
+            .requests()
+            .into_iter()
+            .filter(|(p, _)| p == "/x/player/wbi/playurl")
+            .map(|(_, q)| q)
+            .collect();
+        assert_eq!(playurl_reqs.len(), 1);
+        assert!(
+            playurl_reqs[0].contains("cid=222222"),
+            "expected cid=222222 in query: {}",
+            playurl_reqs[0]
+        );
+
+        // Assert library.json persisted both healed cid and resolved quality.
+        let disk: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk["tracks"][0]["cid"], Value::from(222222));
+        assert_eq!(
+            disk["tracks"][0]["quality"],
+            Value::String("AAC 192k".to_string())
+        );
+    }
+
+    #[test]
+    fn ffi_core_rejects_out_of_bounds_local_path_read_and_delete() {
+        let dirs = TestDirs::new("p1-local-boundary");
+        let outside_file = dirs.root.join("outside_secret.txt");
+        fs::write(&outside_file, b"secret-content").unwrap();
+
+        let core = BiliWaveFfiCore::new(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        // Direct import of out-of-bounds localPath is rejected.
+        let bad_import = core.import_tracks_json(
+            json!([{
+                "source": "local",
+                "title": "Evil",
+                "artist": "Local",
+                "localPath": outside_file.to_string_lossy().to_string()
+            }])
+            .to_string(),
+            None,
+            None,
+        );
+        assert!(bad_import.is_err());
+
+        // Sanitized backup import strips local_path from tracks.
+        let backup = json!({
+            "version": 1,
+            "tracks": [{
+                "id": "tr_backup_local",
+                "source": "local",
+                "title": "Backup Evil",
+                "artist": "Local",
+                "local_path": outside_file.to_string_lossy().to_string()
+            }],
+            "playlists": [],
+            "settings": {}
+        })
+        .to_string();
+        core.import_sanitized_library_json(backup).unwrap();
+        core.delete_track("tr_backup_local".to_string()).unwrap();
+        assert!(outside_file.exists(), "outside file must never be deleted");
+
+        // Pre-existing tampered library.json with out-of-bounds local_path cannot be read or deleted.
+        let tampered = json!({
+            "version": 1,
+            "tracks": [{
+                "id": "tr_tampered",
+                "source": "local",
+                "title": "Tampered",
+                "artist": "Local",
+                "local_path": outside_file.to_string_lossy().to_string()
+            }],
+            "playlists": [],
+            "settings": {}
+        });
+        fs::write(
+            dirs.data.join("library.json"),
+            serde_json::to_string_pretty(&tampered).unwrap(),
+        )
+        .unwrap();
+        let reloaded = BiliWaveFfiCore::new(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        assert!(reloaded
+            .resolve_audio_stream_json("tr_tampered".to_string())
+            .is_err());
+        reloaded.delete_track("tr_tampered".to_string()).unwrap();
+        assert!(
+            outside_file.exists(),
+            "deleting tampered track must never delete file outside local_audio_dir"
+        );
+    }
+
+    #[test]
+    fn create_playlist_json_persists_batch_in_single_transaction_and_deduplicates() {
+        let dirs = TestDirs::new("p1-5-batch-playlist");
+        let core = BiliWaveFfiCore::new(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        let ids: Vec<String> = (0..12).map(|i| format!("tr_batch_{i:02}")).collect();
+        let mut with_dups = ids.clone();
+        with_dups.push("tr_batch_00".to_string());
+        with_dups.push(String::new());
+        with_dups.push("tr_batch_05".to_string());
+
+        let created_json = core
+            .create_playlist_json(
+                "  批量歌单  ".to_string(),
+                serde_json::to_string(&with_dups).unwrap(),
+            )
+            .unwrap();
+        let created: Value = serde_json::from_str(&created_json).unwrap();
+        assert!(created["id"].as_str().unwrap().starts_with("pl_"));
+        assert_eq!(created["name"], Value::String("批量歌单".to_string()));
+        assert_eq!(created["trackIds"], json!(ids));
+
+        // On-disk library.json has the playlist and no leftover .tmp files.
+        let disk: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk["playlists"].as_array().unwrap().len(), 1);
+        assert_eq!(disk["playlists"][0]["trackIds"], json!(ids));
+        for entry in fs::read_dir(&dirs.data).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.ends_with(".tmp"), "unexpected leftover tmp file: {name}");
+        }
+
+        // Empty playlist name is rejected.
+        assert!(core
+            .create_playlist_json("   ".to_string(), "[]".to_string())
+            .is_err());
+    }
+
+    #[test]
+    fn save_lyrics_json_validates_before_mutating_offset_and_preserves_bilingual_lines() {
+        let dirs = TestDirs::new("p1-5-lyrics-bilingual");
+        let core = BiliWaveFfiCore::new(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        let added: Vec<Value> = serde_json::from_str(
+            &core
+                .import_tracks_json(
+                    json!([{
+                        "source": "bilibili",
+                        "bvid": "BV1LYRIC0001",
+                        "cid": 55555,
+                        "title": "晴天",
+                        "artist": "周杰伦",
+                        "duration": 240
+                    }])
+                    .to_string(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let track_id = added[0]["id"].as_str().unwrap().to_string();
+
+        // Save initial valid LRC with offset 1.25.
+        core.save_lyrics_json(
+            track_id.clone(),
+            "[00:01.00]第一句\n[00:05.00]第二句".to_string(),
+            1.25,
+        )
+        .unwrap();
+
+        // Invalid/empty lyrics must fail BEFORE modifying track.lyricOffset.
+        assert!(core
+            .save_lyrics_json(track_id.clone(), "   ".to_string(), 9.5)
+            .is_err());
+        assert!(core
+            .save_lyrics_json(track_id.clone(), "[]".to_string(), 9.5)
+            .is_err());
+        let disk_after_err: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            disk_after_err["tracks"][0]["lyricOffset"],
+            Value::from(1.25),
+            "invalid lyrics must not partially mutate lyricOffset"
+        );
+
+        // Save multi-source candidate JSON with 4 bilingual `trans` lines (normal cache requires >= 4 lines).
+        let candidate_payload = json!({
+            "source": "网易云 · 晴天",
+            "lines": [
+                {"timeSec": 1.0, "text": "故事的小黄花", "trans": "The little yellow flower"},
+                {"timeSec": 5.0, "text": "从出生那年就飘着", "trans": "Floating since the year I was born"},
+                {"timeSec": 9.0, "text": "童年的荡秋千", "trans": "The swing of childhood"},
+                {"timeSec": 13.0, "text": "随记忆一直晃到现在", "trans": "Swaying with memory until now"}
+            ]
+        })
+        .to_string();
+        let saved: Value = serde_json::from_str(
+            &core
+                .save_lyrics_json(track_id.clone(), candidate_payload, -0.5)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["source"], Value::String("网易云 · 晴天".to_string()));
+        assert_eq!(saved["offsetSec"], Value::from(-0.5));
+        assert_eq!(
+            saved["lines"][0]["trans"],
+            Value::String("The little yellow flower".to_string())
+        );
+
+        // Reloading lyrics via get_lyrics_json hits local cache and preserves bilingual translations & offset.
+        let loaded: Value = serde_json::from_str(
+            &core.get_lyrics_json(track_id.clone(), false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(loaded["source"], Value::String("网易云 · 晴天".to_string()));
+        assert_eq!(loaded["offsetSec"], Value::from(-0.5));
+        assert_eq!(loaded["lines"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            loaded["lines"][1]["trans"],
+            Value::String("Floating since the year I was born".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_audio_stream_fresh_encodes_special_file_urls_checks_quality_and_bypasses_cache() {
+        let playurl_hits = Arc::new(AtomicU64::new(0));
+        let hits_for_mock = playurl_hits.clone();
+        let mock = MiniMockServer::start(move |req| match req.path.as_str() {
+            "/x/web-interface/nav" => (200, mock_nav_json()),
+            "/x/player/wbi/playurl" => {
+                let n = hits_for_mock.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "quality": 80,
+                            "accept_quality": [112, 80, 64],
+                            "accept_description": ["1080P+", "1080P", "720P"],
+                            "dash": {
+                                "audio": [{
+                                    "id": 30280,
+                                    "bandwidth": 192000,
+                                    "baseUrl": format!("https://cdn.invalid/fresh_{n}.m4a"),
+                                    "backupUrl": [format!("https://backup.invalid/fresh_{n}.m4a")]
+                                }]
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (404, json!({"code": -404, "message": "not found"}).to_string()),
+        });
+
+        let dirs = TestDirs::new("p1-5-fresh-and-url");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // 1. Local file with spaces, `#`, and `%` must be properly percent-encoded as a valid `file://` URL.
+        let special_file = dirs.data.join("local_audio").join("my song #1 100%.wav");
+        fs::write(&special_file, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        let local_added: Vec<Value> = serde_json::from_str(
+            &core
+                .import_tracks_json(
+                    json!([{
+                        "source": "local",
+                        "title": "Special",
+                        "artist": "Local",
+                        "localPath": special_file.to_string_lossy().to_string()
+                    }])
+                    .to_string(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let local_id = local_added[0]["id"].as_str().unwrap().to_string();
+        let local_stream: Value =
+            serde_json::from_str(&core.resolve_audio_stream_json(local_id).unwrap()).unwrap();
+        let file_url = local_stream["url"].as_str().unwrap();
+        assert!(file_url.starts_with("file://"), "url={file_url}");
+        assert!(file_url.contains("my%20song%20%231%20100%25.wav"), "url={file_url}");
+        let parsed = Url::parse(file_url).expect("must be valid RFC 8089 file URL");
+        assert_eq!(
+            fs::canonicalize(parsed.to_file_path().unwrap()).unwrap(),
+            fs::canonicalize(&special_file).unwrap()
+        );
+
+        // 2. Bilibili track with disk cache: hits cache under default settings, bypasses on low-qn/no-hires or force_refresh=true.
+        let bili_added: Vec<Value> = serde_json::from_str(
+            &core
+                .import_tracks_json(
+                    json!([{
+                        "source": "bilibili",
+                        "bvid": "BV1FRESH0001",
+                        "cid": 33333,
+                        "title": "缓存与强刷测试",
+                        "artist": "UP",
+                        "duration": 200
+                    }])
+                    .to_string(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let bili_id = bili_added[0]["id"].as_str().unwrap().to_string();
+        let cached_file = dirs.cache.join("audio").join(format!("{bili_id}.m4a"));
+        fs::write(&cached_file, vec![0x5Au8; 8192]).unwrap();
+
+        // Default preferredQn=0, enableHiRes=true -> hits disk cache, 0 playurl requests.
+        let hit: Value = serde_json::from_str(
+            &core.resolve_audio_stream_json(bili_id.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hit["isLocalFile"], Value::Bool(true));
+        assert!(hit["url"].as_str().unwrap().starts_with("file://"));
+        assert_eq!(playurl_hits.load(Ordering::SeqCst), 0);
+
+        // force_refresh=true bypasses disk cache and fetches online playurl #1 + backupUrls.
+        let fresh1: Value = serde_json::from_str(
+            &core
+                .resolve_audio_stream_fresh_json(bili_id.clone(), true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fresh1["isLocalFile"], Value::Bool(false));
+        assert_eq!(fresh1["url"], "https://cdn.invalid/fresh_1.m4a");
+        assert_eq!(
+            fresh1["backupUrls"],
+            json!(["https://backup.invalid/fresh_1.m4a"])
+        );
+        assert_eq!(playurl_hits.load(Ordering::SeqCst), 1);
+
+        // Calling force_refresh=true a second time bypasses in-memory stream URL cache too (hits playurl #2).
+        let fresh2: Value = serde_json::from_str(
+            &core
+                .resolve_audio_stream_fresh_json(bili_id.clone(), true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fresh2["url"], "https://cdn.invalid/fresh_2.m4a");
+        assert_eq!(playurl_hits.load(Ordering::SeqCst), 2);
+
+        // Disabling enableHiRes bypasses disk cache even with force_refresh=false.
+        core.patch_settings_json(json!({"enableHiRes": false}).to_string())
+            .unwrap();
+        let no_hires: Value = serde_json::from_str(
+            &core.resolve_audio_stream_json(bili_id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(no_hires["isLocalFile"], Value::Bool(false));
+        assert_eq!(playurl_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn qr_poll_persists_dede_uid_when_profile_fails_and_cookie_login_backfills_mid() {
+        let nav_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let nav_fail_for_mock = nav_fail.clone();
+        let mock = MiniMockServer::start(move |req| match req.path.as_str() {
+            "/x/passport-login/web/qrcode/poll" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "code": 0,
+                        "message": "",
+                        "url": "https://passport.biligame.com/crossDomain?SESSDATA=placeholder-qr-s&bili_jct=placeholder-qr-j&DedeUserID=556677"
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/web-interface/nav" => {
+                if nav_fail_for_mock.load(Ordering::SeqCst) {
+                    (500, "internal error".to_string())
+                } else {
+                    (
+                        200,
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "isLogin": true,
+                                "mid": 889900,
+                                "uname": "测试号",
+                                "face": "https://i0.hdslb.com/face.jpg",
+                                "vipStatus": 1,
+                                "vip_label": {"text": "大会员"},
+                                "level_info": {"current_level": 6}
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            _ => (404, json!({"code": -404}).to_string()),
+        });
+
+        let dirs = TestDirs::new("p1-5-login-dede");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // 1. QR poll succeeds while /nav fails: dedeUserId must still be persisted to library.json.
+        let poll: Value = serde_json::from_str(
+            &core.poll_qr_login_json("key_1".to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll["status"], "CONFIRMED");
+        assert_eq!(poll["dedeUserId"], "556677");
+        assert_eq!(poll["user"], Value::Null);
+        let disk: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk["settings"]["dedeUserId"], "556677");
+
+        // 2. Cookie login without DedeUserID in input backfills from profile.mid.
+        nav_fail.store(false, Ordering::SeqCst);
+        let view: Value = serde_json::from_str(
+            &core
+                .login_with_cookie_json("placeholder-bare-sessdata".to_string(), true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(view["hasCookie"], true);
+        assert_eq!(view["dedeUserId"], "889900");
+        let disk2: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk2["settings"]["dedeUserId"], "889900");
+    }
+
+    #[test]
+    fn ffi_delete_track_protects_shared_chapter_cache_until_last_reference_removed() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/web-interface/nav" => (200, mock_nav_json()),
+            "/x/web-interface/view" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1CHAP0001",
+                        "title": "章节合集",
+                        "pic": "https://i0.hdslb.com/pic.jpg",
+                        "duration": 240,
+                        "desc": "",
+                        "owner": {"name": "UP"},
+                        "cid": 77777,
+                        "pages": [{"page": 1, "cid": 77777, "part": "章节合集", "duration": 240}]
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/player/wbi/v2" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "view_points": [
+                            {"type": 2, "content": "第一章", "from": 0, "to": 120},
+                            {"type": 2, "content": "第二章", "from": 120, "to": 240}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            _ => (404, json!({"code": -404}).to_string()),
+        });
+
+        let dirs = TestDirs::new("p1-5-chapter-refcheck");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        let added: Vec<Value> = serde_json::from_str(
+            &core
+                .import_tracks_json(
+                    json!([{
+                        "source": "bilibili",
+                        "bvid": "BV1CHAP0001",
+                        "cid": 77777,
+                        "title": "章节合集",
+                        "artist": "UP",
+                        "duration": 240
+                    }])
+                    .to_string(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let orig_id = added[0]["id"].as_str().unwrap().to_string();
+
+        let split: Value =
+            serde_json::from_str(&core.split_chapters_json(orig_id.clone()).unwrap()).unwrap();
+        let ch1 = split["tracks"][0]["id"].as_str().unwrap().to_string();
+        let ch2 = split["tracks"][1]["id"].as_str().unwrap().to_string();
+
+        let shared_cache = dirs.cache.join("audio").join(format!("{orig_id}.m4a"));
+        fs::write(&shared_cache, vec![0x33u8; 8192]).unwrap();
+
+        core.delete_track(ch1).unwrap();
+        assert!(shared_cache.is_file(), "deleting chapter 1 must keep shared cache");
+
+        core.delete_track(ch2).unwrap();
+        assert!(
+            shared_cache.is_file(),
+            "deleting chapter 2 must keep shared cache while original track still exists"
+        );
+
+        core.delete_track(orig_id).unwrap();
+        assert!(
+            !shared_cache.exists(),
+            "deleting last track referencing shared cache_key must remove cache file"
+        );
     }
 }

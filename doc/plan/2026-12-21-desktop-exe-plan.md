@@ -2,7 +2,7 @@
 
 - **文档版本**：v2.0（2026-12-22 修订：拍板采用**路线 B —— 共享 Rust 核心 `biliwave-core` + Windows Tauri v2 + Android Kotlin/Compose/Media3**）
 - **文档状态**：**Phase 0–5 全部完成并验收通过**（2026-12-22）；详细实测数据与产物校验见 [2026-12-22-route-b-v2-delivery.md](../changes/2026-12-22-route-b-v2-delivery.md)；原 `server.py` 与 `launcher.cs` 保持只读未改
-- **适用仓库**：`BiliWave`（基于 `v1.0.0` / commit `f6492fa` 的二次开发分支）
+- **适用仓库**：[`Dongyurocket/BiliWave`](https://github.com/Dongyurocket/BiliWave)（基于原作者 `sunyiming122-ai` / B 站 `极其极其极其Cat` 发布的 `v1.0.0` / commit `f6492fa` 进行路线 B 跨平台重构）
 - **核心目标**：
   1. **近期主目标（Windows 桌面版）**：交付**免装 Python、双击 `.exe` 直接运行、体量 <10 MB、生命周期完全闭环**的轻量独立 Windows 桌面应用。
   2. **中长期目标（Android 原生版）**：复用同一套 Rust 业务核心 `biliwave-core`，交付支持**后台不断流、锁屏播控、蓝牙切歌与来电焦点管理**的原生 Android 听歌客户端（`.apk`）。
@@ -184,9 +184,9 @@ BiliWave/
 | **Phase 4：Android 原生骨架与 `biliwave-ffi` 桥接** | 安装 Android SDK/NDK 与 Rust `aarch64-linux-android` 目标；搭建 `crates/biliwave-ffi`（UniFFI）与 `android/` Compose + Media3 最小可播闭环 | `crates/biliwave-ffi`、`android/` 工程、最小可播 `.apk` | ① `cargo-ndk` 成功编译 `arm64-v8a` `.so`；② Android 模拟器/真机通过 `biliwave-ffi` 解析 B 站链接并由 Media3 出声；③ **锁屏 3 分钟不断流**、通知栏切歌与 AudioFocus 暂停实测通过 |
 | **Phase 5：Android 完整功能、体验打磨与打包发布** | 补齐扫码登录、收藏夹导入、发现页/搜索、双语滚动歌词、歌单管理、分享意图导入、本地音频与缓存清理；生成签名 Release APK | 完整版 `BiliWave-android-arm64.apk`、双端歌单导入/导出验证 | ① 真机/AVD 全流程回归通过；② 后台播控/蓝牙/低电量场景稳定；③ APK 体积与冷启动实测达标并写入发布说明 |
 
-> **本机环境现状核实（2026-12-22）**：
-> - **Windows 阶段（Phase 0–3）已就绪**：`rustc 1.100.1`、`rustup`、`Node v24.22.3`、`Python 3.12.10`（基线对照用），仅需在开工时安装 Tauri CLI（`cargo install tauri-cli` 或局部 devDependency）。
-> - **Android 阶段（Phase 4–5）待按需补齐**：当前已装 `java`/`javac`，尚未安装 Android SDK / NDK / ADB 及 Rust `aarch64-linux-android` target；进入 Phase 4 时可通过本机已配的 `android-cli` 技能一键补装 SDK/AVD 并配置 `rustup target add aarch64-linux-android`。
+> **工具链与交付环境状态（已于 v2.0 交付完成）**：
+> - **Windows 阶段（Phase 0–3）**：已通过 Rust + Tauri v2 + WebView2 完成独立安装包（2.57 MB）与绿色便携版（3.19 MB）构建，并在无 Python 干净环境下验收通过。
+> - **Android 阶段（Phase 4–5）**：已配置 Android SDK / NDK / `cargo-ndk` 与 Rust `aarch64-linux-android` / `x86_64-linux-android` 目标，完成 `crates/biliwave-ffi` `.so` 交叉编译、Compose + Media3 原生端构建及 Android 15 模拟器验收交付。
 
 ---
 
@@ -201,45 +201,3 @@ BiliWave/
 | **Android 后台保活与国产 ROM 杀后台** | Phase 4–5 | 严格走 AndroidX Media3 `MediaSessionService` 前台通知服务（声明 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`），并在设置页引导关闭电池优化 |
 | **Android NDK / TLS 交叉编译踩坑** | Phase 4 | Phase 1 起强制 `reqwest` 使用纯 Rust `rustls-tls`（禁用系统 OpenSSL），从源头消灭交叉编译链接问题 |
 | **B 站 WBI 与接口风控变化** | 全周期 | 所有 B 站协议集中在 `crates/biliwave-core/src/bilibili/`，双端只需修一处即可同步修复；`web/` 尽量贴近上游结构便于选择性吸收前端优化 |
-
----
-
-## 7. `pstack`、Matt Pocock 与本机 Android Skills 适配指南
-
-本机已安装的 **Matt Pocock 系技能**、**`pstack`（poteto 工程栈 v0.15.51）**与 **Android 官方插件技能**在路线 B 中分工清晰、高度互补：
-
-### 7.1 最值得使用的 Matt Pocock 系 Skills
-
-| Skill | 适用阶段 | 在路线 B 中的具体价值 | 推荐度 |
-| :--- | :--- | :--- | :--- |
-| **`grilling`** | Phase 0（开工前） | 敲定剩余 4 项细节与关键边界，防止迁移中途改设计 | ★★★★★ |
-| **`domain-modeling`** | Phase 0–1 | 建立 `GLOSSARY.md` 与 `doc/adr/`（ADR-001 路线 B、ADR-002 契约兼容、ADR-003 凭据接缝、ADR-004 双端目录策略），统一双端领域术语 | ★★★★★ |
-| **`codebase-design` + `improve-codebase-architecture`** | Phase 1（设计 `biliwave-core`） | 用“深模块 + 清晰接缝（seam）”约束 `biliwave-core` 边界，确保同一个核心无需条件编译垃圾代码就能优雅服务 Windows `axum` 和 Android `UniFFI` | ★★★★★ |
-| **`tdd`** | Phase 1–5（唯一主用测试纪律） | 先写契约/行为测试再迁移每一组 Rust 路由与 UniFFI 接口，替代脆弱的“改完手动点两下” | ★★★★★ |
-| **`diagnosing-bugs`** | Phase 2–5（排障） | 排查 Range 拖拽、WebView2 媒体键、NDK 链接、Media3 后台保活问题；内置凭据脱敏纪律，防止排查日志泄露 `SESSDATA` | ★★★★★ |
-| **`code-review`** | 每批次合入前 | 从 Standards 与 Spec 双轴独立复核变更，极适合验收 Codex 委派产出的 Rust/Kotlin/Tauri 代码 | ★★★★☆ |
-| **`writing-for-agents` + `handoff`** | 贯穿全程 | 编写精简高信噪比的仓库 `AGENTS.md`（写清 Cargo/Tauri/Android 命令与边界）；跨阶段长周期无损交接 | ★★★★☆ |
-
-### 7.2 最值得使用的 `pstack` Skills & Playbooks
-
-| `pstack` 能力 | 适用阶段 | 在路线 B 中的具体价值 | 推荐度 |
-| :--- | :--- | :--- | :--- |
-| **`poteto-mode`（`multi-phase-plan` / `feature` / `refactoring` / `bug-fix` playbooks）** | 贯穿全程 | 按“最小可验证单元（`sequence-verifiable-units`）+ 证据驱动（`prove-it-works`）”串联 Phase 1–5 串行批次 | ★★★★★ |
-| **`create-verification-skill` / `maintain-verification-skill`** | Phase 1–3（**杀手锏**） | 沉淀 BiliWave 专属验收 Skill：一键跑 Python vs Rust 契约对照、验证 `.exe` 无 Python 启动、鉴权拦截、托盘隐藏与退出零残留 | ★★★★★ |
-| **`statechart`** | Phase 2 & Phase 4 | 先画清两张关键状态图：① Windows 进程内服务 + 托盘 + 单实例状态机；② Android Media3 播放/焦点/前台服务状态机，提前消灭边界 Bug | ★★★★★ |
-| **`blast-radius`** | Phase 1–2 | 修改前端请求封装或调整 `library.json` 字段前摸清全链路影响面 | ★★★★☆ |
-| **`visual-parity` playbook** | Phase 2（WebView2 验收） | 对照原版 Edge `--app` 与 Tauri WebView2 渲染效果，核对毛玻璃、16:9 艺术卡、沉浸舞台与剧场 MV 布局 | ★★★★☆ |
-| **`interrogate` / `arena`** | 架构定稿 & 安全加固 | 在 `biliwave-core` 公共 API 冻结与本地 Token/DPAPI 安全改造后做对抗审查 | ★★★★☆ |
-| **`unslop` + `technical-writing` + `shipping`** | 发版与文档维护 | 清理 README/发版说明套话；强制发版携带干净环境实测证据与 SHA-256 | ★★★★☆ |
-
-### 7.3 Android 阶段专属可用 Skills（本机已安装）
-
-| Skill | 适用阶段 | 具体用途 |
-| :--- | :--- | :--- |
-| **`android-cli`** | Phase 4–5 | 补装 Android SDK/NDK/AVD、初始化标准 Gradle/Compose 工程、查询官方 AndroidX Media3 文档 |
-| **`compose-preview`** | Phase 4–5 | 在侧边栏实时渲染并审阅 Jetpack Compose 播放页、歌词页与歌单列表 `@Preview`，无需每次完整装包 |
-| **`android-device-hub`** | Phase 4–5 | 镜像并操作 AVD 模拟器或真机，验证锁屏通知栏播控、后台切歌与音频焦点交互 |
-
-### 7.4 协同分工与明确跳过的部分
-- **主副分工**：测试统一用 **Pocock `tdd`**（不与 `pstack/tdd` 混用）；深模块接口与 ADR 用 **Pocock `domain-modeling` + `codebase-design`**；状态机、影响面与自动化验收用 **`pstack` 的 `statechart` + `blast-radius` + `create-verification-skill`**；单批合入审查用 **Pocock `code-review`**。
-- **跳过不用的 `pstack` 技能**：`make-bot-ui`、`hillclimb`、`create-formal-verification-skill`、`setup-pstack`、`ketchup-video`（与本客户端应用开发目标不匹配）。

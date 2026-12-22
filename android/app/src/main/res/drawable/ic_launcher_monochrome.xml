@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Minimalist dual antennas anchored on the top slope (strictly within 28..80 safe zone) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M52.5,42.8 L48.0,32.5 M57.5,45.2 L62.8,36.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.3" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48.0,30.4 A2.1,2.1 0 1,1 47.99,30.4 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M62.8,34.1 A2.1,2.1 0 1,1 62.79,34.1 Z" />
+
+    <!-- Rounded play-triangle outline (x: 34.5..76.5, y: 36..76) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M41.5,37.5 L72.0,52.2 C75.2,53.8 75.2,58.2 72.0,59.8 L41.5,74.5 C38.3,76.0 35.0,73.7 35.0,70.2 L35.0,41.8 C35.0,38.3 38.3,36.0 41.5,37.5 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+
+    <!-- 5 vertical rounded waveform bars with generous inner negative-space margin -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M41.3,50.5 A1.2,1.2 0 0,1 43.7,50.5 L43.7,61.5 A1.2,1.2 0 0,1 41.3,61.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M46.1,46.8 A1.2,1.2 0 0,1 48.5,46.8 L48.5,65.2 A1.2,1.2 0 0,1 46.1,65.2 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50.9,48.8 A1.2,1.2 0 0,1 53.3,48.8 L53.3,63.2 A1.2,1.2 0 0,1 50.9,63.2 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M55.7,51.0 A1.2,1.2 0 0,1 58.1,51.0 L58.1,61.0 A1.2,1.2 0 0,1 55.7,61.0 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M60.5,53.3 A1.2,1.2 0 0,1 62.9,53.3 L62.9,58.7 A1.2,1.2 0 0,1 60.5,58.7 Z" />
+</vector>

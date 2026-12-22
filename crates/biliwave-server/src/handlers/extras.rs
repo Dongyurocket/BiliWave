@@ -1,21 +1,29 @@
 //! 杂项路由处理器：图片代理、外部链接打开、链接解析、收藏夹与优先级 UP。
 
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use biliwave_core::bilibili::{BILI_ORIGIN, BILI_REFERER, BILI_USER_AGENT};
 use biliwave_core::CoreError;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use url::Url;
 
+use crate::config::validate_http_url;
 use crate::handlers::{
     core_error_message, core_error_response, error_response, json_response, parse_json_object,
     query_i64, query_string, string_field,
 };
-use crate::state::AppState;
+use crate::state::{lock_unpoison, AppState};
+
+/// 图片代理与封面抓取单次响应体积上限（10 MB，防 OOM）。
+pub(crate) const MAX_IMAGE_PROXY_BYTES: usize = 10 * 1024 * 1024;
 
 /// 外部 `yt-dlp` 解析失败原因。
 pub(crate) enum YtdlpError {
@@ -25,18 +33,199 @@ pub(crate) enum YtdlpError {
     Failed(String),
 }
 
-fn validate_http_url(raw: &str) -> Option<Url> {
-    let parsed = Url::parse(raw).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
+fn host_matches_allowed(host: &str, allowed: &str) -> bool {
+    let pattern = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pattern.is_empty() {
+        return false;
     }
-    match parsed.host_str() {
-        Some(host) if !host.is_empty() => Some(parsed),
-        _ => None,
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        host == suffix || host.ends_with(&format!(".{suffix}"))
+    } else {
+        host == pattern
     }
 }
 
-/// `GET /api/img_proxy`：仅允许 `http`/`https`，附带 B 站 Referer 转发图片。
+/// 判断 IP 是否属于回环、私网、链路本地（含云元数据 `169.254.169.254`）、保留或组播地址。
+pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped));
+            }
+            let segments = v6.segments();
+            let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+        }
+    }
+}
+
+fn validate_image_content_type(raw: Option<&str>) -> Option<String> {
+    let mime = raw?.split(';').next()?.trim().to_ascii_lowercase();
+    if !mime.starts_with("image/") || mime.contains("svg") {
+        return None;
+    }
+    Some(mime)
+}
+
+async fn validate_image_target(
+    state: &AppState,
+    url: &Url,
+    require_hdslb_allowlist: bool,
+) -> Result<(), Response> {
+    let raw_host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let host_for_ip = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&raw_host);
+
+    let is_hdslb = raw_host == "hdslb.com" || raw_host.ends_with(".hdslb.com");
+    let is_test_allowed = state
+        .img_proxy_allowed_hosts
+        .iter()
+        .any(|allowed| host_matches_allowed(&raw_host, allowed) || host_matches_allowed(host_for_ip, allowed));
+    let bypass_for_test = state.img_proxy_allow_insecure_for_tests && is_test_allowed;
+
+    if require_hdslb_allowlist {
+        if !is_hdslb && !is_test_allowed {
+            return Err(error_response(StatusCode::FORBIDDEN, "不允许代理该图片域名"));
+        }
+        if url.scheme() != "https" && !bypass_for_test {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "图片代理仅允许 HTTPS 链接",
+            ));
+        }
+    }
+
+    if !bypass_for_test {
+        if raw_host == "localhost" || raw_host.ends_with(".localhost") {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "禁止访问本机或内网地址",
+            ));
+        }
+        if let Ok(ip) = host_for_ip.parse::<IpAddr>() {
+            if is_forbidden_ip(ip) {
+                return Err(error_response(
+                    StatusCode::FORBIDDEN,
+                    "禁止访问本机或内网地址",
+                ));
+            }
+        } else {
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addrs = tokio::net::lookup_host((host_for_ip, port))
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
+            let mut resolved_any = false;
+            for addr in addrs {
+                resolved_any = true;
+                if is_forbidden_ip(addr.ip()) {
+                    return Err(error_response(
+                        StatusCode::FORBIDDEN,
+                        "禁止访问本机或内网地址",
+                    ));
+                }
+            }
+            if !resolved_any {
+                return Err(StatusCode::BAD_GATEWAY.into_response());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 安全拉取上游图片（防 SSRF、禁重定向、15s 超时、10 MB 上限与 `image/*` 严格校验）。
+pub(crate) async fn fetch_safe_image(
+    state: &AppState,
+    url: &Url,
+    require_hdslb_allowlist: bool,
+) -> Result<(Vec<u8>, String), Response> {
+    validate_image_target(state, url, require_hdslb_allowlist).await?;
+
+    let request = state
+        .image_http
+        .get(url.as_str())
+        .header(reqwest::header::USER_AGENT, BILI_USER_AGENT)
+        .header(reqwest::header::REFERER, BILI_REFERER)
+        .header(reqwest::header::ORIGIN, BILI_ORIGIN)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    let response = request
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(error_response(StatusCode::FORBIDDEN, "禁止图片代理重定向"));
+    }
+    if status.as_u16() != 200 {
+        return Err(StatusCode::from_u16(status.as_u16())
+            .map(|code| code.into_response())
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()));
+    }
+
+    let raw_content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    let Some(content_type) = validate_image_content_type(raw_content_type) else {
+        return Err(error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "上游响应不是有效的图片类型",
+        ));
+    };
+
+    if let Some(content_length) = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+    {
+        if content_length > MAX_IMAGE_PROXY_BYTES as u64 {
+            return Err(error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "图片体积超过 10 MB 限制",
+            ));
+        }
+    }
+
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
+        if body.len().saturating_add(chunk.len()) > MAX_IMAGE_PROXY_BYTES {
+            return Err(error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "图片体积超过 10 MB 限制",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((body, content_type))
+}
+
+/// `GET /api/img_proxy`：默认仅允许 `https` + `hdslb.com`/`*.hdslb.com`，防 SSRF/XSS/OOM。
 pub(crate) async fn img_proxy(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -51,35 +240,9 @@ pub(crate) async fn img_proxy(
     let Some(url) = validate_http_url(raw) else {
         return error_response(StatusCode::BAD_REQUEST, "无效的图片链接");
     };
-    let request = state
-        .http
-        .get(url.as_str())
-        .header(reqwest::header::USER_AGENT, BILI_USER_AGENT)
-        .header(reqwest::header::REFERER, BILI_REFERER)
-        .header(reqwest::header::ORIGIN, BILI_ORIGIN);
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-    };
-    let status = response.status();
-    if status.as_u16() != 200 {
-        return StatusCode::from_u16(status.as_u16())
-            .map(|code| code.into_response())
-            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
-    }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .split(';')
-        .next()
-        .unwrap_or("image/jpeg")
-        .trim()
-        .to_string();
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    let (bytes, content_type) = match fetch_safe_image(&state, &url, true).await {
+        Ok(result) => result,
+        Err(response) => return response,
     };
     let mut output = Response::new(axum::body::Body::from(bytes));
     let headers = output.headers_mut();
@@ -87,6 +250,10 @@ pub(crate) async fn img_proxy(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&content_type)
             .unwrap_or_else(|_| HeaderValue::from_static("image/jpeg")),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
     );
     headers.insert(
         header::CACHE_CONTROL,
@@ -125,44 +292,109 @@ fn value_to_duration(value: Option<&Value>) -> i64 {
     }
 }
 
-/// 调用外部 `yt-dlp --dump-single-json` 解析非 B 站链接。
+/// 校验外部 `yt-dlp` 路径是否为合法可执行文件且非 `.bat`/`.cmd` 脚本（`C-P0-1` / `C-P2-3`）。
+pub(crate) fn validate_ytdlp_executable(path: &Path) -> Result<PathBuf, YtdlpError> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(extension.as_str(), "cmd" | "bat") {
+        return Err(YtdlpError::Failed(
+            "安全限制：禁止通过 cmd 执行 .bat/.cmd 脚本，请配置可执行文件".to_string(),
+        ));
+    }
+    if !path.is_file() {
+        return Err(YtdlpError::Unavailable);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if extension != "exe" {
+            return Err(YtdlpError::Failed(
+                "安全限制：Windows 仅允许配置 .exe 可执行文件".to_string(),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Err(YtdlpError::Unavailable);
+        };
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return Err(YtdlpError::Failed("配置的路径不具备可执行权限".to_string()));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+/// 解析当前有效的 `yt-dlp` 路径：优先读取 `Settings.extra["ytDlpPath"]`，再回退 `ServerConfig.yt_dlp_path`（`C-P2-3`）。
+pub(crate) fn resolve_configured_ytdlp(state: &AppState) -> Result<PathBuf, YtdlpError> {
+    let dynamic_path = {
+        let store = lock_unpoison(&state.store);
+        store
+            .settings()
+            .extra
+            .get("ytDlpPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(path) = dynamic_path {
+        return validate_ytdlp_executable(&path);
+    }
+    match state.yt_dlp_path.as_deref() {
+        Some(path) => validate_ytdlp_executable(path),
+        None => Err(YtdlpError::Unavailable),
+    }
+}
+
+/// 判断当前是否已配置合法可用的 `yt-dlp` 可执行文件（供 `/api/health` `capabilities.ytDlpConfigured` 使用）。
+pub(crate) fn is_ytdlp_configured(state: &AppState) -> bool {
+    resolve_configured_ytdlp(state).is_ok()
+}
+
+/// 调用外部 `yt-dlp --dump-single-json` 解析非 B 站链接（禁止通过 `cmd /C` 执行 `.bat/.cmd`，
+/// 强制 `kill_on_drop(true)` 与超时控制，优先读取动态设置 `Settings.extra["ytDlpPath"]`）。
 pub(crate) async fn resolve_via_ytdlp(
     state: &Arc<AppState>,
     url: &str,
 ) -> Result<Value, YtdlpError> {
-    let path = match state.yt_dlp_path.as_deref() {
-        Some(path) if path.is_file() => path,
-        _ => return Err(YtdlpError::Unavailable),
-    };
-    let mut command;
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_lowercase)
-        .unwrap_or_default();
+    if validate_http_url(url).is_none() {
+        return Err(YtdlpError::Failed("无效的外部链接".to_string()));
+    }
+    let path = resolve_configured_ytdlp(state)?;
+    let mut command = tokio::process::Command::new(&path);
     #[cfg(target_os = "windows")]
-    if extension == "cmd" || extension == "bat" {
-        command = tokio::process::Command::new("cmd");
-        command.arg("/C").arg(path);
-    } else {
-        command = tokio::process::Command::new(path);
-    }
-    #[cfg(not(target_os = "windows"))]
     {
-        let _ = &extension;
-        command = tokio::process::Command::new(path);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
-    command.args([
-        "--dump-single-json",
-        "--skip-download",
-        "--no-playlist",
-        "--no-warnings",
-        url,
-    ]);
-    let output = command
-        .output()
-        .await
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .args([
+            "--dump-single-json",
+            "--skip-download",
+            "--no-playlist",
+            "--no-warnings",
+            url,
+        ]);
+    let child = command
+        .spawn()
         .map_err(|err| YtdlpError::Failed(format!("无法启动 yt-dlp：{err}")))?;
+    let output = match tokio::time::timeout(state.yt_dlp_timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => return Err(YtdlpError::Failed(format!("等待 yt-dlp 输出失败：{err}"))),
+        Err(_) => {
+            return Err(YtdlpError::Failed(
+                "yt-dlp 执行超时，已自动终止".to_string(),
+            ))
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let message = if stderr.is_empty() {

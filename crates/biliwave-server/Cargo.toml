@@ -3,7 +3,10 @@ name = "biliwave-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "BiliWave 进程内本地 HTTP 服务（Phase 1：axum 38 路由契约、会话鉴权与流代理）"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "BiliWave 进程内本地 HTTP 服务（axum 38 路由契约、会话鉴权与流代理）"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }

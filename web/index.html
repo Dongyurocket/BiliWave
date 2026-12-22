@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BiliWave</title>
-  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="icon" type="image/png" href="/favicon.png" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -32,14 +32,14 @@
           </div>
           <span class="brand-title">BiliWave</span>
         </div>
-        <button class="circle-add-btn" id="openImportBtn" title="导入 B 站链接 / 多 P 合集">
-          <svg viewBox="0 0 20 20" fill="none"><path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+        <button class="circle-add-btn" id="openImportBtn" title="导入 B 站链接 / 多 P 合集" aria-label="导入 B 站链接或多 P 合集">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
         </button>
       </div>
 
       <div class="side-search">
-        <svg viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="5.2" stroke="currentColor" stroke-width="1.6"/><path d="m13.2 13.2 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-        <input type="text" id="quickInput" placeholder="搜歌名(回车搜B站) / 贴BV号" autocomplete="off" />
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="5.2" stroke="currentColor" stroke-width="1.6"/><path d="m13.2 13.2 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <input type="text" id="quickInput" placeholder="搜歌名（回车搜 B 站）或贴 BV 号" aria-label="搜索歌曲或粘贴 BV 号" autocomplete="off" />
       </div>
 
       <nav class="nav-group">
@@ -68,12 +68,12 @@
       <div class="nav-group playlists-wrap">
         <div class="nav-heading-row">
           <span class="nav-heading">播放列表</span>
-          <div style="display:flex;align-items:center;gap:2px;">
-            <button class="tiny-icon-btn" id="openFavImportBtn" title="从 B 站收藏夹导入">
-              <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.8 9.6 6l3.5.5-2.5 2.5.6 3.5L8 10.8 4.8 12.5l.6-3.5L2.9 6.5l3.5-.5L8 2.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
+          <div class="nav-heading-actions">
+            <button class="tiny-icon-btn" id="openFavImportBtn" title="从 B 站收藏夹导入" aria-label="从 B 站收藏夹导入">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.8 9.6 6l3.5.5-2.5 2.5.6 3.5L8 10.8 4.8 12.5l.6-3.5L2.9 6.5l3.5-.5L8 2.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
             </button>
-            <button class="tiny-icon-btn" id="newPlaylistBtn" title="新建歌单">
-              <svg viewBox="0 0 16 16" fill="none"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <button class="tiny-icon-btn" id="newPlaylistBtn" title="新建歌单" aria-label="新建歌单">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
             </button>
           </div>
         </div>
@@ -81,54 +81,38 @@
       </div>
 
       <div class="account-dock">
-        <div class="sidebar-credits-wrap">
-          <button class="sidebar-credits" id="sidebarCreditsBtn" title="点击选择打开主页或复制联系方式">
-            <div class="sc-line">作者：B站 极其极其极其Cat</div>
-            <div class="sc-line sc-sub">交流群：1131647064</div>
-            <div class="sc-line sc-sub">建议：sunyiming122@gmail.com</div>
-          </button>
-          <div class="credits-popover" id="creditsPopover" style="display:none;">
-            <div class="cp-head">作者主页与联系方式</div>
-            <button class="cp-item" data-url="https://space.bilibili.com/512412890?spm_id_from=333.337.0.0" title="在浏览器打开 B 站主页">
-              <span>作者：极其极其极其Cat</span>
-              <em class="cp-jump" aria-label="跳转">
-                <svg viewBox="0 0 16 16" fill="none"><path d="M6.5 3.5H3.8a1 1 0 0 0-1 1v7.7a1 1 0 0 0 1 1h7.7a1 1 0 0 0 1-1V9.5M9.5 2.8h3.7v3.7M13.2 2.8 7.5 8.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </em>
-            </button>
-            <button class="cp-item" data-copy="1131647064" data-label="交流群">
-              <span>交流群：1131647064</span>
-              <em>复制</em>
-            </button>
-            <button class="cp-item" data-copy="sunyiming122@gmail.com" data-label="建议邮箱">
-              <span>邮箱：sunyiming122@gmail.com</span>
-              <em>复制</em>
-            </button>
-          </div>
-        </div>
-        <button class="account-card" id="accountCardBtn" title="扫码登录 B 站账号">
+        <button class="sidebar-about-btn" id="openAboutBtn" title="关于 BiliWave、开源致谢与 MIT 许可" aria-label="关于 BiliWave、开源致谢与 MIT 许可">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M10 9.2v4.3M10 6.5h.01" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+          </svg>
+          <span>关于 BiliWave</span>
+          <em class="sidebar-about-ver" id="sidebarAboutVer">MIT</em>
+        </button>
+        <button class="account-card" id="accountCardBtn" title="扫码登录 B 站账号" aria-label="B 站账号登录与状态">
           <div class="account-avatar" id="accountAvatar">
-            <svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="7.5" r="3.2" stroke="currentColor" stroke-width="1.55"/><path d="M4.2 16.2c.8-2.8 3-4.2 5.8-4.2s5 1.4 5.8 4.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="7.5" r="3.2" stroke="currentColor" stroke-width="1.55"/><path d="M4.2 16.2c.8-2.8 3-4.2 5.8-4.2s5 1.4 5.8 4.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg>
           </div>
           <div class="account-meta">
             <div class="account-name" id="accountName">登录 B 站账号</div>
             <div class="account-sub" id="accountSub">解锁个性化推荐与 Hi-Res</div>
           </div>
-          <span class="account-arrow">›</span>
+          <span class="account-arrow" aria-hidden="true">›</span>
         </button>
       </div>
 
       <div class="sidebar-bottom">
-        <button class="foot-chip" id="openSettingsBtn" title="音质与 B 站大会员 Hi-Res 设置">
-          <span class="lossless-dot" id="hiresDot"></span>
+        <button class="foot-chip" id="openSettingsBtn" title="音质与 B 站大会员 Hi-Res 设置" aria-label="打开音质与桌面设置">
+          <span class="lossless-dot" id="hiresDot" aria-hidden="true"></span>
           <span id="audioModeLabel">原盘直通</span>
         </button>
         <div class="foot-actions">
-          <label class="tiny-icon-btn" title="导入本地 MP3 / FLAC / WAV">
+          <label class="tiny-icon-btn" id="localFileUploadLabel" title="导入本地 MP3 / FLAC / WAV" aria-label="导入本地音频文件" tabindex="0" role="button">
             <input type="file" id="localFileInput" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac" multiple hidden />
-            <svg viewBox="0 0 20 20" fill="none"><path d="M3.8 13.5v1.8a1 1 0 0 0 1 1h10.4a1 1 0 0 0 1-1v-1.8M10 12V3.8m0 0-2.8 2.8M10 3.8l2.8 2.8" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3.8 13.5v1.8a1 1 0 0 0 1 1h10.4a1 1 0 0 0 1-1v-1.8M10 12V3.8m0 0-2.8 2.8M10 3.8l2.8 2.8" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </label>
-          <button class="tiny-icon-btn" id="cachePill" title="清理离线缓存">
-            <svg viewBox="0 0 20 20" fill="none"><path d="M5.5 6.5h9m-7.5 0v8.5a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1V6.5m-4.5 0V5a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <button class="tiny-icon-btn" id="cachePill" title="清理离线缓存" aria-label="清理离线缓存">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5.5 6.5h9m-7.5 0v8.5a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1V6.5m-4.5 0V5a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           </button>
         </div>
       </div>
@@ -137,6 +121,15 @@
     <!-- Open Borderless Main Content Canvas -->
     <main class="stage" id="mainStage">
       <div class="stage-scroll" id="stageScroll">
+        <!-- Connection Error Banner (D-02 / W-03) -->
+        <div class="conn-error-banner" id="connectionErrorBanner" style="display:none;" role="alert">
+          <div class="conn-error-main">
+            <span class="conn-error-dot" aria-hidden="true"></span>
+            <span id="connectionErrorText">无法连接本地音频服务，请检查后端是否正在运行。</span>
+          </div>
+          <button class="pill-action primary pill-sm" id="reconnectBackendBtn">重新连接</button>
+        </div>
+
         <!-- Quick Top Action Bar (Top-Left Prominent Import Entry) -->
         <div class="stage-top-actions">
           <button class="fav-cta-pill" id="topFavImportBtn" title="从 B 站收藏夹一键批量搬运歌单">
@@ -153,20 +146,23 @@
         <!-- Editorial Header -->
         <header class="stage-header">
           <div class="header-left">
-            <div class="header-kicker" id="heroKicker">LIBRARY</div>
+            <div class="header-kicker" id="heroKicker">我的曲库</div>
             <h1 class="header-title" id="heroTitle">全部音乐</h1>
             <p class="header-meta" id="heroSub">0 首曲目</p>
           </div>
           <div class="header-controls" id="headerControls">
             <button class="pill-action primary" id="heroPlayAllBtn">
-              <svg viewBox="0 0 20 20" fill="currentColor"><path d="M6.4 4.3a1 1 0 0 1 1.5-.86l8.5 5.2a1 1 0 0 1 0 1.72l-8.5 5.2a1 1 0 0 1-1.5-.86V4.3Z"/></svg>
+              <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M6.4 4.3a1 1 0 0 1 1.5-.86l8.5 5.2a1 1 0 0 1 0 1.72l-8.5 5.2a1 1 0 0 1-1.5-.86V4.3Z"/></svg>
               <span>播放</span>
             </button>
             <button class="pill-action glass" id="heroShuffleBtn">
-              <svg viewBox="0 0 20 20" fill="none"><path d="M3 6h2.8c1.5 0 2.6.9 3.6 2.5l1.2 2c1 1.6 2.1 2.5 3.6 2.5H17m0 0-2.4-2.4M17 13l-2.4 2.4M3 14h2.8c1 0 1.9-.4 2.6-1.2M17 6h-2.8c-1 0-1.9.4-2.6 1.2M17 6l-2.4-2.4M17 6l-2.4 2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3 6h2.8c1.5 0 2.6.9 3.6 2.5l1.2 2c1 1.6 2.1 2.5 3.6 2.5H17m0 0-2.4-2.4M17 13l-2.4 2.4M3 14h2.8c1 0 1.9-.4 2.6-1.2M17 6h-2.8c-1 0-1.9.4-2.6 1.2M17 6l-2.4-2.4M17 6l-2.4 2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span>随机</span>
             </button>
-            <button class="pill-action glass" id="heroCleanNamesBtn" title="自动提取《歌名》并去除【无损】等前缀">✨ 洗净歌名</button>
+            <button class="pill-action glass" id="heroCleanNamesBtn" title="自动提取《歌名》并去除【无损】等前缀">
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.8 11.4 7l4.2 1.4-4.2 1.4L10 14l-1.4-4.2L4.4 8.4 8.6 7 10 2.8Zm5.2 9.6.7 2.1 2.1.7-2.1.7-.7 2.1-.7-2.1-2.1-.7 2.1-.7.7-2.1Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+              <span>洗净歌名</span>
+            </button>
             <button class="pill-action ghost" id="heroDeletePlaylistBtn" style="display:none;">删除歌单</button>
           </div>
           <div class="header-controls" id="recommendControls" style="display:none;">
@@ -223,11 +219,11 @@
 
         <!-- Minimal Apple-style Onboarding Empty State -->
         <section class="empty-hero" id="emptyState" style="display:none;">
-          <div class="empty-badge">BILIBILI AUDIO · BIT-PERFECT</div>
-          <h2>把 B 站变成你的专属 Apple Music</h2>
+          <div class="empty-badge">B 站音频 · 原盘直通</div>
+          <h2>把 B 站变成你的专属无损音乐库</h2>
           <p>粘贴任意 BV 号、视频链接、b23.tv 短链或分享文案，自动提取最高音质音频流，支持多 P 一键拆歌单与跳过片头片尾废话。</p>
           <div class="empty-bar">
-            <input type="text" id="emptyUrlInput" placeholder="粘贴 B 站视频链接或 BV 号，例如 BV18qC9zfEPM" />
+            <input type="text" id="emptyUrlInput" placeholder="粘贴 B 站视频链接或 BV 号，例如 BV18qC9zfEPM" aria-label="粘贴 B 站视频链接或 BV 号" />
             <button class="pill-action primary" id="emptyImportBtn">立即播放</button>
           </div>
           <div class="empty-tip">在任意界面直接按 <kbd>Ctrl+V</kbd> 即可秒导入剪贴板链接，或拖入本地 MP3 / FLAC</div>
@@ -239,10 +235,10 @@
   <!-- Centered Floating Apple Liquid Glass Dock -->
   <footer class="floating-dock" id="playerDock">
     <div class="dock-inner">
-      <div class="dock-left" id="dockExpandBtn" title="展开沉浸播放舞台 (F)">
+      <div class="dock-left" id="dockExpandBtn" title="展开沉浸播放舞台 (F)" role="button" tabindex="0" aria-label="展开沉浸播放舞台">
         <div class="dock-art" id="dockCoverBtn">
-          <img id="dockCoverImg" alt="" />
-          <div class="dock-art-empty">
+          <img id="dockCoverImg" crossorigin="anonymous" alt="" />
+          <div class="dock-art-empty" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none"><path d="M9 17a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0Zm10-2a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0Z" stroke="currentColor" stroke-width="1.7"/><path d="M9 17V6l10-2v11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </div>
         </div>
@@ -258,39 +254,39 @@
       <div class="dock-center">
         <div class="transport">
           <div class="hires-anchor" id="hiResAnchor" style="display:none;">
-            <button class="hires-btn active" id="hiResToggleBtn">
-              <svg viewBox="0 0 22 14" fill="none"><path d="M1.5 11.5C3.8 11.5 4.8 2.5 7.2 2.5C9.6 2.5 10.6 11.5 13 11.5C15.4 11.5 16.4 2.5 18.8 2.5C20 2.5 20.6 4.8 21 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M1.5 7C3.2 7 4.2 11.5 6.4 11.5C8.6 11.5 9.8 2.5 12 2.5C14.2 2.5 15.4 11.5 17.6 11.5C19.4 11.5 20.3 9.2 21 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity="0.65"/></svg>
-              <span>Hi-Res无损</span>
+            <button class="hires-btn active" id="hiResToggleBtn" title="切换 Hi-Res 无损音质" aria-label="切换 Hi-Res 无损音质">
+              <svg viewBox="0 0 22 14" fill="none" aria-hidden="true"><path d="M1.5 11.5C3.8 11.5 4.8 2.5 7.2 2.5C9.6 2.5 10.6 11.5 13 11.5C15.4 11.5 16.4 2.5 18.8 2.5C20 2.5 20.6 4.8 21 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M1.5 7C3.2 7 4.2 11.5 6.4 11.5C8.6 11.5 9.8 2.5 12 2.5C14.2 2.5 15.4 11.5 17.6 11.5C19.4 11.5 20.3 9.2 21 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity="0.65"/></svg>
+              <span>Hi-Res 无损</span>
             </button>
-            <div class="hires-tooltip" id="hiResTooltip">
-              <span id="hiResTooltipText">关闭Hi-Res无损音质</span>
+            <div class="hires-tooltip" id="hiResTooltip" role="tooltip">
+              <span id="hiResTooltipText">关闭 Hi-Res 无损音质</span>
               <span class="qn-vip-pill">大会员</span>
             </div>
           </div>
-          <button class="dock-icon" id="playModeBtn" title="顺序循环">
-            <svg viewBox="0 0 20 20" fill="none"><path d="M4 7h10a3 3 0 0 1 3 3v0a3 3 0 0 1-3 3H5m0 0 2.4-2.4M5 13l2.4 2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <button class="dock-icon" id="playModeBtn" title="顺序循环" aria-label="播放模式：顺序循环">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 7h10a3 3 0 0 1 3 3v0a3 3 0 0 1-3 3H5m0 0 2.4-2.4M5 13l2.4 2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <button class="dock-icon" id="prevBtn" title="上一首">
-            <svg viewBox="0 0 20 20" fill="currentColor"><path d="M5 5.2h1.6v9.6H5V5.2Zm10 .5v8.6a.75.75 0 0 1-1.15.63L7.2 10.63a.75.75 0 0 1 0-1.26l6.65-4.3A.75.75 0 0 1 15 5.7Z"/></svg>
+          <button class="dock-icon" id="prevBtn" title="上一首" aria-label="上一首">
+            <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M5 5.2h1.6v9.6H5V5.2Zm10 .5v8.6a.75.75 0 0 1-1.15.63L7.2 10.63a.75.75 0 0 1 0-1.26l6.65-4.3A.75.75 0 0 1 15 5.7Z"/></svg>
           </button>
-          <button class="dock-play" id="playPauseBtn" title="播放 / 暂停 (Space)">
-            <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.6a1 1 0 0 1 1.54-.84l9.8 6.4a1 1 0 0 1 0 1.68l-9.8 6.4A1 1 0 0 1 8 18.4V5.6Z"/></svg>
-            <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor" style="display:none;"><rect x="6.5" y="5" width="3.8" height="14" rx="1.4"/><rect x="13.7" y="5" width="3.8" height="14" rx="1.4"/></svg>
-            <span class="play-spinner" id="playSpinner" style="display:none;"></span>
+          <button class="dock-play" id="playPauseBtn" title="播放 / 暂停 (Space)" aria-label="播放或暂停">
+            <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.6a1 1 0 0 1 1.54-.84l9.8 6.4a1 1 0 0 1 0 1.68l-9.8 6.4A1 1 0 0 1 8 18.4V5.6Z"/></svg>
+            <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor" style="display:none;" aria-hidden="true"><rect x="6.5" y="5" width="3.8" height="14" rx="1.4"/><rect x="13.7" y="5" width="3.8" height="14" rx="1.4"/></svg>
+            <span class="play-spinner" id="playSpinner" style="display:none;" aria-hidden="true"></span>
           </button>
-          <button class="dock-icon" id="nextBtn" title="下一首">
-            <svg viewBox="0 0 20 20" fill="currentColor"><path d="M13.4 5.2H15v9.6h-1.6V5.2ZM5 5.7a.75.75 0 0 1 1.15-.63l6.65 4.3a.75.75 0 0 1 0 1.26l-6.65 4.3A.75.75 0 0 1 5 14.3V5.7Z"/></svg>
+          <button class="dock-icon" id="nextBtn" title="下一首" aria-label="下一首">
+            <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M13.4 5.2H15v9.6h-1.6V5.2ZM5 5.7a.75.75 0 0 1 1.15-.63l6.65 4.3a.75.75 0 0 1 0 1.26l-6.65 4.3A.75.75 0 0 1 5 14.3V5.7Z"/></svg>
           </button>
-          <button class="dock-icon fav-btn" id="dockFavBtn" title="喜欢">
-            <svg viewBox="0 0 20 20" fill="none"><path d="M10 16.4s-5.8-3.8-5.8-8.2A3.4 3.4 0 0 1 10 5.8a3.4 3.4 0 0 1 5.8 2.4c0 4.4-5.8 8.2-5.8 8.2Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/></svg>
+          <button class="dock-icon fav-btn" id="dockFavBtn" title="喜欢" aria-label="喜欢或取消喜欢当前曲目">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 16.4s-5.8-3.8-5.8-8.2A3.4 3.4 0 0 1 10 5.8a3.4 3.4 0 0 1 5.8 2.4c0 4.4-5.8 8.2-5.8 8.2Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/></svg>
           </button>
           <div class="qn-anchor" id="qnAnchor">
-            <button class="qn-trigger" id="qnTriggerBtn" title="切换视频码率 / 音质档位">
-              <span id="qnBtnLabel">自动(最高)</span>
+            <button class="qn-trigger" id="qnTriggerBtn" title="切换视频码率 / 音质档位" aria-label="切换视频码率与音质档位" aria-haspopup="menu">
+              <span id="qnBtnLabel">自动（最高）</span>
             </button>
-            <div class="qn-popover" id="qnPopover" style="display:none;">
+            <div class="qn-popover" id="qnPopover" style="display:none;" role="menu">
               <div class="qn-warn-banner">
-                <span>⚠</span>
+                <svg class="qn-warn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8L8 2.2Zm0 4v3.4m0 2h.01" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 <span>提示：未开启 <b>1080P 高码率</b> 或 <b>60 帧</b> 时 B 站可能会默认压音质</span>
               </div>
               <div class="qn-list" id="qnList"></div>
@@ -300,7 +296,7 @@
 
         <div class="scrubber-row">
           <span class="t-num" id="curTimeText">0:00</span>
-          <div class="scrubber" id="progressTrack">
+          <div class="scrubber" id="progressTrack" role="slider" tabindex="0" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div class="scrub-trim-l" id="progressTrimLeft"></div>
             <div class="scrub-trim-r" id="progressTrimRight"></div>
             <div class="scrub-fill" id="progressFill"></div>
@@ -313,8 +309,8 @@
 
       <div class="dock-right">
         <div class="lufs-anchor" id="lufsAnchor">
-          <button class="lufs-trigger" id="lufsTriggerBtn" title="音量均衡 (标准 / 高动态 / 关闭)">
-            <span id="lufsBtnLabel">均衡:关</span>
+          <button class="lufs-trigger" id="lufsTriggerBtn" title="音量均衡（标准 / 高动态 / 关闭）" aria-label="音量均衡设置" aria-haspopup="true">
+            <span id="lufsBtnLabel">音量均衡</span>
           </button>
           <div class="lufs-popover" id="lufsPopover" style="display:none;">
             <div class="lufs-title">音量均衡</div>
@@ -326,25 +322,25 @@
             <div class="lufs-desc" id="lufsDesc">关闭均衡：100% 原盘直通输出，不做任何动态处理</div>
           </div>
         </div>
-        <button class="dock-icon" id="muteBtn" title="静音 (M)">
-          <svg viewBox="0 0 20 20" fill="none"><path d="M3.6 8.2h2.8l3.8-3.4v10.4l-3.8-3.4H3.6a.7.7 0 0 1-.7-.7V8.9a.7.7 0 0 1 .7-.7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M13.2 7.4a3.6 3.6 0 0 1 0 5.2M15.4 5.3a6.4 6.4 0 0 1 0 9.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <button class="dock-icon" id="muteBtn" title="静音 (M)" aria-label="静音或取消静音">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3.6 8.2h2.8l3.8-3.4v10.4l-3.8-3.4H3.6a.7.7 0 0 1-.7-.7V8.9a.7.7 0 0 1 .7-.7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M13.2 7.4a3.6 3.6 0 0 1 0 5.2M15.4 5.3a6.4 6.4 0 0 1 0 9.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
         </button>
-        <input type="range" class="vol-slider" id="volumeSlider" min="0" max="1" step="0.01" value="0.85" />
-        <button class="dock-icon" id="toggleNowPlayingBtn" title="沉浸全屏舞台 (F)">
-          <svg viewBox="0 0 20 20" fill="none"><path d="M5 12.5 10 7.5l5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <input type="range" class="vol-slider" id="volumeSlider" min="0" max="1" step="0.01" value="0.85" title="音量" aria-label="音量调节" />
+        <button class="dock-icon" id="toggleNowPlayingBtn" title="沉浸全屏舞台 (F)" aria-label="展开或收起沉浸全屏舞台">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 12.5 10 7.5l5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
       </div>
     </div>
   </footer>
 
   <!-- Full-Screen Slide-Up Apple Music Immersive Sheet -->
-  <section class="immersive-sheet" id="immersiveSheet" aria-hidden="true">
+  <section class="immersive-sheet" id="immersiveSheet" aria-hidden="true" aria-label="沉浸播放舞台">
     <div class="sheet-top">
-      <button class="sheet-close" id="closeSheetBtn" title="收起 (Esc)">
-        <svg viewBox="0 0 20 20" fill="none"><path d="M5 7.5 10 12.5l5-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <button class="sheet-close" id="closeSheetBtn" title="收起 (Esc)" aria-label="收起沉浸播放舞台">
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 7.5 10 12.5l5-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
       <div class="sheet-pills">
-        <button class="sheet-pill" id="toggleMvBtn" title="就在沉浸页同步播放原版高清 MV">播放 MV</button>
+        <button class="sheet-pill" id="toggleMvBtn" title="在沉浸页同步播放原版高清 MV">播放 MV</button>
         <button class="sheet-pill" id="toggleVinylBtn">黑胶模式</button>
         <button class="sheet-pill" id="toggleVisBtn">声波频谱</button>
         <button class="sheet-pill" id="openOriginLink" style="display:none;">原视频 ↗</button>
@@ -353,13 +349,16 @@
 
     <div class="sheet-body">
       <div class="sheet-art-col">
-        <div class="sheet-art-wrap" id="artworkCard">
-          <img id="npCover" alt="" />
+        <div class="sheet-art-wrap no-cover" id="artworkCard">
+          <img id="npCover" crossorigin="anonymous" alt="" />
+          <div class="sheet-art-empty" aria-hidden="true">
+            <svg viewBox="0 0 48 48" fill="none"><path d="M18 34a4.8 4.8 0 1 1-9.6 0 4.8 4.8 0 0 1 9.6 0Zm20-4a4.8 4.8 0 1 1-9.6 0 4.8 4.8 0 0 1 9.6 0Z" stroke="currentColor" stroke-width="2.4"/><path d="M18 34V12l20-4v22" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
           <video id="mvVideoEl" muted playsinline preload="auto" style="display:none;"></video>
           <div class="mv-overlay-bar" id="mvOverlayBar" style="display:none;">
             <span class="mv-live-tag">MV 同步中</span>
-            <button class="mv-expand-btn" id="mvExpandBtn" title="切换剧场大屏 / 全屏">
-              <svg viewBox="0 0 18 18" fill="none"><path d="M3 7V3h4M15 7V3h-4M3 11v4h4M15 11v4h-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <button class="mv-expand-btn" id="mvExpandBtn" title="切换剧场大屏 / 全屏" aria-label="切换剧场大屏">
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M3 7V3h4M15 7V3h-4M3 11v4h4M15 11v4h-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
           </div>
           <div class="vinyl-hole"></div>
@@ -374,8 +373,8 @@
         </div>
         <div class="sheet-title-row">
           <h2 class="sheet-title" id="npTitle">尚未播放音乐</h2>
-          <button class="tiny-icon-btn sheet-edit-btn" id="sheetEditTitleBtn" title="编辑歌名 / 歌手" style="display:none;">
-            <svg viewBox="0 0 20 20" fill="none"><path d="M13.8 3.6a1.8 1.8 0 0 1 2.6 2.6L7.2 15.4l-3.4.8.8-3.4 9.2-9.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+          <button class="tiny-icon-btn sheet-edit-btn" id="sheetEditTitleBtn" title="编辑歌名 / 歌手" aria-label="编辑歌名与歌手" style="display:none;">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M13.8 3.6a1.8 1.8 0 0 1 2.6 2.6L7.2 15.4l-3.4.8.8-3.4 9.2-9.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
           </button>
         </div>
         <p class="sheet-artist" id="npArtist">粘贴任意 B 站链接开启聆听</p>
@@ -398,6 +397,7 @@
             <button class="tiny-pill-btn" id="lyricPlusBtn" title="歌词快 0.5 秒">+0.5s</button>
             <button class="tiny-pill-btn" id="lyricSearchToggleBtn" title="搜索候选歌词 / 切换词源（不影响视频播放）">换词</button>
             <button class="tiny-pill-btn" id="lyricPasteToggleBtn" title="手动粘贴 LRC / SRT / 纯文本歌词">自贴</button>
+            <button class="tiny-pill-btn" id="lyricResetBtn" title="删除当前歌词并重新自动匹配">重置</button>
           </div>
         </div>
 
@@ -423,6 +423,7 @@
         <!-- Apple Music Style Depth Synced Lyrics -->
         <div class="lyrics-viewport" id="sheetLyricsPane">
           <div class="lyrics-scroll" id="lyricsScroll"></div>
+          <button class="lyric-back-btn" id="lyricBackToCurrentBtn" style="display:none;" type="button">回到当前句</button>
           <div class="lyrics-source" id="lyricsSource"></div>
         </div>
 
@@ -459,23 +460,28 @@
   </section>
 
   <!-- Modal: Import Bilibili Link -->
-  <div class="modal-backdrop" id="importModal" style="display:none;">
+  <div class="modal-backdrop" id="importModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>导入 B 站音乐</h3>
-        <button class="tiny-icon-btn" id="closeImportModalBtn">
-          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <h3 id="importModalTitle">导入 B 站音乐</h3>
+        <button class="tiny-icon-btn" id="closeImportModalBtn" title="关闭" aria-label="关闭导入窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body">
         <div class="modal-input-row">
-          <input type="text" id="modalUrlInput" placeholder="粘贴 BV 号、bilibili.com 链接、b23.tv 短链或分享文案…" />
+          <input type="text" id="modalUrlInput" placeholder="粘贴 BV 号、bilibili.com 链接、b23.tv 短链或分享文案…" aria-label="粘贴 B 站视频链接或 BV 号" />
           <button class="pill-action primary" id="modalResolveBtn">解析</button>
         </div>
         <div class="resolve-status" id="resolveStatus" style="display:none;"></div>
         <div class="resolve-preview" id="resolvePreview" style="display:none;">
           <div class="rp-header">
-            <img id="rpCover" alt="" />
+            <div class="rp-cover-wrap cover-box">
+              <img id="rpCover" alt="" />
+              <span class="cover-fallback" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none"><path d="M9 17a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0Zm10-2a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0Z" stroke="currentColor" stroke-width="1.7"/><path d="M9 17V6l10-2v11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+            </div>
             <div class="rp-info">
               <div class="rp-title" id="rpTitle"></div>
               <div class="rp-artist" id="rpArtist"></div>
@@ -487,7 +493,7 @@
           </div>
           <div class="rp-parts-list" id="rpPartsList"></div>
           <div class="modal-footer">
-            <select id="rpTargetPlaylist" class="glass-select"><option value="">仅加入全部音乐</option></select>
+            <select id="rpTargetPlaylist" class="glass-select" aria-label="选择目标歌单"><option value="">仅加入全部音乐</option></select>
             <button class="pill-action primary" id="rpConfirmImportBtn">确认导入</button>
           </div>
         </div>
@@ -496,32 +502,37 @@
   </div>
 
   <!-- Modal: Audio Quality & Hi-Res Cookie Settings -->
-  <div class="modal-backdrop" id="settingsModal" style="display:none;">
+  <div class="modal-backdrop" id="settingsModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>音质与无损设置</h3>
-        <button class="tiny-icon-btn" id="closeSettingsModalBtn">
-          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <h3 id="settingsModalTitle">音质与无损设置</h3>
+        <button class="tiny-icon-btn" id="closeSettingsModalBtn" title="关闭" aria-label="关闭设置窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body settings-body">
         <div class="setting-block">
-          <div class="sb-title">原盘直通输出（Bit-Perfect）</div>
-          <div class="sb-desc">默认不经过 Web Audio 重采样，音频流直接送入系统声卡，保留最通透的原盘动态。仅在沉浸页开启「声波频谱」时按需挂载分析器。</div>
+          <div class="sb-title">原盘直通输出（无重采样）</div>
+          <div class="sb-desc">默认不经过 Web Audio 重采样，音频流直接送入系统声卡，保留通透的原盘动态。仅在沉浸页开启「声波频谱」或「音量均衡」时按需挂载处理链路。</div>
         </div>
         <div class="setting-block">
           <div class="sb-title">解锁 B 站大会员 Hi-Res 无损 FLAC（可选）</div>
-          <div class="sb-desc">未登录时 B 站最高下发 192kbps AAC；如拥有 B 站大会员，可在浏览器开发者工具复制 <code>SESSDATA</code> 填入下方（仅存本地 <code>data/library.json</code>，绝不上传），即可直接获取 Hi-Res FLAC / 杜比音轨。</div>
-          <input type="password" id="sessdataInput" class="full-input" placeholder="粘贴 SESSDATA（留空则使用免登录 192k 高音质）" />
+          <div class="sb-desc">未登录时 B 站最高下发 192kbps AAC；如拥有 B 站大会员，可在浏览器开发者工具复制 <code>SESSDATA</code> 填入下方（桌面端经 Windows DPAPI 加密存本地，旧版 Python 模式存本地 <code>data/library.json</code>，绝不上传），即可直接获取 Hi-Res FLAC / 杜比音轨。</div>
+          <input type="password" id="sessdataInput" class="full-input" placeholder="粘贴 SESSDATA（留空则使用免登录 192k 高音质）" aria-label="输入 B 站 SESSDATA" />
+        </div>
+        <div class="setting-block">
+          <div class="sb-title">外部 <code>yt-dlp.exe</code> 路径（可选）</div>
+          <div class="sb-desc" id="ytDlpStatusHint">配置本机 <code>yt-dlp.exe</code> 可执行文件路径后，可解析 YouTube 等非 B 站外部链接（出于安全限制仅支持 <code>.exe</code>，留空表示未启用）。</div>
+          <input type="text" id="ytDlpPathInput" class="full-input" placeholder="例如：C:\Tools\yt-dlp.exe（留空禁用）" aria-label="外部 yt-dlp.exe 路径" autocomplete="off" />
         </div>
         <div class="setting-block row-between">
-          <div>
+          <div class="setting-copy">
             <div class="sb-title">离线缓存空间</div>
             <div class="sb-desc" id="settingsCacheDesc">当前已缓存 0 首（0 MB）</div>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <select id="maxCacheSelect" class="glass-select" style="height:32px;font-size:12px;">
-              <option value="0">不缓存 (纯在线)</option>
+          <div class="setting-actions-inline">
+            <select id="maxCacheSelect" class="glass-select glass-select-sm" aria-label="离线缓存上限">
+              <option value="0">不缓存（纯在线）</option>
               <option value="300">上限 300 MB</option>
               <option value="500">上限 500 MB</option>
               <option value="1024">上限 1 GB</option>
@@ -531,12 +542,23 @@
           </div>
         </div>
         <div class="setting-block row-between" id="desktopTraySettingBlock" style="display:none;">
-          <div>
+          <div class="setting-copy">
             <div class="sb-title">关闭主窗口时最小化到系统托盘</div>
             <div class="sb-desc">开启后点击关闭按钮将继续在后台播放，右键右下角托盘图标可彻底退出。</div>
           </div>
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
-            <input type="checkbox" id="closeToTrayToggle" checked />
+          <label class="toggle-switch" title="切换关闭主窗口时最小化到系统托盘">
+            <input type="checkbox" id="closeToTrayToggle" checked aria-label="关闭主窗口时最小化到系统托盘" />
+            <span class="toggle-slider" aria-hidden="true"></span>
+          </label>
+        </div>
+        <div class="setting-block row-between" id="desktopShortcutsSettingBlock" style="display:none;">
+          <div class="setting-copy">
+            <div class="sb-title">全局后台快捷键（Ctrl+Alt+Space / ← / →）</div>
+            <div class="sb-desc" id="globalShortcutsStatusDesc">最小化到托盘时控制播放/暂停与切歌，不劫持系统硬件媒体键。</div>
+          </div>
+          <label class="toggle-switch" title="切换全局后台快捷键">
+            <input type="checkbox" id="globalShortcutsToggle" checked aria-label="启用全局后台快捷键" />
+            <span class="toggle-slider" aria-hidden="true"></span>
           </label>
         </div>
         <div class="modal-footer">
@@ -548,24 +570,29 @@
   </div>
 
   <!-- Modal: Bilibili QR Login -->
-  <div class="modal-backdrop" id="loginModal" style="display:none;">
+  <div class="modal-backdrop" id="loginModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
     <div class="modal-card modal-sm">
       <div class="modal-head">
-        <h3>扫码登录 B 站账号</h3>
-        <button class="tiny-icon-btn" id="closeLoginModalBtn">
-          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <h3 id="loginModalTitle">扫码登录 B 站账号</h3>
+        <button class="tiny-icon-btn" id="closeLoginModalBtn" title="关闭" aria-label="关闭登录窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body login-modal-body">
         <div id="loginLoggedPanel" style="display:none;">
           <div class="login-profile-box">
-            <img id="loginProfileAvatar" alt="" />
+            <div class="login-avatar-wrap cover-box">
+              <img id="loginProfileAvatar" alt="" />
+              <span class="cover-fallback" aria-hidden="true">
+                <svg viewBox="0 0 20 20" fill="none"><circle cx="10" cy="7.5" r="3.2" stroke="currentColor" stroke-width="1.55"/><path d="M4.2 16.2c.8-2.8 3-4.2 5.8-4.2s5 1.4 5.8 4.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/></svg>
+              </span>
+            </div>
             <div>
               <div class="lp-name" id="loginProfileName"></div>
               <div class="lp-tag" id="loginProfileTag"></div>
             </div>
           </div>
-          <p class="sb-desc" style="margin-top:12px;">已接通你的 B 站账号，音乐推荐流与音频流请求均会自动携带账号状态，Cookie 仅保存在本地。</p>
+          <p class="sb-desc" style="margin-top:12px;">已接通你的 B 站账号，音乐推荐流与音频流请求均会自动携带账号状态，凭据仅保存在本地。</p>
           <div class="modal-footer" style="margin-top:16px;">
             <button class="pill-action glass" id="switchQrLoginBtn">重新扫码</button>
             <button class="pill-action primary" id="logoutBtn">退出登录</button>
@@ -581,16 +608,16 @@
             <div class="qr-stage" id="qrBox">
               <div class="qr-loading">正在生成二维码…</div>
             </div>
-            <div class="qr-status-text" id="qrStatusText">请打开手机 Bilibili App 扫一扫</div>
+            <div class="qr-status-text" id="qrStatusText">请打开手机 B 站客户端扫一扫</div>
             <div class="modal-footer" style="margin-top:14px;justify-content:center;">
               <button class="pill-action glass" id="refreshQrBtn">刷新二维码</button>
             </div>
           </div>
           <div id="loginTabCookie" style="display:none;">
-            <p class="sb-desc" style="text-align:left;margin-bottom:10px;line-height:1.55;">
-              如果电脑 Edge 里已经登着 B 站：打开 B 站按 <code>F12</code> → <code>应用(Application)</code> → <code>Cookie</code> 复制 <code>SESSDATA</code> 值（或网络请求里的整段 <code>Cookie</code>）贴到下面即可，一次保存长期有效。
+            <p class="sb-desc" style="text-align:left;margin-bottom:10px;line-height:1.58;">
+              如果电脑浏览器已登录 B 站：打开 B 站网页按 <code>F12</code> → <code>应用程序 / 存储</code> → <code>Cookie</code>，复制 <code>SESSDATA</code> 值（或网络请求中的整段 <code>Cookie</code>）粘贴到下方即可，一次保存长期有效。
             </p>
-            <textarea id="cookieLoginInput" class="cookie-login-textarea" rows="3" placeholder="粘贴 SESSDATA 值，或整段 Cookie（含 SESSDATA=...）"></textarea>
+            <textarea id="cookieLoginInput" class="cookie-login-textarea" rows="3" placeholder="粘贴 SESSDATA 值，或整段 Cookie（含 SESSDATA=...）" aria-label="粘贴 B 站 Cookie 或 SESSDATA"></textarea>
             <div class="qr-status-text" id="cookieLoginStatus" style="min-height:18px;margin-top:8px;"></div>
             <div class="modal-footer" style="margin-top:10px;justify-content:space-between;">
               <button class="pill-action glass" id="openBiliWebBtn">去 B 站网页 ↗</button>
@@ -603,12 +630,12 @@
   </div>
 
   <!-- Modal: Bilibili Favorites Importer -->
-  <div class="modal-backdrop" id="favImportModal" style="display:none;">
+  <div class="modal-backdrop" id="favImportModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="favImportModalTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>从 B 站收藏夹一键搬歌</h3>
-        <button class="tiny-icon-btn" id="closeFavImportModalBtn">
-          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <h3 id="favImportModalTitle">从 B 站收藏夹一键搬歌</h3>
+        <button class="tiny-icon-btn" id="closeFavImportModalBtn" title="关闭" aria-label="关闭收藏夹导入窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body">
@@ -627,25 +654,28 @@
   </div>
 
   <!-- Modal: Edit Track Info -->
-  <div class="modal-backdrop" id="editTrackModal" style="display:none;">
+  <div class="modal-backdrop" id="editTrackModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="editTrackModalTitle">
     <div class="modal-card modal-sm">
       <div class="modal-head">
-        <h3>编辑曲目信息</h3>
-        <button class="tiny-icon-btn" id="closeEditTrackModalBtn">
-          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <h3 id="editTrackModalTitle">编辑曲目信息</h3>
+        <button class="tiny-icon-btn" id="closeEditTrackModalBtn" title="关闭" aria-label="关闭编辑曲目窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
         <div>
           <div class="sb-desc" style="margin-bottom:6px;">歌曲名称</div>
-          <input type="text" id="editTrackTitleInput" class="full-input" placeholder="输入干净的歌曲名…" />
+          <input type="text" id="editTrackTitleInput" class="full-input" placeholder="输入干净的歌曲名…" aria-label="歌曲名称" />
         </div>
         <div>
           <div class="sb-desc" style="margin-bottom:6px;">歌手 / UP 主</div>
-          <input type="text" id="editTrackArtistInput" class="full-input" placeholder="输入歌手或作者…" />
+          <input type="text" id="editTrackArtistInput" class="full-input" placeholder="输入歌手或作者…" aria-label="歌手或 UP 主" />
         </div>
         <div class="modal-footer" style="margin-top:4px;justify-content:space-between;">
-          <button class="pill-action glass pill-sm" id="smartExtractTrackBtn">✨ 智能提取</button>
+          <button class="pill-action glass pill-sm" id="smartExtractTrackBtn" title="从标题自动提取歌名与歌手">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.8 11.4 7l4.2 1.4-4.2 1.4L10 14l-1.4-4.2L4.4 8.4 8.6 7 10 2.8Zm5.2 9.6.7 2.1 2.1.7-2.1.7-.7 2.1-.7-2.1-2.1-.7 2.1-.7.7-2.1Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
+            <span>智能提取</span>
+          </button>
           <div style="display:flex;gap:8px;">
             <button class="pill-action glass" id="cancelEditTrackBtn">取消</button>
             <button class="pill-action primary" id="confirmEditTrackBtn">保存</button>
@@ -656,17 +686,17 @@
   </div>
 
   <!-- Modal: Add Priority UP -->
-  <div class="modal-backdrop" id="addUpModal" style="display:none;">
+  <div class="modal-backdrop" id="addUpModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="addUpModalTitle">
     <div class="modal-card modal-sm">
       <div class="modal-head">
-        <h3>聚合音乐 UP 主</h3>
-        <button class="tiny-icon-btn" id="closeAddUpModalBtn">
-          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <h3 id="addUpModalTitle">聚合音乐 UP 主</h3>
+        <button class="tiny-icon-btn" id="closeAddUpModalBtn" title="关闭" aria-label="关闭聚合 UP 窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body">
         <div class="sb-desc" style="margin-bottom:10px;">粘贴任意 B 站 UP 主主页链接（如 <code>https://space.bilibili.com/9666167</code>）或纯数字 UID，聚合歌单并使其在搜歌时置顶优先。</div>
-        <input type="text" id="addUpInput" class="full-input" placeholder="https://space.bilibili.com/..." />
+        <input type="text" id="addUpInput" class="full-input" placeholder="https://space.bilibili.com/..." aria-label="UP 主主页链接或 UID" />
         <div class="modal-footer" style="margin-top:16px;">
           <button class="pill-action glass" id="cancelAddUpBtn">取消</button>
           <button class="pill-action primary" id="confirmAddUpBtn">加入聚合</button>
@@ -676,16 +706,16 @@
   </div>
 
   <!-- Modal: New Playlist -->
-  <div class="modal-backdrop" id="playlistModal" style="display:none;">
+  <div class="modal-backdrop" id="playlistModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="playlistModalTitle">
     <div class="modal-card modal-sm">
       <div class="modal-head">
-        <h3>新建歌单</h3>
-        <button class="tiny-icon-btn" id="closePlaylistModalBtn">
-          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <h3 id="playlistModalTitle">新建歌单</h3>
+        <button class="tiny-icon-btn" id="closePlaylistModalBtn" title="关闭" aria-label="关闭新建歌单窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body">
-        <input type="text" id="newPlaylistNameInput" class="full-input" placeholder="给歌单起个好听的名字…" />
+        <input type="text" id="newPlaylistNameInput" class="full-input" placeholder="给歌单起个好听的名字…" aria-label="新歌单名称" />
         <div class="modal-footer" style="margin-top:16px;">
           <button class="pill-action glass" id="cancelPlaylistBtn">取消</button>
           <button class="pill-action primary" id="confirmPlaylistBtn">创建</button>
@@ -694,20 +724,110 @@
     </div>
   </div>
 
-  <div class="ctx-menu" id="ctxMenu" style="display:none;"></div>
+  <!-- Modal: About BiliWave & Open Source Attribution -->
+  <div class="modal-backdrop" id="aboutModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="aboutModalTitle">
+    <div class="modal-card about-modal-card">
+      <div class="modal-head">
+        <h3 id="aboutModalTitle">关于 BiliWave</h3>
+        <button class="tiny-icon-btn" id="closeAboutModalBtn" aria-label="关闭关于窗口">
+          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="modal-body about-body">
+        <div class="about-hero">
+          <div class="about-hero-title">
+            <strong>BiliWave</strong>
+            <span class="about-ver-pill" id="aboutVersionBadge">v2.0.1</span>
+            <span class="about-license-pill">MIT License</span>
+          </div>
+          <p class="sb-desc">跨平台 B 站液态玻璃音乐播放器（共享 Rust 核心 + Windows Tauri v2 + Android 原生客户端）</p>
+        </div>
+
+        <div class="setting-block">
+          <div class="sb-title">当前维护者（v2.x 跨平台重构）</div>
+          <div class="sb-desc">维护者：<strong>Dongyurocket</strong>。使用 v2.x Windows 或 Android 版本遇到问题与功能建议，请统一前往 GitHub Issues 反馈。</div>
+          <div class="about-link-row">
+            <button class="pill-action glass pill-sm" data-about-url="https://github.com/Dongyurocket/BiliWave">GitHub 仓库 ↗</button>
+            <button class="pill-action primary pill-sm" data-about-url="https://github.com/Dongyurocket/BiliWave/issues">提交问题与建议 (Issues) ↗</button>
+          </div>
+        </div>
+
+        <div class="setting-block">
+          <div class="sb-title">原作者致谢（v1.0.0 原作）</div>
+          <div class="sb-desc">本项目基于 <strong>BiliWave v1.0.0</strong> 进行跨平台二次开发与架构重构，衷心感谢原作者 <strong>sunyiming122-ai</strong>（B 站：<strong>极其极其极其Cat</strong>）创造的出色液态玻璃交互体验与原版设计。</div>
+          <div class="about-link-row">
+            <button class="pill-action glass pill-sm" data-about-url="https://space.bilibili.com/512412890">原作者 B 站主页 ↗</button>
+          </div>
+        </div>
+
+        <div class="setting-block">
+          <div class="sb-title">开源协议（MIT License）</div>
+          <div class="sb-desc">Copyright (c) 2026 BiliWave Contributors · Copyright (c) 2026 Dongyurocket。本项目严格延续 MIT License 开源授权，允许在保留版权与许可声明的前提下自由使用、修改与再分发。</div>
+          <details class="about-license-details">
+            <summary>查看完整 MIT License 文本</summary>
+            <pre class="about-license-pre">MIT License
+
+Copyright (c) 2026 BiliWave Contributors
+Copyright (c) 2026 Dongyurocket
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</pre>
+          </details>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Reusable Destructive Action Confirmation (W-08) -->
+  <div class="modal-backdrop" id="confirmModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3 id="confirmModalTitle">确认操作</h3>
+        <button class="tiny-icon-btn" id="closeConfirmModalBtn" aria-label="关闭确认窗口">
+          <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="sb-desc" id="confirmModalMsg" style="font-size:13px;line-height:1.6;color:var(--text-1);"></p>
+        <div class="modal-footer" style="margin-top:18px;">
+          <button class="pill-action glass" id="cancelConfirmBtn">取消</button>
+          <button class="pill-action primary" id="okConfirmBtn">确认</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="ctx-menu" id="ctxMenu" style="display:none;" role="menu"></div>
 
   <div class="drop-overlay" id="dropOverlay" style="display:none;">
     <div class="drop-box">
-      <svg viewBox="0 0 48 48" fill="none"><path d="M24 32V12m0 0-8 8m8-8 8 8M10 36h28" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24 32V12m0 0-8 8m8-8 8 8M10 36h28" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <h3>松手导入本地音乐</h3>
       <p>支持 FLAC · WAV · MP3 · M4A · OGG</p>
     </div>
   </div>
 
-  <div class="toast-stack" id="toastStack"></div>
-  <audio id="audioEl" preload="auto"></audio>
+  <div class="toast-stack" id="toastStack" role="status" aria-live="polite"></div>
+  <audio id="audioEl" preload="auto" crossorigin="anonymous"></audio>
   <canvas id="colorCanvas" width="32" height="32" hidden></canvas>
 
+  <script src="/js/core.js"></script>
+  <script src="/js/modals.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

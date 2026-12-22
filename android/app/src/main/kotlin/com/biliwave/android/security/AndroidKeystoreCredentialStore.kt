@@ -3,10 +3,15 @@ package com.biliwave.android.security
 import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.nio.ByteBuffer
+import java.security.GeneralSecurityException
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.KeyStoreException
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -19,6 +24,11 @@ import javax.crypto.spec.GCMParameterSpec
 interface CipherBackend {
     fun encrypt(plaintext: ByteArray): ByteArray
     fun decrypt(payload: ByteArray): ByteArray
+
+    /**
+     * Deletes/rotates any corrupted or invalidated master key so subsequent saves succeed.
+     */
+    fun resetKey() {}
 }
 
 /**
@@ -55,11 +65,24 @@ class AndroidKeystoreCipherBackend(
         return cipher.doFinal(ciphertext)
     }
 
+    override fun resetKey() {
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(keyAlias)) {
+                keyStore.deleteEntry(keyAlias)
+            }
+        }
+        generateKey()
+    }
+
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(keyAlias, null) as? SecretKey
         if (existing != null) return existing
+        return generateKey()
+    }
 
+    private fun generateKey(): SecretKey {
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             keyAlias,
@@ -104,7 +127,7 @@ class AndroidKeystoreCipherBackend(
  * Software AES-256-GCM cipher for JVM unit tests (never used for Android production storage).
  */
 class InMemoryAesGcmCipherBackend(
-    private val key: SecretKey = generateEphemeralAesKey(),
+    @Volatile private var key: SecretKey = generateEphemeralAesKey(),
     private val random: SecureRandom = SecureRandom(),
 ) : CipherBackend {
 
@@ -121,6 +144,10 @@ class InMemoryAesGcmCipherBackend(
         val cipher = Cipher.getInstance(AndroidKeystoreCipherBackend.TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(AndroidKeystoreCipherBackend.GCM_TAG_BITS, iv))
         return cipher.doFinal(ciphertext)
+    }
+
+    override fun resetKey() {
+        key = generateEphemeralAesKey()
     }
 
     companion object {
@@ -165,10 +192,12 @@ class InMemoryEncryptedStorage : EncryptedKeyValueStorage {
 }
 
 /**
- * Android Keystore AES-256-GCM implementation of [CredentialStore].
+ * Android Keystore AES-256-GCM implementation of [CredentialStore] with automatic self-healing.
  *
  * Encrypts sensitive Bilibili credentials (`SESSDATA`, `bili_jct`, `DedeUserID`) before storing
- * them in private SharedPreferences. Guarantees zero plaintext storage and redacted `toString()`.
+ * them in private SharedPreferences. Guarantees zero plaintext storage, redacted `toString()`,
+ * and automatic key regeneration + bad ciphertext purge when Keystore keys are invalidated
+ * (e.g. after OS update or lockscreen/biometric reset).
  */
 class AndroidKeystoreCredentialStore(
     private val storage: EncryptedKeyValueStorage,
@@ -180,21 +209,41 @@ class AndroidKeystoreCredentialStore(
     override fun load(key: String): String? = synchronized(lock) {
         val cleanKey = validateKey(key)
         val encoded = storage.getString(cleanKey) ?: return null
-        return runCatching {
+        return try {
             val payload = Base64.getDecoder().decode(encoded)
             String(cipher.decrypt(payload), Charsets.UTF_8)
-        }.getOrNull()
+        } catch (err: Throwable) {
+            if (isUnrecoverableKeyError(err)) {
+                storage.clear()
+                runCatching { cipher.resetKey() }
+            } else {
+                // Corrupted single ciphertext entry (bad base64, truncated IV, GCM tag mismatch)
+                storage.remove(cleanKey)
+            }
+            null
+        }
     }
 
-    override fun save(key: String, secret: String) = synchronized(lock) {
-        val cleanKey = validateKey(key)
-        if (secret.isEmpty()) {
-            storage.remove(cleanKey)
-            return
+    override fun save(key: String, secret: String) {
+        synchronized(lock) {
+            val cleanKey = validateKey(key)
+            if (secret.isEmpty()) {
+                storage.remove(cleanKey)
+                return
+            }
+            val plaintext = secret.toByteArray(Charsets.UTF_8)
+            val encrypted = try {
+                cipher.encrypt(plaintext)
+            } catch (err: Throwable) {
+                if (!isKeystoreRecoverableOnSave(err)) throw err
+                // Keystore key invalidated or corrupted: clear unreadable legacy entries, rebuild key, retry once.
+                storage.clear()
+                cipher.resetKey()
+                cipher.encrypt(plaintext)
+            }
+            val encoded = Base64.getEncoder().encodeToString(encrypted)
+            storage.putString(cleanKey, encoded)
         }
-        val encrypted = cipher.encrypt(secret.toByteArray(Charsets.UTF_8))
-        val encoded = Base64.getEncoder().encodeToString(encrypted)
-        storage.putString(cleanKey, encoded)
     }
 
     override fun delete(key: String) = synchronized(lock) {
@@ -214,8 +263,39 @@ class AndroidKeystoreCredentialStore(
         return trimmed
     }
 
+    private fun isUnrecoverableKeyError(err: Throwable): Boolean {
+        var cur: Throwable? = err
+        while (cur != null) {
+            if (cur is KeyPermanentlyInvalidatedException ||
+                cur is UnrecoverableKeyException ||
+                cur is InvalidKeyException ||
+                cur is KeyStoreException
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun isKeystoreRecoverableOnSave(err: Throwable): Boolean {
+        var cur: Throwable? = err
+        while (cur != null) {
+            if (cur is GeneralSecurityException ||
+                cur is KeyPermanentlyInvalidatedException ||
+                cur is UnrecoverableKeyException ||
+                cur is InvalidKeyException ||
+                cur is KeyStoreException
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
     companion object {
-        private const val PREFS_NAME = "biliwave_secure_credentials"
+        const val PREFS_NAME = "biliwave_secure_credentials"
 
         fun create(context: Context): AndroidKeystoreCredentialStore {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

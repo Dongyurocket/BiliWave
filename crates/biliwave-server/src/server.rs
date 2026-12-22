@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
@@ -22,6 +23,8 @@ use crate::token::SessionToken;
 
 /// 上传本地音频路由的请求体上限（200 MB，对齐基线 `client_max_size`）。
 const UPLOAD_BODY_LIMIT: usize = 200 * 1024 * 1024;
+/// 优雅退出等待在途连接关闭的上限（超时后主动 `abort()`，`C-P2-1`）。
+const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 返回与 `tests/contract/routes_snapshot.json` 一致的 38 条 `(method, path)` 路由清单。
 ///
@@ -154,9 +157,14 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         ))
 }
 
-/// 异步启动本地 HTTP 服务：绑定回环地址、初始化曲库与凭据接缝并返回句柄。
+/// 异步启动本地 HTTP 服务：默认校验回环地址、初始化曲库与凭据接缝并返回句柄。
 pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, CoreError> {
     let bind_addr = config.bind_addr;
+    if !bind_addr.ip().is_loopback() {
+        return Err(CoreError::InvalidArgument(format!(
+            "安全限制：仅允许绑定本机回环地址，已拒绝 {bind_addr}"
+        )));
+    }
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .map_err(|source| CoreError::Io { path: None, source })?;
@@ -231,14 +239,14 @@ impl ServerHandle {
         self.inner.token.to_hex()
     }
 
-    /// 触发优雅退出：停止接收新连接、取消后台缓存任务并原子刷盘曲库。
+    /// 触发优雅退出：停止接收新连接、取消后台缓存与在途代理流，并按脏标记刷盘曲库。
     ///
     /// 调用本方法即刻触发取消信号；返回的 [`ShutdownHandle`] 可 `await`
-    /// 以等待服务任务与后台缓存清理完成（`Output = Result<(), CoreError>`）。
+    /// 以在 3 秒超时门限内等待服务任务与后台缓存清理完成（超时后主动 `abort()`）。
     pub fn shutdown(&self) -> ShutdownHandle {
         self.inner.cancel.cancel();
-        // 立即原子保存一次曲库，即使调用方不 await 也能保留最新数据。
-        let _ = self.inner.state.save_library();
+        // 仅当内存曲库存在未落盘变更时才刷盘，防止覆写启动期损坏/只读的原库（C-P0-3）。
+        let _ = self.inner.state.save_library_if_dirty();
         let server_task = self
             .inner
             .server_task
@@ -248,13 +256,20 @@ impl ServerHandle {
         let background = self.inner.state.take_background_handles();
         let state = self.inner.state.clone();
         let future = async move {
-            if let Some(task) = server_task {
-                let _ = task.await;
+            let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_TIMEOUT;
+            if let Some(mut task) = server_task {
+                if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                    task.abort();
+                    let _ = task.await;
+                }
             }
-            for handle in background {
-                let _ = handle.await;
+            for mut handle in background {
+                if tokio::time::timeout_at(deadline, &mut handle).await.is_err() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
             }
-            state.save_library()?;
+            let _ = state.save_library_if_dirty()?;
             Ok(())
         };
         ShutdownHandle {
@@ -265,9 +280,9 @@ impl ServerHandle {
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        // 宿主未显式调用 shutdown 时也触发取消并落盘，防止后台任务悬挂。
+        // 宿主未显式调用 shutdown 时也触发取消，并仅在存在脏写变更时落盘。
         self.inner.cancel.cancel();
-        let _ = self.inner.state.save_library();
+        let _ = self.inner.state.save_library_if_dirty();
     }
 }
 

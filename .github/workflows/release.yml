@@ -1,0 +1,256 @@
+name: Release
+
+on:
+  # 在 GitHub Repository Secrets 配置 BILIWAVE_KEYSTORE_BASE64 / BILIWAVE_KEYSTORE_PASSWORD /
+  # BILIWAVE_KEY_ALIAS / BILIWAVE_KEY_PASSWORD 后，可取消下方注释启用 Tag 自动发版：
+  # push:
+  #   tags:
+  #     - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag override (e.g. v2.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  verify-version:
+    name: Verify Release Tag & Manifest Versions
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version and validate manifests
+        id: resolve
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rawTag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($rawTag)) {
+              $rawTag = "${{ github.ref_name }}"
+          }
+          $cleanVer = $rawTag.Trim().TrimStart('v', 'V')
+          if ($cleanVer -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+              throw "Release tag '$rawTag' is not a valid SemVer tag (expected vMAJOR.MINOR.PATCH)."
+          }
+          .\scripts\check_versions.ps1 -ExpectedVersion $cleanVer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$cleanVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$rawTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  build-windows:
+    name: Build Windows (NSIS + Portable)
+    needs: verify-version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build (desktop/src-tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        shell: powershell
+        run: npm ci
+
+      - name: Build Windows NSIS installer and Portable ZIP
+        shell: powershell
+        run: |
+          .\scripts\build_windows.ps1 -OutputDir dist
+
+      - name: Verify MIT LICENSE/NOTICE and PE metadata
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $ver = "${{ needs.verify-version.outputs.version }}"
+          $zipPath = "dist\BiliWave_${ver}_x64-portable.zip"
+          $setupPath = "dist\BiliWave_${ver}_x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing $zipPath" }
+          if (-not (Test-Path -LiteralPath $setupPath)) { throw "Missing $setupPath" }
+
+          $stage = Join-Path $env:RUNNER_TEMP "biliwave-win-check"
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $stage -Force
+          foreach ($legal in @("LICENSE", "NOTICE")) {
+              $p = Join-Path $stage $legal
+              if (-not (Test-Path -LiteralPath $p) -or ((Get-Item -LiteralPath $p).Length -le 0)) {
+                  throw "Portable ZIP missing non-empty $legal"
+              }
+          }
+
+          $exeVi = (Get-Item -LiteralPath (Join-Path $stage "BiliWave.exe")).VersionInfo
+          if ([string]::IsNullOrWhiteSpace($exeVi.LegalCopyright) -or ($exeVi.LegalCopyright -notmatch "Dongyurocket")) {
+              throw "EXE LegalCopyright missing Dongyurocket: '$($exeVi.LegalCopyright)'"
+          }
+          if ($exeVi.CompanyName -ne "Dongyurocket") {
+              throw "EXE CompanyName mismatch: '$($exeVi.CompanyName)'"
+          }
+          if (($exeVi.FileVersion -notmatch "^$([regex]::Escape($ver))") -and ($exeVi.ProductVersion -notmatch "^$([regex]::Escape($ver))")) {
+              throw "EXE PE version mismatch: FileVersion='$($exeVi.FileVersion)', ProductVersion='$($exeVi.ProductVersion)'"
+          }
+          Write-Host "[OK] Windows portable LICENSE/NOTICE & PE metadata verified."
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/BiliWave_${{ needs.verify-version.outputs.version }}_x64-setup.exe
+            dist/BiliWave_${{ needs.verify-version.outputs.version }}_x64-portable.zip
+            dist/build-manifest.json
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (Signed Release APK)
+    needs: verify-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with Android ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build libbiliwave_ffi.so (arm64-v8a)
+        run: |
+          cargo ndk --manifest-path crates/biliwave-ffi/Cargo.toml \
+            -t arm64-v8a \
+            -o android/app/src/main/jniLibs \
+            build --release
+          test -s android/app/src/main/jniLibs/arm64-v8a/libbiliwave_ffi.so
+
+      - name: Decode Release Keystore into temporary runner directory
+        env:
+          KEYSTORE_B64: ${{ secrets.BILIWAVE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Missing required GitHub Secret BILIWAVE_KEYSTORE_BASE64 for signed Android release."
+            exit 1
+          fi
+          KEYSTORE_FILE="$RUNNER_TEMP/biliwave-release.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          echo "BILIWAVE_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Run unit tests and assemble signed Release APK
+        working-directory: android
+        env:
+          BILIWAVE_KEYSTORE_PASSWORD: ${{ secrets.BILIWAVE_KEYSTORE_PASSWORD }}
+          BILIWAVE_KEY_ALIAS: ${{ secrets.BILIWAVE_KEY_ALIAS }}
+          BILIWAVE_KEY_PASSWORD: ${{ secrets.BILIWAVE_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon
+
+      - name: Verify APK signature, native library, and MIT LICENSE/NOTICE
+        run: |
+          VER="${{ needs.verify-version.outputs.version }}"
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$APK"
+          fi
+
+          unzip -p "$APK" assets/LICENSE | grep -q "MIT License"
+          unzip -p "$APK" assets/LICENSE | grep -q "Dongyurocket"
+          unzip -p "$APK" assets/NOTICE | grep -q "Dongyurocket"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libbiliwave_ffi.so"
+
+          mkdir -p dist
+          cp "$APK" "dist/BiliWave_${VER}_android-arm64.apk"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/biliwave-release.jks"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: dist/BiliWave_${{ needs.verify-version.outputs.version }}_android-arm64.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate Unified SHA256SUMS & Publish Release
+    needs: [verify-version, build-windows, build-android]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-artifacts
+          path: dist
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-artifacts
+          path: dist
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: powershell
+        run: |
+          .\scripts\release_checksums.ps1 -OutputDir dist -Version "${{ needs.verify-version.outputs.version }}"
+          Get-Content -LiteralPath dist\SHA256SUMS.txt
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: biliwave-release-${{ needs.verify-version.outputs.version }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify-version.outputs.tag }}
+          name: BiliWave v${{ needs.verify-version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/BiliWave_${{ needs.verify-version.outputs.version }}_x64-setup.exe
+            dist/BiliWave_${{ needs.verify-version.outputs.version }}_x64-portable.zip
+            dist/BiliWave_${{ needs.verify-version.outputs.version }}_android-arm64.apk
+            dist/SHA256SUMS.txt
+            dist/build-manifest.json

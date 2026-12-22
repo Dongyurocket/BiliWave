@@ -12,11 +12,13 @@ use std::time::Duration;
 
 use biliwave_core::bilibili::{BiliHeaders, BILI_ORIGIN, BILI_REFERER, BILI_USER_AGENT};
 use biliwave_core::{
-    build_request_headers, BiliClient, CacheManager, CoreError, CredentialStore, EnrichedTrack,
-    LibraryStore, LyricsService, Settings, Track,
+    build_default_http_client, build_request_headers, is_safe_cache_key, BiliClient, CacheManager,
+    CoreError, CredentialStore, EnrichedTrack, LibraryStore, LyricsService, Settings, Track,
+    WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
 };
 use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -30,13 +32,32 @@ pub(crate) const KEY_BILI_JCT: &str = "bili_jct";
 /// 凭据存储中 DedeUserID 的键名。
 pub(crate) const KEY_DEDE_USER_ID: &str = "DedeUserID";
 
+/// 后台音频缓存最大并发下载数（`C-P1-3`）。
+pub(crate) const MAX_CONCURRENT_CACHE_DOWNLOADS: usize = 2;
+/// 后台音频缓存写盘缓冲大小（64 KB，`C-P2-1`）。
+const CACHE_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
 /// 后台缓存任务状态表。
-#[derive(Default)]
 pub(crate) struct CacheTasks {
-    /// 正在后台缓存中的曲目 id 集合（用于 `caching` 状态与去重）。
+    /// 正在后台缓存中的有效缓存键集合（按 `effective_cache_key` 去重，防止拆章合集重复下载）。
     active: Mutex<HashSet<String>>,
     /// 已启动的后台任务句柄（优雅退出时统一等待其清理临时文件）。
     handles: Mutex<Vec<JoinHandle<()>>>,
+    /// 限制并发后台下载数量，避免多首切歌/拆章打满带宽与磁盘。
+    download_semaphore: Arc<Semaphore>,
+    /// 串行化后台缓存容量淘汰，避免并发扫盘竞态。
+    enforce_lock: Arc<AsyncMutex<()>>,
+}
+
+impl Default for CacheTasks {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(HashSet::new()),
+            handles: Mutex::new(Vec::new()),
+            download_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CACHE_DOWNLOADS)),
+            enforce_lock: Arc::new(AsyncMutex::new(())),
+        }
+    }
 }
 
 /// 进程内本地 HTTP 服务共享状态。
@@ -50,11 +71,16 @@ pub(crate) struct AppState {
     pub(crate) credentials: Arc<dyn CredentialStore + Send + Sync>,
     pub(crate) bili: BiliClient,
     pub(crate) lyrics: LyricsService,
-    /// 用于流代理、封面代理与后台缓存的 HTTP 客户端（无总时长超时，避免中断长音频流）。
+    /// 用于流代理与后台缓存的 HTTP 客户端（无总时长超时，避免中断长音频流）。
     pub(crate) http: reqwest::Client,
+    /// 用于图片代理与封面抓取的受限 HTTP 客户端（15s 超时 + 禁用重定向，防 SSRF/挂起）。
+    pub(crate) image_http: reqwest::Client,
+    pub(crate) img_proxy_allowed_hosts: Vec<String>,
+    pub(crate) img_proxy_allow_insecure_for_tests: bool,
     pub(crate) web_dir: std::path::PathBuf,
     pub(crate) local_audio_dir: std::path::PathBuf,
     pub(crate) yt_dlp_path: Option<std::path::PathBuf>,
+    pub(crate) yt_dlp_timeout: Duration,
     pub(crate) external_opener: Arc<dyn ExternalOpener + Send + Sync>,
     pub(crate) cancel: CancellationToken,
     pub(crate) cache_tasks: CacheTasks,
@@ -87,16 +113,35 @@ impl AppState {
             store.save()?;
         }
         let cache = CacheManager::from_paths(&config.app_paths);
-        let bili = BiliClient::with_endpoints(config.endpoints.clone())?;
-        let lyrics = LyricsService::with_endpoints(
+        // 启动时清理陈旧孤儿 .part 临时文件（默认超过 1 小时，`C-P1-3`）。
+        let _ = cache.cleanup_orphan_parts(DEFAULT_ORPHAN_PART_MAX_AGE);
+
+        // `BiliClient` 与 `LyricsService` 共享同一连接池与 `WbiKeyCache`（`C-P1-2`）。
+        let core_http = build_default_http_client()?;
+        let wbi_cache = Arc::new(WbiKeyCache::new());
+        let bili = BiliClient::from_shared(
+            core_http.clone(),
+            config.endpoints.clone(),
+            Arc::clone(&wbi_cache),
+        );
+        let lyrics = LyricsService::from_shared(
             config.app_paths.cache_lyric_dir(),
             config.lyrics_endpoints.clone(),
-        )?;
+            core_http,
+            wbi_cache,
+        );
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(|err| CoreError::upstream(format!("创建本地代理 HTTP 客户端失败：{err}")))?;
+        let image_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| CoreError::upstream(format!("创建图片代理 HTTP 客户端失败：{err}")))?;
         let allowed_origins = origin_whitelist(port);
         Ok(Self {
             session_token: config.session_token,
@@ -108,9 +153,13 @@ impl AppState {
             bili,
             lyrics,
             http,
+            image_http,
+            img_proxy_allowed_hosts: config.img_proxy_allowed_hosts,
+            img_proxy_allow_insecure_for_tests: config.img_proxy_allow_insecure_for_tests,
             web_dir: config.web_dir,
             local_audio_dir: config.app_paths.local_audio_dir.clone(),
             yt_dlp_path: config.yt_dlp_path,
+            yt_dlp_timeout: config.yt_dlp_timeout,
             external_opener: config.external_opener,
             cancel: CancellationToken::new(),
             cache_tasks: CacheTasks::default(),
@@ -150,9 +199,16 @@ impl AppState {
     }
 
     /// 将内存曲库原子落盘（临时文件 + 替换，不残留 `.tmp`）。
+    #[allow(dead_code)]
     pub(crate) fn save_library(&self) -> Result<(), CoreError> {
         let store = lock_unpoison(&self.store);
         store.save()
+    }
+
+    /// 仅当内存曲库发生过未落盘写变更时才原子落盘（`C-P0-3`，防止退出覆写损坏原库）。
+    pub(crate) fn save_library_if_dirty(&self) -> Result<bool, CoreError> {
+        let store = lock_unpoison(&self.store);
+        store.save_if_dirty()
     }
 
     /// 保存登录凭据到凭据接缝（仅保存非空字段；未提供的字段保持原值）。
@@ -192,16 +248,16 @@ impl AppState {
     /// 生成带当前后台缓存状态的曲目展示结构。
     pub(crate) fn enrich_track(&self, track: &Track) -> EnrichedTrack {
         let cached = track.is_cached(&self.cache);
-        let caching = self.is_caching(&track.id);
+        let caching = self.is_caching(track.effective_cache_key());
         EnrichedTrack::from_track(track, cached, caching)
     }
 
-    /// 曲目当前是否正在后台缓存。
-    pub(crate) fn is_caching(&self, track_id: &str) -> bool {
-        lock_unpoison(&self.cache_tasks.active).contains(track_id)
+    /// 指定缓存键当前是否正在后台缓存。
+    pub(crate) fn is_caching(&self, cache_key: &str) -> bool {
+        lock_unpoison(&self.cache_tasks.active).contains(cache_key)
     }
 
-    /// 在曲目尚未有缓存且未在缓存中时启动后台静默缓存任务。
+    /// 在曲目尚未有缓存且同一 `effective_cache_key` 未在缓存中时启动后台静默缓存任务。
     pub(crate) fn spawn_background_cache(
         self: &Arc<Self>,
         track: Track,
@@ -209,28 +265,38 @@ impl AppState {
         ext: String,
         settings: Settings,
     ) {
-        let tid = track.id.clone();
+        let cache_key = track.effective_cache_key().to_string();
+        if !is_safe_cache_key(&cache_key) {
+            return;
+        }
+        if self
+            .cache
+            .get_cached_audio_path(&track.id, track.cache_key.as_deref())
+            .is_some()
+        {
+            return;
+        }
         {
             let mut active = lock_unpoison(&self.cache_tasks.active);
-            if active.contains(&tid) {
+            if active.contains(&cache_key) {
                 return;
             }
-            active.insert(tid.clone());
+            active.insert(cache_key.clone());
         }
         let state = Arc::clone(self);
         let cancel = self.cancel.child_token();
         let handle = tokio::spawn(async move {
-            let task_tid = track.id.clone();
             download_audio_to_cache(
                 Arc::clone(&state),
                 track,
+                cache_key.clone(),
                 audio_url,
                 ext,
                 settings,
                 cancel,
             )
             .await;
-            lock_unpoison(&state.cache_tasks.active).remove(&task_tid);
+            lock_unpoison(&state.cache_tasks.active).remove(&cache_key);
         });
         let mut handles = lock_unpoison(&self.cache_tasks.handles);
         handles.retain(|handle| !handle.is_finished());
@@ -328,19 +394,47 @@ pub(crate) fn base_bili_headers() -> BiliHeaders {
     }
 }
 
-/// 后台静默缓存下载任务：写入 `.part`，成功后原子改名；取消/失败时清理临时文件。
+/// 后台静默缓存下载任务：按 `effective_cache_key` 去重与限流（Semaphore=2），
+/// 使用 64KB `BufWriter` 写入 `.part`，成功后原子改名；取消/失败时清理临时文件。
 async fn download_audio_to_cache(
     state: Arc<AppState>,
     track: Track,
+    cache_key: String,
     audio_url: String,
     ext: String,
     settings: Settings,
     cancel: CancellationToken,
 ) {
-    let tid = track.id.clone();
-    if state.cache.get_cached_audio_path(&tid, None).is_some() {
+    if !is_safe_cache_key(&cache_key) {
         return;
     }
+    if state
+        .cache
+        .get_cached_audio_path(&track.id, track.cache_key.as_deref())
+        .is_some()
+    {
+        return;
+    }
+
+    let _permit = tokio::select! {
+        _ = cancel.cancelled() => return,
+        permit = Arc::clone(&state.cache_tasks.download_semaphore).acquire_owned() => {
+            match permit {
+                Ok(permit) => permit,
+                Err(_) => return,
+            }
+        }
+    };
+
+    if cancel.is_cancelled()
+        || state
+            .cache
+            .get_cached_audio_path(&track.id, track.cache_key.as_deref())
+            .is_some()
+    {
+        return;
+    }
+
     // 扩展名仅允许由点与字母数字组成的白名单形式，避免路径穿越。
     let ext = if ext.starts_with('.')
         && ext.len() <= 16
@@ -350,8 +444,8 @@ async fn download_audio_to_cache(
     } else {
         ".m4a".to_string()
     };
-    let target = state.cache.audio_dir().join(format!("{tid}{ext}"));
-    let part = state.cache.audio_dir().join(format!("{tid}{ext}.part"));
+    let target = state.cache.audio_dir().join(format!("{cache_key}{ext}"));
+    let part = state.cache.audio_dir().join(format!("{cache_key}{ext}.part"));
     if let Some(parent) = part.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
@@ -379,9 +473,10 @@ async fn download_audio_to_cache(
     if status != 200 && status != 206 {
         return;
     }
-    let Ok(mut file) = tokio::fs::File::create(&part).await else {
+    let Ok(file) = tokio::fs::File::create(&part).await else {
         return;
     };
+    let mut writer = BufWriter::with_capacity(CACHE_WRITE_BUFFER_BYTES, file);
     let mut stream = response.bytes_stream();
     let mut total: u64 = 0;
     let mut cancelled = false;
@@ -395,7 +490,11 @@ async fn download_audio_to_cache(
             next = stream.next() => {
                 match next {
                     Some(Ok(chunk)) => {
-                        if file.write_all(&chunk).await.is_err() {
+                        if writer.write_all(&chunk).await.is_err() {
+                            failed = true;
+                            break;
+                        }
+                        if total == 0 && !chunk.is_empty() && writer.flush().await.is_err() {
                             failed = true;
                             break;
                         }
@@ -410,8 +509,8 @@ async fn download_audio_to_cache(
             }
         }
     }
-    let _ = file.flush().await;
-    drop(file);
+    let _ = writer.flush().await;
+    drop(writer);
 
     if cancelled || failed || cancel.is_cancelled() {
         let _ = tokio::fs::remove_file(&part).await;
@@ -429,7 +528,12 @@ async fn download_audio_to_cache(
             let store = lock_unpoison(&state.store);
             store.settings().max_cache_mb
         };
-        state.cache.enforce_cache_limit(max_cache_mb);
+        let _enforce_guard = state.cache_tasks.enforce_lock.lock().await;
+        let cache = state.cache.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cache.enforce_cache_limit(max_cache_mb);
+        })
+        .await;
     } else {
         let _ = tokio::fs::remove_file(&part).await;
     }

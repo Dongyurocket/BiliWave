@@ -33,6 +33,7 @@ pub(crate) async fn security_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let has_origin_header = req.headers().contains_key(header::ORIGIN);
     let origin = req
         .headers()
         .get(header::ORIGIN)
@@ -58,10 +59,16 @@ pub(crate) async fn security_middleware(
         return response;
     }
 
+    // 防 CSRF：对写请求（POST/PATCH/PUT/DELETE 等）若携带 Origin 头，仅放行白名单回环/tauri.localhost 源。
+    let is_write_method = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if is_write_method && has_origin_header && !origin_allowed {
+        return json_error(StatusCode::FORBIDDEN, "非法跨域来源");
+    }
+
     let is_api = path == "/api" || path.starts_with("/api/");
     if is_api && state.auth_required {
         let query = req.uri().query();
-        if !request_authorized(&state, req.headers(), query) {
+        if !request_authorized(&state, &method, &path, req.headers(), query) {
             let mut response = json_error(StatusCode::UNAUTHORIZED, "未授权的本地会话请求");
             if origin_allowed {
                 apply_cors_headers(
@@ -117,14 +124,30 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: &str, preflight: bool) {
     }
 }
 
+/// 判断指定 `(method, path)` 是否允许通过 `?token=<hex>` 查询参数鉴权（ADR-003 / `C-P1-4`）。
+///
+/// 仅放行首页与媒体/封面/图片代理的 `GET`/`HEAD` 路由，严禁写接口与普通 JSON 查询路由接受 URL 令牌。
+pub(crate) fn query_token_allowed_for_route(method: &Method, path: &str) -> bool {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    path == "/"
+        || path == "/api/img_proxy"
+        || path.starts_with("/api/stream/")
+        || path.starts_with("/api/video_stream/")
+        || path.starts_with("/api/cover/")
+}
+
 /// 判断请求是否携带合法会话令牌。
 ///
-/// 三类等价凭据来源按以下顺序检查，任一命中即通过：
+/// 按以下顺序检查，任一命中即通过：
 /// 1. `X-BiliWave-Token` 请求头；
 /// 2. 同源 `Cookie` 中的 `biliwave_token=<hex>`；
-/// 3. 查询参数 `?token=<hex>`（供 `<audio>`/`<video>`/`<img>` 标签加载媒体流）。
+/// 3. 查询参数 `?token=<hex>`（**仅限**媒体流/视频流/封面/图片代理/首页 `GET` 路由）。
 pub(crate) fn request_authorized(
     state: &AppState,
+    method: &Method,
+    path: &str,
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> bool {
@@ -154,11 +177,13 @@ pub(crate) fn request_authorized(
         }
     }
 
-    // 3. 查询参数 ?token=<hex>
-    if let Some(query) = query {
-        if let Some(candidate) = query_param(query, TOKEN_QUERY) {
-            if state.session_token.matches_header(Some(candidate.trim())) {
-                return true;
+    // 3. 查询参数 ?token=<hex>（仅限媒体/封面/图片代理/首页 GET 路由）
+    if query_token_allowed_for_route(method, path) {
+        if let Some(query) = query {
+            if let Some(candidate) = query_param(query, TOKEN_QUERY) {
+                if state.session_token.matches_header(Some(candidate.trim())) {
+                    return true;
+                }
             }
         }
     }
@@ -259,5 +284,22 @@ mod tests {
             header,
             "biliwave_token=deadbeef; HttpOnly; SameSite=Strict; Path=/"
         );
+    }
+
+    #[test]
+    fn query_token_only_allowed_for_media_cover_img_proxy_and_index_get() {
+        assert!(query_token_allowed_for_route(&Method::GET, "/"));
+        assert!(query_token_allowed_for_route(&Method::GET, "/api/img_proxy"));
+        assert!(query_token_allowed_for_route(&Method::GET, "/api/stream/tr_1"));
+        assert!(query_token_allowed_for_route(&Method::GET, "/api/video_stream/tr_1"));
+        assert!(query_token_allowed_for_route(&Method::GET, "/api/cover/tr_1"));
+
+        assert!(!query_token_allowed_for_route(&Method::GET, "/api/health"));
+        assert!(!query_token_allowed_for_route(&Method::GET, "/api/library"));
+        assert!(!query_token_allowed_for_route(&Method::GET, "/api/auth/status"));
+        assert!(!query_token_allowed_for_route(&Method::POST, "/api/open_external"));
+        assert!(!query_token_allowed_for_route(&Method::PATCH, "/api/settings"));
+        assert!(!query_token_allowed_for_route(&Method::DELETE, "/api/tracks/tr_1"));
+        assert!(!query_token_allowed_for_route(&Method::POST, "/api/img_proxy"));
     }
 }

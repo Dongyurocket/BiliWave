@@ -1,133 +1,33 @@
-"""server.py 离线契约基线测试。
+"""BiliWave Python (`server.py`) vs Rust (`biliwave-server`) 双跑离线契约回归测试。
 
-测试在临时目录中执行真实 `server.py` 源码，仅注入缺失的 `qrcode` 导入桩；
-所有数据目录重定向到 pytest `tmp_path`，不读写仓库 `data/`，不访问公网。
+- 默认 `--target=python`：在独立沙箱中执行真实 `server.py` 源码（仅在缺失 `qrcode` 时注入最小导入桩），
+  100% 保持原 15 条基线测试及新增共享 HTTP 契约用例兼容；
+- `--target=rust`：自动复用/编译 `biliwave-server` 可执行文件，以临时 `tmp_path` 数据目录与随机回环端口启动
+  真实 HTTP 实例，执行对齐的契约用例与会话鉴权 / SSRF 安全回归。
+
+所有用例均将持久化目录重定向至 pytest `tmp_path`，不读写仓库 `data/`，不访问公网。
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
-import sys
+import re
 import types
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from conftest import (
+    REPO_ROOT,
+    ContractHarness,
+    _redirect_python_server_state,
+    read_workspace_version,
+)
+
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "routes_snapshot.json"
 STATIC_ROUTE_PATTERN = "/{filename:.*}"
-
-
-def _install_qrcode_stub_if_missing() -> None:
-    """仅在缺少 qrcode 时注入最小导入桩，保证 server.py 原样加载。"""
-    try:
-        import qrcode  # noqa: F401
-        import qrcode.image.svg  # noqa: F401
-        return
-    except ImportError:
-        pass
-
-    qrcode_mod = types.ModuleType("qrcode")
-    constants_mod = types.ModuleType("qrcode.constants")
-    image_mod = types.ModuleType("qrcode.image")
-    svg_mod = types.ModuleType("qrcode.image.svg")
-
-    constants_mod.ERROR_CORRECT_M = 0
-
-    class SvgPathImage:
-        pass
-
-    class _UnavailableQRCode:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            raise RuntimeError("qrcode stub 仅用于离线导入，不生成二维码")
-
-    svg_mod.SvgPathImage = SvgPathImage
-    image_mod.svg = svg_mod
-    qrcode_mod.constants = constants_mod
-    qrcode_mod.image = image_mod
-    qrcode_mod.QRCode = _UnavailableQRCode
-
-    sys.modules["qrcode"] = qrcode_mod
-    sys.modules["qrcode.constants"] = constants_mod
-    sys.modules["qrcode.image"] = image_mod
-    sys.modules["qrcode.image.svg"] = svg_mod
-
-
-def _load_server_module(sandbox_dir: Path) -> types.ModuleType:
-    """在沙箱目录加载真实 server.py 源码，避免导入期写入仓库 data/。"""
-    _install_qrcode_stub_if_missing()
-    source_path = REPO_ROOT / "server.py"
-    source = source_path.read_text(encoding="utf-8")
-    sandbox_dir.mkdir(parents=True, exist_ok=True)
-
-    module = types.ModuleType("biliwave_server_baseline")
-    module.__file__ = str(sandbox_dir / "server.py")
-    module.__package__ = ""
-    sys.modules[module.__name__] = module
-    exec(compile(source, str(source_path), "exec"), module.__dict__)
-    return module
-
-
-@pytest.fixture(scope="session")
-def server_module(tmp_path_factory: pytest.TempPathFactory) -> types.ModuleType:
-    sandbox = tmp_path_factory.mktemp("biliwave_server_import")
-    module = _load_server_module(sandbox)
-    assert Path(module.BASE_DIR).resolve() == sandbox.resolve()
-    return module
-
-
-def _redirect_server_state(module: types.ModuleType, tmp_path: Path) -> Path:
-    """将模块级数据目录与 store 重定向到独立 tmp_path。"""
-    data_dir = tmp_path / "data"
-    cache_audio_dir = data_dir / "cache" / "audio"
-    cache_cover_dir = data_dir / "cache" / "covers"
-    cache_lyric_dir = data_dir / "cache" / "lyrics"
-    local_audio_dir = data_dir / "local_audio"
-    for directory in (
-        data_dir,
-        cache_audio_dir,
-        cache_cover_dir,
-        cache_lyric_dir,
-        local_audio_dir,
-    ):
-        directory.mkdir(parents=True, exist_ok=True)
-    library_file = data_dir / "library.json"
-
-    module.DATA_DIR = data_dir
-    module.CACHE_AUDIO_DIR = cache_audio_dir
-    module.CACHE_COVER_DIR = cache_cover_dir
-    module.CACHE_LYRIC_DIR = cache_lyric_dir
-    module.LOCAL_AUDIO_DIR = local_audio_dir
-    module.LIBRARY_FILE = library_file
-    module.store = module.LibraryStore(library_file)
-    module.wbi_cache["key"] = None
-    module.wbi_cache["ts"] = 0.0
-    module.stream_url_cache.clear()
-    module.caching_tasks.clear()
-    return library_file
-
-
-def _run_with_server(
-    module: types.ModuleType,
-    tmp_path: Path,
-    scenario: Callable[[TestClient], Awaitable[Any]],
-) -> Any:
-    """启动 aiohttp 测试服务并执行异步场景后清理。"""
-    _redirect_server_state(module, tmp_path)
-
-    async def _runner() -> Any:
-        client = TestClient(TestServer(module.create_app()))
-        await client.start_server()
-        try:
-            return await scenario(client)
-        finally:
-            await client.close()
-
-    return asyncio.run(_runner())
+_RUST_MANIFEST_ENTRY_RE = re.compile(r'\("([A-Z]+)",\s*"([^"]+)"\)')
 
 
 def _route_path(route: Any) -> str:
@@ -150,7 +50,10 @@ def _collect_routes(app: Any) -> list[dict[str, str]]:
     return sorted(collected, key=lambda item: (item["method"], item["path"]))
 
 
-def test_import_uses_sandbox_instead_of_repo_data(server_module: types.ModuleType) -> None:
+@pytest.mark.python_only
+def test_import_uses_sandbox_instead_of_repo_data(
+    server_module: types.ModuleType,
+) -> None:
     module_base = Path(server_module.BASE_DIR).resolve()
     repo_data = (REPO_ROOT / "data").resolve()
     assert module_base != REPO_ROOT
@@ -158,48 +61,93 @@ def test_import_uses_sandbox_instead_of_repo_data(server_module: types.ModuleTyp
     assert repo_data not in Path(server_module.LIBRARY_FILE).resolve().parents
 
 
-def test_routes_match_frozen_snapshot(server_module: types.ModuleType, tmp_path: Path) -> None:
+@pytest.mark.python_only
+def test_routes_match_frozen_snapshot(
+    server_module: types.ModuleType, tmp_path: Path
+) -> None:
     snapshot = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
     expected = sorted(
         snapshot["routes"], key=lambda item: (item["method"], item["path"])
     )
     assert len(expected) == 38
 
-    _redirect_server_state(server_module, tmp_path)
+    _redirect_python_server_state(server_module, tmp_path)
     actual = _collect_routes(server_module.create_app())
     assert len(actual) == 38
     assert actual == expected
 
 
-def test_health_endpoint_fields(server_module: types.ModuleType, tmp_path: Path) -> None:
-    async def scenario(client: TestClient) -> None:
+@pytest.mark.rust_only
+def test_rust_routes_manifest_matches_frozen_snapshot() -> None:
+    snapshot = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+    expected = sorted(
+        snapshot["routes"], key=lambda item: (item["method"], item["path"])
+    )
+    assert len(expected) == 38
+
+    server_rs = (
+        REPO_ROOT / "crates" / "biliwave-server" / "src" / "server.rs"
+    ).read_text(encoding="utf-8")
+    manifest_start = server_rs.index("pub fn route_manifest()")
+    manifest_end = server_rs.index("pub(crate) fn build_router", manifest_start)
+    manifest_block = server_rs[manifest_start:manifest_end]
+
+    actual = sorted(
+        [
+            {"method": method, "path": path}
+            for method, path in _RUST_MANIFEST_ENTRY_RE.findall(manifest_block)
+        ],
+        key=lambda item: (item["method"], item["path"]),
+    )
+    assert len(actual) == 38
+    assert actual == expected
+
+
+def test_health_endpoint_fields(
+    contract_harness: ContractHarness, tmp_path: Path
+) -> None:
+    expected_app_version = read_workspace_version()
+
+    async def scenario(client: Any) -> None:
         response = await client.get("/api/health")
         assert response.status == 200
         health = await response.json()
-        assert health == {
-            "ok": True,
-            "app": "BiliWave",
-            "version": "1.0.0",
-            "tracks": 0,
-        }
 
-        # server.py 基线的 /api/health 仅返回 ok/app/version/tracks；
-        # playlists、loggedIn、cache 分别由曲库与认证状态端点提供。
+        if contract_harness.target == "python":
+            assert health == {
+                "ok": True,
+                "app": "BiliWave",
+                "version": "1.0.0",
+                "tracks": 0,
+            }
+        else:
+            # DEC-02: 保留 version="1.0.0" 兼容冻结契约，同时提供 appVersion 与 capabilities。
+            assert health["ok"] is True
+            assert health["app"] == "BiliWave"
+            assert health["version"] == "1.0.0"
+            assert health["tracks"] == 0
+            assert health["appVersion"] == expected_app_version
+            capabilities = health["capabilities"]
+            assert isinstance(capabilities, dict)
+            assert capabilities["whisperTranscribe"] is False
+            assert isinstance(capabilities["ytDlpConfigured"], bool)
+
+        # /api/library 与 /api/auth/status 契约对齐
         library = await (await client.get("/api/library")).json()
         auth = await (await client.get("/api/auth/status")).json()
         assert library["playlists"] == []
         assert library["cache"] == {"cachedCount": 0, "cachedBytes": 0}
         assert auth["loggedIn"] is False
 
-    _run_with_server(server_module, tmp_path, scenario)
+    contract_harness.run(tmp_path, scenario)
 
 
 def test_library_defaults_match_v1_snapshot(
-    server_module: types.ModuleType, tmp_path: Path
+    contract_harness: ContractHarness, tmp_path: Path
 ) -> None:
     snapshot = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))["library_v1"]
 
-    async def scenario(client: TestClient) -> None:
+    async def scenario(client: Any) -> None:
         response = await client.get("/api/library")
         assert response.status == 200
         data = await response.json()
@@ -218,11 +166,11 @@ def test_library_defaults_match_v1_snapshot(
         assert settings_view["enableHiRes"] is True
         assert settings_view["priorityUps"] == snapshot["default_priority_ups"]
 
-    _run_with_server(server_module, tmp_path, scenario)
+    contract_harness.run(tmp_path, scenario)
 
     library_file = tmp_path / "data" / "library.json"
     assert library_file.is_file()
-    assert not library_file.with_suffix(".tmp").exists()
+    assert not list(library_file.parent.glob("library*.tmp"))
     disk = json.loads(library_file.read_text(encoding="utf-8"))
     assert list(disk.keys()) == snapshot["top_level_keys"]
     assert disk["version"] == snapshot["version"]
@@ -241,12 +189,12 @@ def test_library_defaults_match_v1_snapshot(
 
 
 def test_track_import_patch_delete_and_atomic_persistence(
-    server_module: types.ModuleType, tmp_path: Path
+    contract_harness: ContractHarness, tmp_path: Path
 ) -> None:
     bvid = "BV1xx411c7mD"
     cover = "https://i0.hdslb.com/bfs/archive/baseline.jpg"
 
-    async def scenario(client: TestClient) -> None:
+    async def scenario(client: Any) -> None:
         import_payload = {
             "items": [
                 {
@@ -331,19 +279,21 @@ def test_track_import_patch_delete_and_atomic_persistence(
         assert patched["playCount"] == 3
         assert patched["lyricOffset"] == -0.5
         assert patched["cover"] == cover
-        assert (await client.patch("/api/tracks/tr_missing", json={"title": "x"})).status == 404
+        assert (
+            await client.patch("/api/tracks/tr_missing", json={"title": "x"})
+        ).status == 404
 
         library_file = tmp_path / "data" / "library.json"
-        temp_file = library_file.with_suffix(".tmp")
         assert library_file.is_file()
-        assert not temp_file.exists()
+        assert not list(library_file.parent.glob("library*.tmp"))
         raw = json.loads(library_file.read_text(encoding="utf-8"))
         assert raw["version"] == 1
         stored = next(item for item in raw["tracks"] if item["id"] == track_id)
         assert stored["title"] == "改名曲目"
         assert stored["favorite"] is True
-        reloaded = server_module.LibraryStore(library_file)
-        assert reloaded.get_track(track_id)["title"] == "改名曲目"
+        if contract_harness.server_module is not None:
+            reloaded = contract_harness.server_module.LibraryStore(library_file)
+            assert reloaded.get_track(track_id)["title"] == "改名曲目"
 
         delete_response = await client.delete(f"/api/tracks/{track_id}")
         assert delete_response.status == 200
@@ -359,13 +309,13 @@ def test_track_import_patch_delete_and_atomic_persistence(
         assert disk_after["tracks"] == []
         assert disk_after["playlists"][0]["trackIds"] == []
 
-    _run_with_server(server_module, tmp_path, scenario)
+    contract_harness.run(tmp_path, scenario)
 
 
 def test_playlist_create_patch_delete(
-    server_module: types.ModuleType, tmp_path: Path
+    contract_harness: ContractHarness, tmp_path: Path
 ) -> None:
-    async def scenario(client: TestClient) -> None:
+    async def scenario(client: Any) -> None:
         invalid = await client.post("/api/playlists", json={"name": "   "})
         assert invalid.status == 400
 
@@ -414,17 +364,17 @@ def test_playlist_create_patch_delete(
         assert (await (await client.get("/api/library")).json())["playlists"] == []
         assert (await client.delete("/api/playlists/pl_missing")).status == 200
 
-    _run_with_server(server_module, tmp_path, scenario)
+    contract_harness.run(tmp_path, scenario)
 
 
 def test_settings_patch_and_cache_clear(
-    server_module: types.ModuleType, tmp_path: Path
+    contract_harness: ContractHarness, tmp_path: Path
 ) -> None:
     cache_dir = tmp_path / "data" / "cache" / "audio"
     cache_file = cache_dir / "tr_demo.m4a"
     part_file = cache_dir / "tr_demo.m4a.part"
 
-    async def scenario(client: TestClient) -> None:
+    async def scenario(client: Any) -> None:
         library = await (await client.get("/api/library")).json()
         assert library["cache"] == {"cachedCount": 1, "cachedBytes": 128}
 
@@ -472,7 +422,9 @@ def test_settings_patch_and_cache_clear(
         assert not cache_file.exists()
         assert not part_file.exists()
 
-        disk = json.loads((tmp_path / "data" / "library.json").read_text(encoding="utf-8"))
+        disk = json.loads(
+            (tmp_path / "data" / "library.json").read_text(encoding="utf-8")
+        )
         assert disk["settings"]["volume"] == 0.5
         assert disk["settings"]["maxCacheMB"] == 0
         assert disk["settings"]["autoCache"] is False
@@ -480,11 +432,11 @@ def test_settings_patch_and_cache_clear(
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file.write_bytes(b"x" * 128)
     part_file.write_bytes(b"p" * 16)
-    _run_with_server(server_module, tmp_path, scenario)
+    contract_harness.run(tmp_path, scenario)
 
 
 def test_open_external_rejects_unsafe_schemes(
-    server_module: types.ModuleType, tmp_path: Path
+    contract_harness: ContractHarness, tmp_path: Path
 ) -> None:
     unsafe_urls = [
         "javascript:alert(1)",
@@ -496,16 +448,126 @@ def test_open_external_rejects_unsafe_schemes(
         "",
     ]
 
-    async def scenario(client: TestClient) -> None:
+    async def scenario(client: Any) -> None:
         for url in unsafe_urls:
             response = await client.post("/api/open_external", json={"url": url})
             assert response.status == 400, url
             body = await response.json()
             assert "error" in body, url
 
-    _run_with_server(server_module, tmp_path, scenario)
+    contract_harness.run(tmp_path, scenario)
 
 
+def test_img_proxy_rejects_non_hdslb_hosts(
+    contract_harness: ContractHarness, tmp_path: Path
+) -> None:
+    forbidden_urls = [
+        "https://example.com/cover.jpg",
+        "http://127.0.0.1:8080/internal.png",
+        "https://evil.hdslb.com.example.org/cover.jpg",
+    ]
+
+    async def scenario(client: Any) -> None:
+        missing = await client.get("/api/img_proxy")
+        assert missing.status == 400
+
+        for url in forbidden_urls:
+            response = await client.get("/api/img_proxy", params={"url": url})
+            assert response.status == 403, url
+
+    contract_harness.run(tmp_path, scenario)
+
+
+@pytest.mark.rust_only
+def test_rust_auth_rejects_missing_or_invalid_session_token(
+    contract_harness: ContractHarness, tmp_path: Path
+) -> None:
+    invalid_token = "0" * 64
+
+    async def scenario(client: Any) -> None:
+        # 无令牌访问受保护 /api/* 端点一律返回 401
+        for method, path, kwargs in (
+            ("GET", "/api/health", {}),
+            ("GET", "/api/library", {}),
+            ("POST", "/api/playlists", {"json": {"name": "未授权歌单"}}),
+            ("PATCH", "/api/settings", {"json": {"volume": 0.4}}),
+            (
+                "GET",
+                "/api/img_proxy",
+                {"params": {"url": "https://example.com/a.jpg"}},
+            ),
+        ):
+            response = await client.request(method, path, **kwargs)
+            assert response.status == 401, f"{method} {path}"
+            body = await response.json()
+            assert "error" in body
+
+        # 伪造会话令牌同样返回 401
+        bad_header = await client.get(
+            "/api/library", headers={"X-BiliWave-Token": invalid_token}
+        )
+        assert bad_header.status == 401
+        bad_query = await client.get(
+            "/api/library", params={"token": invalid_token}
+        )
+        assert bad_query.status == 401
+
+        # 非法跨域 Origin 的预检与写请求返回 403 且不回显 ACAO
+        evil_origin = {"Origin": "https://evil.example"}
+        preflight = await client.options("/api/library", headers=evil_origin)
+        assert preflight.status == 403
+        assert "Access-Control-Allow-Origin" not in preflight.headers
+
+        evil_write = await client.post(
+            "/api/playlists",
+            json={"name": "跨站歌单"},
+            headers=evil_origin,
+        )
+        assert evil_write.status == 403
+        assert "Access-Control-Allow-Origin" not in evil_write.headers
+
+    contract_harness.run(tmp_path, scenario, auth_required=True)
+
+
+@pytest.mark.rust_only
+def test_rust_img_proxy_rejects_insecure_http_and_private_ips(
+    contract_harness: ContractHarness, tmp_path: Path
+) -> None:
+    forbidden_urls = [
+        "http://i0.hdslb.com/bfs/archive/insecure.jpg",
+        "https://127.0.0.1/secret.jpg",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://localhost/secret.jpg",
+    ]
+
+    async def scenario(client: Any) -> None:
+        for url in forbidden_urls:
+            response = await client.get("/api/img_proxy", params={"url": url})
+            assert response.status == 403, url
+
+    contract_harness.run(tmp_path, scenario)
+
+
+@pytest.mark.rust_only
+def test_rust_open_external_rejects_control_characters(
+    contract_harness: ContractHarness, tmp_path: Path
+) -> None:
+    malformed_urls = [
+        "https://www.bilibili.com/video/BV1xx411c7mD\r\n&calc.exe",
+        "https://www.bilibili.com/video/BV1xx411c7mD\tfoo",
+    ]
+
+    async def scenario(client: Any) -> None:
+        for url in malformed_urls:
+            response = await client.post("/api/open_external", json={"url": url})
+            assert response.status == 400, repr(url)
+            body = await response.json()
+            assert "error" in body
+
+    contract_harness.run(tmp_path, scenario)
+
+
+@pytest.mark.python_only
 def test_pure_smart_clean_meta(server_module: types.ModuleType) -> None:
     clean = server_module.smart_clean_meta
     assert clean("《晴天》- 周杰伦", "未知歌手") == ("晴天", "周杰伦")
@@ -513,6 +575,7 @@ def test_pure_smart_clean_meta(server_module: types.ModuleType) -> None:
     assert clean("[1080P] 夜曲", "周杰伦") == ("夜曲", "周杰伦")
 
 
+@pytest.mark.python_only
 def test_pure_parse_lrc_lines(server_module: types.ModuleType) -> None:
     lrc = "\n".join(
         [
@@ -538,6 +601,7 @@ def test_pure_parse_lrc_lines(server_module: types.ModuleType) -> None:
     ]
 
 
+@pytest.mark.python_only
 def test_pure_parse_srt_lines(server_module: types.ModuleType) -> None:
     srt = (
         "1\n00:00:01,500 --> 00:00:03,000\n你好\n\n"
@@ -550,7 +614,10 @@ def test_pure_parse_srt_lines(server_module: types.ModuleType) -> None:
     ]
 
 
-def test_pure_sign_wbi_params(server_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.python_only
+def test_pure_sign_wbi_params(
+    server_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(server_module.time, "time", lambda: 1700000000)
     params = {
         "bvid": "BV1xx411c7mD",
@@ -569,6 +636,7 @@ def test_pure_sign_wbi_params(server_module: types.ModuleType, monkeypatch: pyte
     assert server_module.sign_wbi_params({"a": "1"}, "f" * 32) != expected
 
 
+@pytest.mark.python_only
 def test_pure_extract_bili_cookie_fields(server_module: types.ModuleType) -> None:
     extract = server_module._extract_bili_cookie_fields
     assert extract("raw-sessdata-placeholder") == {
@@ -588,6 +656,7 @@ def test_pure_extract_bili_cookie_fields(server_module: types.ModuleType) -> Non
     assert extract("") == {}
 
 
+@pytest.mark.python_only
 def test_pure_parse_duration_str(server_module: types.ModuleType) -> None:
     parse = server_module.parse_duration_str
     assert parse(95) == 95
@@ -602,6 +671,7 @@ def test_pure_parse_duration_str(server_module: types.ModuleType) -> None:
     assert parse("1:xx") == 0
 
 
+@pytest.mark.python_only
 def test_pure_is_pure_music_item(server_module: types.ModuleType) -> None:
     is_pure = server_module.is_pure_music_item
     assert is_pure("夜曲", 240) is True

@@ -13,5 +13,8 @@ app/src/main/jniLibs/
 /captures
 .externalNativeBuild
 .cxx
-local.properties
-app/src/main/jniLibs/
+
+# Release signing secrets (never commit!)
+keystore.properties
+*.jks
+*.keystore

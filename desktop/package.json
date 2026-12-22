@@ -1,8 +1,15 @@
 {
   "name": "biliwave-desktop",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "private": true,
   "description": "BiliWave Windows Tauri v2 desktop shell",
+  "license": "MIT",
+  "author": "Dongyurocket",
+  "homepage": "https://github.com/Dongyurocket/BiliWave",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dongyurocket/BiliWave.git"
+  },
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",

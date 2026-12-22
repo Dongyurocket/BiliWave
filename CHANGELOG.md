@@ -1,0 +1,76 @@
+# Changelog
+
+本更新日志遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本（SemVer）](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+---
+
+## [2.1.0] - 2026-12-22
+
+基于 [全端架构、单端交互体验、视觉外观与开源署名合规改进计划](doc/plan/2026-12-22-architecture-ux-attribution-improvement-plan.md) 完成 Batch 0–5 全量架构治理、合规落地、双端交互与视觉升级：
+
+> **Android 升级提示（正式 Release 签名切换）**：自 `v2.1.0`（`versionCode = 4`）起，Android Release APK 正式启用独立发布 Keystore 签名与 R8 混淆压缩，不再使用调试签名。若你正在使用 `v2.0.0` / `v2.0.1`，由于签名证书变更系统不允许直接覆盖安装，**请先在应用「设置」中导出 `library.json` 备份曲库，再卸载旧版并安装 `v2.1.0` 后导入恢复**。
+
+### Added
+- **开源合规与署名体系（Batch 0）**：
+  - 根目录新增 `NOTICE` 文件，明晰原作者（`sunyiming122-ai` / B 站 `极其极其极其Cat`）致谢、当前维护者（`Dongyurocket`）及核心开源依赖声明；在 `LICENSE` 保留原版权行与 MIT 全文的基础上追加维护者版权行。
+  - Windows NSIS 安装包、绿色便携 ZIP 与 Android APK 均自动随包打入 `LICENSE` 与 `NOTICE`，并完善 PE 版权/发行商元信息。
+  - Web 桌面端与 Android 设置页统一上线「关于 BiliWave」面板与离线 MIT 许可/致谢展示。
+- **新版品牌应用图标（Batch 4）**：全端统一替换新版 BiliWave 品牌视觉图标，覆盖 Windows 桌面端（`.ico` / 多尺寸 `.png` / 系统托盘）、Web 前端（`web/icon.png` 与侧栏品牌标）及 Android 自适应启动图标（含 Android 13+ `monochrome` 单色图标）。
+- **Android 端核心能力补齐（Batch 3 & 4）**：
+  - 引入进程级 `BiliWaveApplication` 统一持有核心网关与播放控制器，并支持从后台通知栏重进时与 `MediaController` 反向同步播放状态。
+  - 引入 `ResolvingDataSource` 实现纯 B 站全在线队列后台/锁屏/蓝牙连播与 403/过期流自动重拉续播。
+  - 接入 Media3 `SimpleCache` 落地真实「边播边缓存」与缓存上限设置，以及曲库离线筛选与本地搜索。
+  - 接入 Coil 实现全端高清封面/头像及锁屏防盗链 `BitmapLoader`；补齐队列弹窗、全屏收藏、定时关闭、倍速播放、手搜换词/自贴歌词/词源重置、推荐分页与下拉刷新、多 P 勾选建歌单、SAF 本地导入导出与亮/暗及封面动态主题。
+- **工程化与质量门禁（Batch 5）**：
+  - 新增统一版本号治理与构建发布脚本（`scripts/bump_version.ps1`、`scripts/check_versions.ps1`、`scripts/build_android.ps1`、`scripts/release_checksums.ps1`）及 GitHub Actions `ci.yml` / `release.yml` 流水线。
+  - `tests/contract/` 上线 `--target=python|rust` 双跑契约回归测试，自动对齐验证 `server.py` 与真实运行的 `biliwave-server` HTTP 实例。
+  - 新增本 `CHANGELOG.md` 并在 `doc/README.md` 建立全仓文档索引。
+
+### Changed
+- **核心与服务端架构加固（Batch 1）**：
+  - `crates/biliwave-ffi` 并入根 Cargo Workspace（`cargo test --workspace` 自动覆测），升级结构化 `FfiError`、`force_refresh`、批量歌单保存与双语候选歌词保存。
+  - `LibraryStore` 损坏自动生成 `.corrupt.*` 备份并引入脏标记按需刷盘与 Windows 真原子替换，防止启动异常退出覆写原曲库。
+  - `CacheManager` 修复拆章共享 `cacheKey` 复用与引用计数删除，升级真 LRU 淘汰、并发下载限流与孤儿 `.part` 清理；`BiliClient` 支持 WBI 失效自愈、CDN `backupUrl` 切换与多 UP/搜索有限并发聚合。
+  - `GET /api/health` 保留 `version: "1.0.0"` 兼容冻结契约，同时扩展 `appVersion` 与 `capabilities` 对象；优化 `HEAD` 流请求、64 KB 读写缓冲与 3 秒确定性优雅停机。
+- **Windows 桌面壳与 Web 前端升级（Batch 2 & 4）**：
+  - 持久化 `closeToTray` 设置、补齐启动异常原生中文提示、动态托盘曲目状态、首次进托盘引导、`yt-dlp.exe` 动态路径配置、深色标题栏与全局快捷键状态开关。
+  - 修复快切歌/清晰度热切/MV 同步竞态与失败自动跳曲、`<audio crossorigin="anonymous">` 修复跨源频谱/均衡静音、按能力位隐藏 501 AI 听写并修正 DPAPI 加密说明、拖拽防高频 Seek、SMTC 状态同步、掐头去尾修复、歌词滚动冷却与词源重置、删除二次确认与局部 DOM 渲染。
+  - 优化 `960×640` 及 150% DPI 响应式布局、WCAG AA 对比度、键盘 `:focus-visible` 焦点环、GPU 模糊开销与骨架屏/裂图占位。
+- **仓库卫生与 v1 归档（Batch 5）**：移除根目录旧版预编译 `BiliWave.exe`，将 v1 遗留启动脚本（`launcher.cs`、`build_exe.bat`、`run.bat`）归档至 `legacy/`，保留根目录只读 `server.py` 支撑契约回归；配置 Android Release 正式 Keystore 签名加载与 R8 混淆压缩；同步收口 `README.md`、`AGENTS.md`、`GLOSSARY.md`、`ADR-004` 与规划文档。
+
+### Fixed
+- **Android 真机播歌阻断热修（`P0-0` / Batch 0）**：在 Core 与 `biliwave-ffi` 导入期及播前双防线自动回填发现/搜索/收藏夹条目的缺失 `cid`（支持多 P 匹配）并持久化真实音质，解包 `FfiException.Core.detail` 消除全 App `detail=` 原始异常泄露，移除解析失败时的虚假 `Hi-Res` 徽章。
+- **高危安全修复（Batch 0）**：移除 Windows 外链打开的 `cmd /C start` 改为 Win32 `ShellExecuteW` + Tauri Opener；恢复 `/api/img_proxy` 默认 `*.hdslb.com` HTTPS 白名单与防 SSRF/XSS/OOM 限制；强制 `local_path` 位于受管目录内；收窄 `?token=` 仅限媒体/封面/首页 `GET` 路由并拒绝非法 `Origin` 写请求。
+- **Android 交互与安全修复（Batch 3）**：统一 `ClippingConfiguration` 裁剪与歌词坐标系消除双重偏移；修复全屏播放页返回拦截/Insets/进度条抖动/Snackbar 遮挡、发现页重复 Key 崩溃、旋屏重复分享导入，补齐 Android Keystore 密钥失效自愈与 `data_extraction_rules.xml` 凭据排除。
+
+---
+
+## [2.0.1] - 2026-12-22
+
+### Fixed
+- 修复 Android 端 B 站扫码登录二维码渲染与扫码链路（采用 ZXing 矢量二维码生成，确保真机清晰识别）。
+- 同步双端构建产物版本至 `2.0.1`（Windows NSIS 安装包 2.57 MB / 便携版 ZIP 3.19 MB；Android `arm64-v8a` Release APK 17.97 MB）。
+
+---
+
+## [2.0.0] - 2026-12-22
+
+### Added
+- 完成**路线 B 跨平台架构重构**（详见 [v2.0.0 交付验收记录](doc/changes/2026-12-22-route-b-v2-delivery.md)）：
+  - `crates/biliwave-core`：Windows 与 Android 共享的纯 Rust 业务核心（WBI 签名、B 站解析、多源歌词、v1 兼容曲库、`rustls-tls` 零 OpenSSL）。
+  - `crates/biliwave-server`：进程内 `tokio` + `axum` 本地 HTTP 服务，完整兼容 v1 38 条路由契约，引入随机端口、`SessionToken` 鉴权与 Range-206 代理缓存。
+  - `desktop/`：免装 Python 的 Windows Tauri v2 独立桌面应用，支持安装/便携双模式、Windows DPAPI 凭据加密、系统托盘与单实例（NSIS 2.57 MB / 便携版 3.19 MB / 冷启动 305 ms）。
+  - `crates/biliwave-ffi` 与 `android/`：通过 UniFFI 复用同一 Rust 核心的 Kotlin + Jetpack Compose + AndroidX Media3 原生 Android 客户端（Release APK 17.74 MB，通过 Android 15 模拟器息屏保活与锁屏播控验收）。
+  - 沉淀 `AGENTS.md`、`GLOSSARY.md`、`doc/adr/ADR-001~004.md` 与 `tests/contract/` 38 路由契约基线测试。
+
+---
+
+## [1.0.0] - 2026-12-18
+
+### Added
+- 原作者 `sunyiming122-ai`（B 站：`极其极其极其Cat`）基于 MIT License 发布 BiliWave 初始开源版本：
+  - Python `aiohttp` 本地服务（`server.py`，38 条路由、`library.json` v1 曲库结构、WBI 签名与音视频流代理）。
+  - Apple Music 液态玻璃风格零构建 Web 前端（`web/`，支持内置无水印 MV 舞台、双语滚动歌词、扫码登录、收藏夹导入与合集拆章）。
+  - Windows 轻量启动器（`launcher.cs` / `run.bat`）。

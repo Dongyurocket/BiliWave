@@ -27,8 +27,8 @@ _所属模块_：`biliwave-core`（曲库领域）、`server.py`
 _所属模块_：`biliwave-core`（曲库领域）、`server.py`
 
 **LibraryStore**：
-曲库持久化文档的拥有者，负责曲目、歌单与设置的加载、默认值合并和保存。
-_所属模块_：`crates/biliwave-core`（规划 `library` 子模块，当前基线实现见 `server.py`）
+曲库持久化文档的拥有者，负责曲目、歌单与设置的加载、默认值合并、损坏备份与原子保存。
+_所属模块_：`crates/biliwave-core/src/library.rs`（v1 只读基线对照见 `server.py`）
 
 **LibraryV1**：
 版本号为 `1` 的 `library.json` 文档契约，顶层由 `version`、`tracks`、`playlists`、`settings` 构成，向前兼容 v1.0.0 用户数据。

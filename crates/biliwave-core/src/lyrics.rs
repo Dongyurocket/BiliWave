@@ -7,24 +7,34 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::bilibili::{
-    api_url, build_request_headers, string_params, BiliHeaders, BILI_USER_AGENT,
+    api_url, build_default_http_client, build_request_headers, string_params, BiliHeaders,
+    BILI_USER_AGENT,
 };
+use crate::cache::is_safe_cache_key;
 use crate::error::CoreError;
 use crate::library::{smart_clean_meta, Settings, Track};
 use crate::paths::AppPaths;
 use crate::util::{
     collapse_whitespace, json_get, json_to_f64, json_to_i64, json_truthy, python_quote,
-    python_round_int, python_round_to,
+    python_round_int, python_round_to, write_file_atomic,
 };
 use crate::wbi::{derive_mixin_key, sign_wbi_params, WbiKeyCache};
+
+/// 网易云/LRCLIB 候选检索单次调用默认总时间预算（10 秒，消除 288s 最坏阻塞）。
+pub const DEFAULT_LYRIC_SEARCH_BUDGET: Duration = Duration::from_secs(10);
+/// 歌词候选拉取最大并发度。
+const MAX_LYRIC_SEARCH_CONCURRENCY: usize = 4;
 
 /// 单行歌词条目（JSON 字段与基线一致：`time`/`text`/`trans`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,7 +226,7 @@ fn parse_lrc_map(text: &str) -> Vec<(f64, String)> {
     out
 }
 
-/// 解析 LRC 原文与译文，按时间排序并匹配 0.45 秒容差内的最近译文。
+/// 解析 LRC 原文与译文，按时间排序并通过二分查找匹配 0.45 秒容差内的最近译文（O(N log M)）。
 pub fn parse_lrc_lines(lrc_text: &str, trans_text: &str) -> Vec<LyricLine> {
     let main_lines = parse_lrc_map(lrc_text);
     let trans_lines = parse_lrc_map(trans_text);
@@ -224,16 +234,31 @@ pub fn parse_lrc_lines(lrc_text: &str, trans_text: &str) -> Vec<LyricLine> {
     for (time, text) in main_lines {
         let mut trans = String::new();
         if !trans_lines.is_empty() {
-            let mut best = &trans_lines[0];
-            let mut best_diff = (best.0 - time).abs();
-            for candidate in &trans_lines[1..] {
-                let diff = (candidate.0 - time).abs();
-                if diff < best_diff {
-                    best = candidate;
-                    best_diff = diff;
+            let idx = trans_lines.partition_point(|(ts, _)| *ts < time);
+            let left = if idx > 0 {
+                let mut first_same = idx - 1;
+                let left_ts = trans_lines[first_same].0;
+                while first_same > 0 && trans_lines[first_same - 1].0 == left_ts {
+                    first_same -= 1;
                 }
-            }
-            if best_diff < 0.45 {
+                Some(&trans_lines[first_same])
+            } else {
+                None
+            };
+            let right = trans_lines.get(idx);
+            let best = match (left, right) {
+                (Some(l), Some(r)) => {
+                    if (l.0 - time).abs() <= (r.0 - time).abs() {
+                        l
+                    } else {
+                        r
+                    }
+                }
+                (Some(l), None) => l,
+                (None, Some(r)) => r,
+                (None, None) => unreachable!("trans_lines 非空"),
+            };
+            if (best.0 - time).abs() < 0.45 {
                 trans = best.1.clone();
             }
         }
@@ -593,23 +618,40 @@ impl LyricCache {
         self.dir.join(format!("{track_id}.custom.json"))
     }
 
+    /// 带路径穿越校验的常规歌词缓存文件路径。
+    pub fn try_normal_file(&self, track_id: &str) -> Result<PathBuf, CoreError> {
+        ensure_safe_track_id(track_id)?;
+        Ok(self.normal_file(track_id))
+    }
+
+    /// 带路径穿越校验的自定义歌词缓存文件路径。
+    pub fn try_custom_file(&self, track_id: &str) -> Result<PathBuf, CoreError> {
+        ensure_safe_track_id(track_id)?;
+        Ok(self.custom_file(track_id))
+    }
+
     fn read_payload(&self, path: &Path) -> Option<LyricPayload> {
         let text = fs::read_to_string(path).ok()?;
         serde_json::from_str::<LyricPayload>(&text).ok()
     }
 
-    /// 读取常规歌词缓存。
+    /// 读取常规歌词缓存（非法 `track_id` 直接返回 `None`）。
     pub fn read_normal(&self, track_id: &str) -> Option<LyricPayload> {
-        self.read_payload(&self.normal_file(track_id))
+        let path = self.try_normal_file(track_id).ok()?;
+        self.read_payload(&path)
     }
 
-    /// 读取自定义歌词缓存。
+    /// 读取自定义歌词缓存（非法 `track_id` 直接返回 `None`）。
     pub fn read_custom(&self, track_id: &str) -> Option<LyricPayload> {
-        self.read_payload(&self.custom_file(track_id))
+        let path = self.try_custom_file(track_id).ok()?;
+        self.read_payload(&path)
     }
 
     /// 按基线优先级读取缓存：自定义文件优先且不限行数；常规文件需至少 4 行。
     pub fn read_cached(&self, track_id: &str) -> Option<LyricPayload> {
+        if !is_safe_cache_key(track_id) {
+            return None;
+        }
         if let Some(payload) = self.read_custom(track_id) {
             return Some(payload);
         }
@@ -622,22 +664,21 @@ impl LyricCache {
     }
 
     fn write_payload(&self, path: &Path, payload: &LyricPayload) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| CoreError::io(parent, err))?;
-        }
         let text = serde_json::to_string(payload)
             .map_err(|err| CoreError::parse(format!("歌词缓存序列化失败：{err}")))?;
-        fs::write(path, text).map_err(|err| CoreError::io(path, err))
+        write_file_atomic(path, text.as_bytes())
     }
 
-    /// 写入常规歌词缓存。
+    /// 原子写入常规歌词缓存（强制校验 `track_id` 防止路径穿越）。
     pub fn write(&self, track_id: &str, payload: &LyricPayload) -> Result<(), CoreError> {
-        self.write_payload(&self.normal_file(track_id), payload)
+        let path = self.try_normal_file(track_id)?;
+        self.write_payload(&path, payload)
     }
 
-    /// 写入自定义歌词缓存。
+    /// 原子写入自定义歌词缓存（强制校验 `track_id` 防止路径穿越）。
     pub fn write_custom(&self, track_id: &str, payload: &LyricPayload) -> Result<(), CoreError> {
-        self.write_payload(&self.custom_file(track_id), payload)
+        let path = self.try_custom_file(track_id)?;
+        self.write_payload(&path, payload)
     }
 
     fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
@@ -648,15 +689,28 @@ impl LyricCache {
         }
     }
 
-    /// 删除自定义歌词缓存（不存在视为成功）。
+    /// 删除自定义歌词缓存（不存在视为成功；非法 `track_id` 返回参数错误）。
     pub fn delete_custom(&self, track_id: &str) -> Result<(), CoreError> {
-        Self::remove_if_exists(&self.custom_file(track_id))
+        let path = self.try_custom_file(track_id)?;
+        Self::remove_if_exists(&path)
     }
 
-    /// 删除常规与自定义歌词缓存（不存在视为成功）。
+    /// 删除常规与自定义歌词缓存（不存在视为成功；非法 `track_id` 返回参数错误）。
     pub fn delete(&self, track_id: &str) -> Result<(), CoreError> {
-        Self::remove_if_exists(&self.normal_file(track_id))?;
-        Self::remove_if_exists(&self.custom_file(track_id))
+        let normal = self.try_normal_file(track_id)?;
+        let custom = self.try_custom_file(track_id)?;
+        Self::remove_if_exists(&normal)?;
+        Self::remove_if_exists(&custom)
+    }
+}
+
+fn ensure_safe_track_id(track_id: &str) -> Result<(), CoreError> {
+    if is_safe_cache_key(track_id) {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidArgument(
+            "非法的曲目 ID（禁止路径分隔符与目录穿越）".to_string(),
+        ))
     }
 }
 
@@ -680,10 +734,11 @@ pub fn delete_lyric_cache(lyric_dir: &Path, track_id: &str) {
 }
 
 /// 多源歌词检索服务（B 站 CC 字幕 + 网易云 + LRCLIB + 磁盘缓存）。
+#[derive(Clone)]
 pub struct LyricsService {
     http: reqwest::Client,
     endpoints: LyricsEndpoints,
-    wbi_cache: WbiKeyCache,
+    wbi_cache: Arc<WbiKeyCache>,
     cache: LyricCache,
 }
 
@@ -708,17 +763,28 @@ impl LyricsService {
         cache_lyric_dir: impl Into<PathBuf>,
         endpoints: LyricsEndpoints,
     ) -> Result<Self, CoreError> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|err| CoreError::upstream(format!("创建 HTTP 客户端失败：{err}")))?;
-        Ok(Self {
+        let http = build_default_http_client()?;
+        Ok(Self::from_shared(
+            cache_lyric_dir,
+            endpoints,
+            http,
+            Arc::new(WbiKeyCache::new()),
+        ))
+    }
+
+    /// 使用共享的 `reqwest::Client` 与 `Arc<WbiKeyCache>` 构造歌词服务（避免与 `BiliClient` 重复建池与重复请求 `/nav`）。
+    pub fn from_shared(
+        cache_lyric_dir: impl Into<PathBuf>,
+        endpoints: LyricsEndpoints,
+        http: reqwest::Client,
+        wbi_cache: Arc<WbiKeyCache>,
+    ) -> Self {
+        Self {
             http,
             endpoints,
-            wbi_cache: WbiKeyCache::new(),
+            wbi_cache,
             cache: LyricCache::new(cache_lyric_dir),
-        })
+        }
     }
 
     /// 歌词磁盘缓存引用。
@@ -729,6 +795,16 @@ impl LyricsService {
     /// 当前三源端点配置。
     pub fn endpoints(&self) -> &LyricsEndpoints {
         &self.endpoints
+    }
+
+    /// 当前 WBI 密钥缓存引用。
+    pub fn wbi_cache(&self) -> &WbiKeyCache {
+        &self.wbi_cache
+    }
+
+    /// 获取可共享的 `Arc<WbiKeyCache>` 句柄。
+    pub fn shared_wbi_cache(&self) -> Arc<WbiKeyCache> {
+        Arc::clone(&self.wbi_cache)
     }
 
     fn apply_headers(
@@ -771,21 +847,20 @@ impl LyricsService {
     }
 
     async fn get_wbi_mixin_key(&self, settings: &Settings) -> Result<String, CoreError> {
-        if let Some(key) = self.wbi_cache.get() {
-            return Ok(key);
-        }
         let url = api_url(&self.endpoints.bilibili_api, "/x/web-interface/nav");
         let headers = build_request_headers(settings);
-        let payload = self.get_json_with_timeout(&url, &headers, None).await?;
-        let img_url = json_get(&payload, &["data", "wbi_img", "img_url"])
-            .and_then(Value::as_str)
-            .ok_or_else(|| CoreError::parse("nav 响应缺少 wbi_img.img_url".to_string()))?;
-        let sub_url = json_get(&payload, &["data", "wbi_img", "sub_url"])
-            .and_then(Value::as_str)
-            .ok_or_else(|| CoreError::parse("nav 响应缺少 wbi_img.sub_url".to_string()))?;
-        let key = derive_mixin_key(img_url, sub_url)?;
-        self.wbi_cache.set(key.clone());
-        Ok(key)
+        self.wbi_cache
+            .get_or_refresh(|| async {
+                let payload = self.get_json_with_timeout(&url, &headers, None).await?;
+                let img_url = json_get(&payload, &["data", "wbi_img", "img_url"])
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CoreError::parse("nav 响应缺少 wbi_img.img_url".to_string()))?;
+                let sub_url = json_get(&payload, &["data", "wbi_img", "sub_url"])
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CoreError::parse("nav 响应缺少 wbi_img.sub_url".to_string()))?;
+                derive_mixin_key(img_url, sub_url)
+            })
+            .await
     }
 
     /// B 站 CC/AI 字幕候选。
@@ -798,21 +873,35 @@ impl LyricsService {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let Ok(mixin_key) = self.get_wbi_mixin_key(settings).await else {
-            return out;
-        };
+        let headers = build_request_headers(settings);
         let params = string_params(&[
             ("bvid", track.bvid.clone()),
             ("cid", track.cid.to_string()),
         ]);
-        let query = sign_wbi_params(&params, &mixin_key);
-        let url = format!(
-            "{}?{query}",
-            api_url(&self.endpoints.bilibili_api, "/x/player/wbi/v2")
-        );
-        let headers = build_request_headers(settings);
-        let Ok(payload) = self.get_json_with_timeout(&url, &headers, None).await else {
-            return out;
+        let had_cached_wbi = self.wbi_cache.has_valid_key();
+        let mut retried = false;
+        let payload = loop {
+            let Ok(mixin_key) = self.get_wbi_mixin_key(settings).await else {
+                return out;
+            };
+            let query = sign_wbi_params(&params, &mixin_key);
+            let url = format!(
+                "{}?{query}",
+                api_url(&self.endpoints.bilibili_api, "/x/player/wbi/v2")
+            );
+            let Ok(resp) = self.get_json_with_timeout(&url, &headers, None).await else {
+                return out;
+            };
+            let code = resp.get("code").map(|v| json_to_i64(Some(v)));
+            if !retried
+                && (code == Some(-352)
+                    || (had_cached_wbi && matches!(code, Some(-403) | Some(-400))))
+            {
+                self.wbi_cache.clear_if_matches(&mixin_key);
+                retried = true;
+                continue;
+            }
+            break resp;
         };
         let subtitles: Vec<Value> = json_get(&payload, &["data", "subtitle", "subtitles"])
             .and_then(Value::as_array)
@@ -925,7 +1014,7 @@ impl LyricsService {
         }
     }
 
-    /// 网易云候选检索与拉词（支持自动与手动两种匹配阈值）。
+    /// 网易云候选检索与拉词（有限并发 ≤4 + 默认 10s 总时间预算，支持自动与手动两种匹配阈值）。
     pub async fn search_netease_candidates(
         &self,
         queries: &[String],
@@ -934,30 +1023,107 @@ impl LyricsService {
         manual: bool,
         limit: usize,
     ) -> Vec<LyricCandidate> {
+        self.search_netease_candidates_with_budget(
+            queries,
+            track_title,
+            track_artist,
+            manual,
+            limit,
+            DEFAULT_LYRIC_SEARCH_BUDGET,
+        )
+        .await
+    }
+
+    /// 网易云候选检索与拉词（可指定总时间预算，便于测试超时约束）。
+    pub async fn search_netease_candidates_with_budget(
+        &self,
+        queries: &[String],
+        track_title: &str,
+        track_artist: &str,
+        manual: bool,
+        limit: usize,
+        budget: Duration,
+    ) -> Vec<LyricCandidate> {
+        if budget.is_zero() || limit == 0 {
+            return Vec::new();
+        }
+        let deadline = Instant::now() + budget;
         let headers = self.netease_headers();
-        let mut candidates: Vec<LyricCandidate> = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-        let base = self.endpoints.netease_api.trim_end_matches('/');
-        for query in queries {
-            if query.is_empty() {
-                continue;
-            }
+        let base = self.endpoints.netease_api.trim_end_matches('/').to_string();
+        let active_queries: Vec<(usize, String)> = queries
+            .iter()
+            .filter(|query| !query.is_empty())
+            .cloned()
+            .enumerate()
+            .collect();
+        if active_queries.is_empty() {
+            return Vec::new();
+        }
+
+        // 阶段 1：有限并发（≤4）执行关键词搜索，严格受总时间预算约束。
+        let search_sem = Arc::new(Semaphore::new(MAX_LYRIC_SEARCH_CONCURRENCY));
+        let mut search_set = JoinSet::new();
+        for (idx, query) in &active_queries {
+            let service = self.clone();
+            let headers = headers.clone();
+            let sem = Arc::clone(&search_sem);
             let search_url = format!(
                 "{base}/api/search/get/web?type=1&limit=6&s={}",
                 python_quote(query)
             );
-            let Ok(search_json) = self
-                .get_json_with_timeout(&search_url, &headers, Some(Duration::from_secs(8)))
+            let idx = *idx;
+            search_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                let req_timeout = remaining.min(Duration::from_secs(8));
+                let search_json = tokio::time::timeout(
+                    req_timeout,
+                    service.get_json_with_timeout(&search_url, &headers, Some(req_timeout)),
+                )
                 .await
-            else {
-                continue;
-            };
-            let songs: Vec<Value> = search_json
-                .get("result")
-                .and_then(|result| result.get("songs"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+                .ok()?
+                .ok()?;
+                let songs: Vec<Value> = search_json
+                    .get("result")
+                    .and_then(|result| result.get("songs"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                Some((idx, songs))
+            });
+        }
+
+        let mut ordered_songs: Vec<Option<Vec<Value>>> = vec![None; active_queries.len()];
+        loop {
+            match tokio::time::timeout_at(deadline, search_set.join_next()).await {
+                Ok(Some(Ok(Some((idx, songs))))) => {
+                    if let Some(slot) = ordered_songs.get_mut(idx) {
+                        *slot = Some(songs);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    search_set.abort_all();
+                    break;
+                }
+            }
+        }
+
+        // 收集去重后的候选歌曲元数据（按 query 顺序，过滤低于自动阈值的项）。
+        struct SongMeta {
+            song_id: String,
+            name: String,
+            artist_names: String,
+            score: f64,
+            duration: i64,
+        }
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut song_metas: Vec<SongMeta> = Vec::new();
+        for songs in ordered_songs.into_iter().flatten() {
             for song in songs {
                 let Some(song_id) = truthy_id_string(song.get("id")) else {
                     continue;
@@ -997,16 +1163,50 @@ impl LyricsService {
                 if !manual && score < 0.34 {
                     continue;
                 }
-                let lyric_url = format!(
-                    "{base}/api/song/lyric?id={}&lv=1&tv=1",
-                    python_quote(&song_id)
-                );
-                let Ok(lyric_json) = self
-                    .get_json_with_timeout(&lyric_url, &headers, Some(Duration::from_secs(8)))
-                    .await
-                else {
-                    continue;
-                };
+                let duration =
+                    python_round_int(json_to_f64(song.get("duration")) / 1000.0);
+                song_metas.push(SongMeta {
+                    song_id,
+                    name,
+                    artist_names,
+                    score,
+                    duration,
+                });
+            }
+        }
+
+        if song_metas.is_empty() || Instant::now() >= deadline {
+            return Vec::new();
+        }
+
+        // 按相似度降序优先拉取最有可能命中的候选歌词，提升预算命中效率。
+        song_metas.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+
+        // 阶段 2：有限并发（≤4）拉取各候选歌词，共享同一总时间预算。
+        let lyric_sem = Arc::new(Semaphore::new(MAX_LYRIC_SEARCH_CONCURRENCY));
+        let mut lyric_set = JoinSet::new();
+        for meta in song_metas {
+            let service = self.clone();
+            let headers = headers.clone();
+            let sem = Arc::clone(&lyric_sem);
+            let lyric_url = format!(
+                "{base}/api/song/lyric?id={}&lv=1&tv=1",
+                python_quote(&meta.song_id)
+            );
+            lyric_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                let req_timeout = remaining.min(Duration::from_secs(8));
+                let lyric_json = tokio::time::timeout(
+                    req_timeout,
+                    service.get_json_with_timeout(&lyric_url, &headers, Some(req_timeout)),
+                )
+                .await
+                .ok()?
+                .ok()?;
                 let raw_lrc = lyric_json
                     .get("lrc")
                     .and_then(|lrc| lrc.get("lyric"))
@@ -1021,14 +1221,18 @@ impl LyricsService {
                     .to_string();
                 let parsed = parse_lrc_lines(&raw_lrc, &trans_lrc);
                 if parsed.len() < 4 {
-                    continue;
+                    return None;
                 }
                 let has_trans = !trans_lrc.trim().is_empty();
-                let duration = python_round_int(
-                    json_to_f64(song.get("duration")) / 1000.0,
-                );
                 let line_count = parsed.len();
-                candidates.push(LyricCandidate {
+                let SongMeta {
+                    song_id,
+                    name,
+                    artist_names,
+                    score,
+                    duration,
+                } = meta;
+                Some(LyricCandidate {
                     id: format!("netease:{song_id}"),
                     provider: "netease".to_string(),
                     is_ai: None,
@@ -1049,15 +1253,32 @@ impl LyricsService {
                     },
                     lines: parsed,
                     preview: None,
-                });
-                if candidates.len() >= limit && !manual {
+                })
+            });
+        }
+
+        let mut candidates: Vec<LyricCandidate> = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, lyric_set.join_next()).await {
+                Ok(Some(Ok(Some(candidate)))) => {
+                    candidates.push(candidate);
+                    if !manual
+                        && candidates.len() >= limit
+                        && candidates.iter().any(|c| c.score >= 0.75)
+                    {
+                        lyric_set.abort_all();
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    lyric_set.abort_all();
                     break;
                 }
             }
-            if !manual && candidates.iter().any(|candidate| candidate.score >= 0.75) {
-                break;
-            }
         }
+
         candidates.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -1069,7 +1290,7 @@ impl LyricsService {
         candidates
     }
 
-    /// LRCLIB 候选检索与拉词。
+    /// LRCLIB 候选检索与拉词（有限并发 + 10s 总时间预算）。
     pub async fn search_lrclib_candidates(
         &self,
         queries: &[String],
@@ -1078,27 +1299,72 @@ impl LyricsService {
         manual: bool,
         limit: usize,
     ) -> Vec<LyricCandidate> {
+        let deadline = Instant::now() + DEFAULT_LYRIC_SEARCH_BUDGET;
         let mut headers = BiliHeaders::default_headers();
         headers.user_agent = "BiliWave/1.0".to_string();
         headers.referer = String::new();
         headers.origin = String::new();
-        let base = self.endpoints.lrclib_api.trim_end_matches('/');
+        let base = self.endpoints.lrclib_api.trim_end_matches('/').to_string();
+        let active_queries: Vec<(usize, String)> = queries
+            .iter()
+            .take(3)
+            .filter(|query| !query.is_empty())
+            .cloned()
+            .enumerate()
+            .collect();
+        if active_queries.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+
+        let sem = Arc::new(Semaphore::new(MAX_LYRIC_SEARCH_CONCURRENCY));
+        let mut join_set = JoinSet::new();
+        for (idx, query) in &active_queries {
+            let service = self.clone();
+            let headers = headers.clone();
+            let sem = Arc::clone(&sem);
+            let url = format!("{base}/api/search?q={}", python_quote(query));
+            let idx = *idx;
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                let req_timeout = remaining.min(Duration::from_secs(8));
+                let rows = tokio::time::timeout(
+                    req_timeout,
+                    service.get_json_with_timeout(&url, &headers, Some(req_timeout)),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                let Value::Array(items) = rows else {
+                    return None;
+                };
+                Some((idx, items))
+            });
+        }
+
+        let mut ordered_pages: Vec<Option<Vec<Value>>> = vec![None; active_queries.len()];
+        loop {
+            match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                Ok(Some(Ok(Some((idx, items))))) => {
+                    if let Some(slot) = ordered_pages.get_mut(idx) {
+                        *slot = Some(items);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    join_set.abort_all();
+                    break;
+                }
+            }
+        }
+
         let mut candidates: Vec<LyricCandidate> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
-        for query in queries.iter().take(3) {
-            if query.is_empty() {
-                continue;
-            }
-            let url = format!("{base}/api/search?q={}", python_quote(query));
-            let Ok(rows) = self
-                .get_json_with_timeout(&url, &headers, Some(Duration::from_secs(8)))
-                .await
-            else {
-                continue;
-            };
-            let Value::Array(items) = rows else {
-                continue;
-            };
+        for items in ordered_pages.into_iter().flatten() {
             for item in items.iter().take(8) {
                 let Some(record_id) = truthy_id_string(item.get("id")) else {
                     continue;
@@ -1188,6 +1454,7 @@ impl LyricsService {
         custom_query: Option<&str>,
         refresh: bool,
     ) -> Result<LyricPayload, CoreError> {
+        ensure_safe_track_id(&track.id)?;
         let custom_q = custom_query.map(str::trim).unwrap_or("");
         if custom_q.is_empty() && !refresh {
             if let Some(mut cached) = self.cache.read_cached(&track.id) {
@@ -1902,5 +2169,154 @@ mod tests {
         assert!(!cache.normal_file(&track.id).exists());
         assert!(!cache.custom_file(&track.id).exists());
         service.delete_track_lyrics("tr_missing").unwrap();
+    }
+
+    #[test]
+    fn lyric_cache_rejects_path_traversal_and_writes_atomically() {
+        let tmp = TempDir::new("lyric-cache-security");
+        let cache = LyricCache::new(tmp.path().join("lyrics"));
+        let decoy = tmp.path().join("escape.json");
+        fs::write(&decoy, r#"{"lines":[],"source":"keep","offset":0.0}"#).unwrap();
+
+        let payload = LyricPayload {
+            lines: (0..4)
+                .map(|i| LyricLine {
+                    time: i as f64,
+                    text: format!("line {i}"),
+                    trans: String::new(),
+                })
+                .collect(),
+            source: "atomic-v1".to_string(),
+            offset: 0.0,
+        };
+
+        for bad in ["../escape", "..\\escape", "sub/id", "sub\\id", "tr\0x", "", ".", ".."] {
+            assert!(cache.read_normal(bad).is_none());
+            assert!(cache.read_custom(bad).is_none());
+            assert!(cache.read_cached(bad).is_none());
+            assert!(matches!(
+                cache.write(bad, &payload),
+                Err(CoreError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                cache.write_custom(bad, &payload),
+                Err(CoreError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                cache.delete(bad),
+                Err(CoreError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                cache.delete_custom(bad),
+                Err(CoreError::InvalidArgument(_))
+            ));
+        }
+        assert!(decoy.exists(), "非法 track_id 绝不能删除或覆盖上级目录文件");
+
+        // 原子写入与覆写：不残留 .tmp 文件且内容完整。
+        cache.write("tr_atomic", &payload).unwrap();
+        let mut updated = payload.clone();
+        updated.source = "atomic-v2".to_string();
+        cache.write("tr_atomic", &updated).unwrap();
+        assert_eq!(cache.read_cached("tr_atomic"), Some(updated));
+        let leftovers: Vec<String> = fs::read_dir(cache.dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "原子写入不应残留临时文件：{leftovers:?}");
+    }
+
+    #[test]
+    fn parse_lrc_lines_binary_search_matches_translation_precision_and_ties() {
+        let lrc = [
+            "[00:01.00]首句前",
+            "[00:05.00]等距点",
+            "[00:10.00]重复时间戳点",
+            "[00:20.00]容差边界内",
+            "[00:30.00]容差边界外",
+        ]
+        .join("\n");
+        let trans = [
+            "[00:04.80]左等距",
+            "[00:05.20]右等距",
+            "[00:10.10]第一条重复",
+            "[00:10.10]第二条重复",
+            "[00:20.44]刚好匹配",
+            "[00:30.46]刚好超界",
+        ]
+        .join("\n");
+
+        let parsed = parse_lrc_lines(&lrc, &trans);
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].trans, "");
+        assert_eq!(parsed[1].trans, "左等距", "等距时优先较早译文");
+        assert_eq!(parsed[2].trans, "第一条重复", "重复时间戳时优先较早译文");
+        assert_eq!(parsed[3].trans, "刚好匹配", "小于 0.45s 应命中");
+        assert_eq!(parsed[4].trans, "", "等于或大于 0.45s 不应命中");
+    }
+
+    #[tokio::test]
+    async fn search_netease_candidates_enforces_time_budget_and_concurrent_aggregation() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/ne/api/search/get/web" => {
+                let q = req.query_param("s").unwrap_or_default();
+                let id = match q.as_str() {
+                    "q1" => 101,
+                    "q2" => 102,
+                    "q3" => 103,
+                    _ => 104,
+                };
+                MockResponse::json(json!({
+                    "result": {"songs": [{
+                        "id": id,
+                        "name": format!("晴天-{id}"),
+                        "artists": [{"name": "周杰伦"}],
+                        "duration": 240000
+                    }]}
+                }))
+            }
+            "/ne/api/song/lyric" => MockResponse::json(json!({
+                "lrc": {"lyric": lrc_body("并发网易云", 5)},
+                "tlyric": {"lyric": lrc_body("译文", 5)}
+            })),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let tmp = TempDir::new("lyrics-concurrent");
+        let service = LyricsService::with_endpoints(
+            tmp.path().join("lyrics"),
+            LyricsEndpoints::new(
+                server.base_url("/bili"),
+                server.base_url("/ne"),
+                server.base_url("/lrc"),
+            ),
+        )
+        .unwrap();
+
+        let queries = vec![
+            "q1".to_string(),
+            "q2".to_string(),
+            "q3".to_string(),
+            "q4".to_string(),
+        ];
+        let results = service
+            .search_netease_candidates(&queries, "晴天", "周杰伦", true, 6)
+            .await;
+        assert_eq!(results.len(), 4);
+
+        // 零时间预算立即返回空列表，不发起阻塞等待。
+        let empty = service
+            .search_netease_candidates_with_budget(
+                &queries,
+                "晴天",
+                "周杰伦",
+                true,
+                6,
+                Duration::ZERO,
+            )
+            .await;
+        assert!(empty.is_empty());
     }
 }

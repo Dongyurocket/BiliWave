@@ -4,16 +4,24 @@ use std::collections::HashMap;
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use biliwave_core::{build_request_headers, Track};
+use biliwave_core::bilibili::BiliHeaders;
+use biliwave_core::{
+    build_request_headers, resolve_managed_local_path, write_file_atomic, Track,
+};
+use futures_util::{stream, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
-use url::Url;
+use tokio_util::sync::CancellationToken;
 
-use crate::handlers::extras::{resolve_via_ytdlp, YtdlpError};
+/// 本地/缓存文件流读取缓冲大小（64 KB，`C-P2-1`）。
+const FILE_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+use crate::config::validate_http_url;
+use crate::handlers::extras::{fetch_safe_image, resolve_via_ytdlp, YtdlpError};
 use crate::handlers::{
     core_error_message, error_response, is_safe_track_id, json_response,
 };
@@ -124,25 +132,31 @@ fn insert_str_header(headers: &mut HeaderMap, name: &'static str, value: impl As
     }
 }
 
-/// 以流式方式返回文件内容并支持单段 HTTP Range（200/206/416）。
+/// 以流式方式返回文件内容并支持单段 HTTP Range（200/206/416）及 `HEAD` 仅返回元数据头。
 async fn file_response(
     path: &FsPath,
     range: Option<&str>,
     content_type: Option<String>,
     extra_headers: Vec<(&'static str, String)>,
+    head_only: bool,
 ) -> Response {
     let metadata = match tokio::fs::metadata(path).await {
         Ok(metadata) if metadata.is_file() => metadata,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let size = metadata.len();
-    let content_type = content_type.unwrap_or_else(|| mime_guess::from_path(path).first_or_octet_stream().to_string());
+    let content_type = content_type
+        .unwrap_or_else(|| mime_guess::from_path(path).first_or_octet_stream().to_string());
     let outcome = parse_range_header(range, size);
 
     let (status, start, length, content_range) = match outcome {
         RangeOutcome::Unsatisfiable => {
             let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            insert_str_header(response.headers_mut(), "content-range", format!("bytes */{size}"));
+            insert_str_header(
+                response.headers_mut(),
+                "content-range",
+                format!("bytes */{size}"),
+            );
             for (name, value) in extra_headers {
                 insert_str_header(response.headers_mut(), name, value);
             }
@@ -160,16 +174,21 @@ async fn file_response(
         RangeOutcome::Full => (StatusCode::OK, 0, size, None),
     };
 
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let body = if head_only {
+        Body::empty()
+    } else {
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(file) => file,
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        };
+        if start != 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let reader = file.take(length);
+        let stream = ReaderStream::with_capacity(reader, FILE_STREAM_BUFFER_BYTES);
+        Body::from_stream(stream)
     };
-    if start != 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    let reader = file.take(length);
-    let stream = ReaderStream::new(reader);
-    let mut response = Response::new(Body::from_stream(stream));
+    let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&content_type) {
@@ -190,12 +209,61 @@ async fn file_response(
     response
 }
 
-/// 构造透传上游状态码与流式响应的代理响应（不落盘）。
+fn is_retryable_upstream_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 403 || status.as_u16() == 410 || status.is_server_error()
+}
+
+/// 依次尝试主链接与 `backup_urls`；遇网络错误或 403/410/5xx 自动切换下一候选，响应 `cancel` 立即中止。
+async fn send_upstream_candidates(
+    state: &AppState,
+    urls: &[&str],
+    headers: &BiliHeaders,
+    range: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(String, reqwest::Response), String> {
+    let mut last_error = "上游流地址为空".to_string();
+    for url in urls {
+        if cancel.is_cancelled() {
+            return Err("服务正在关闭".to_string());
+        }
+        let mut request = apply_bili_headers(
+            state
+                .http
+                .get(*url)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity"),
+            headers,
+        );
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+        let sent = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("服务正在关闭".to_string()),
+            result = request.send() => result,
+        };
+        match sent {
+            Ok(response) => {
+                if is_retryable_upstream_status(response.status()) {
+                    last_error = format!("上游返回状态码 {}", response.status().as_u16());
+                    continue;
+                }
+                return Ok(((*url).to_string(), response));
+            }
+            Err(err) => {
+                last_error = err.to_string();
+            }
+        }
+    }
+    Err(last_error)
+}
+
+/// 构造透传上游状态码与流式响应的代理响应（不落盘），并在停机 `cancel` 时主动断开在途流（`C-P2-1`）。
 fn proxy_stream_response(
     upstream: reqwest::Response,
     extra_headers: Vec<(&'static str, String)>,
     force_content_type: Option<String>,
     default_mime: Option<String>,
+    cancel: CancellationToken,
 ) -> Response {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -217,15 +285,24 @@ fn proxy_stream_response(
 
     let content_type = force_content_type
         .or_else(|| {
-            upstream_content_type
-                .filter(|value| {
-                    let lowered = value.to_lowercase();
-                    !value.is_empty() && !lowered.contains("octet-stream")
-                })
+            upstream_content_type.filter(|value| {
+                let lowered = value.to_lowercase();
+                !value.is_empty() && !lowered.contains("octet-stream")
+            })
         })
         .or(default_mime);
 
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    let cancellable_stream = stream::unfold(
+        (upstream.bytes_stream(), cancel),
+        |(mut inner, cancel)| async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                next = inner.next() => next.map(|item| (item, (inner, cancel))),
+            }
+        },
+    );
+    let mut response = Response::new(Body::from_stream(cancellable_stream));
     *response.status_mut() = status;
     let headers = response.headers_mut();
     if let Some(value) = content_type {
@@ -269,10 +346,11 @@ fn update_track_cid(state: &Arc<AppState>, id: &str, cid: i64) {
     }
 }
 
-/// `GET /api/cover/{id}`：优先命中本地封面缓存，未命中则代理拉取并落盘。
+/// `GET /api/cover/{id}`：优先命中本地封面缓存，未命中则代理拉取并原子落盘。
 pub(crate) async fn cover(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    method: Method,
 ) -> Response {
     if !is_safe_track_id(&id) {
         return StatusCode::NOT_FOUND.into_response();
@@ -283,7 +361,11 @@ pub(crate) async fn cover(
             &path,
             None,
             Some(content_type),
-            vec![("cache-control", "public, max-age=86400".to_string())],
+            vec![
+                ("cache-control", "public, max-age=86400".to_string()),
+                ("x-content-type-options", "nosniff".to_string()),
+            ],
+            method == Method::HEAD,
         )
         .await;
     }
@@ -294,70 +376,54 @@ pub(crate) async fn cover(
     if cover_url.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Ok(parsed) = Url::parse(&cover_url) else {
+    let Some(parsed) = validate_http_url(&cover_url) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
-    if (parsed.scheme() != "http" && parsed.scheme() != "https")
-        || parsed.host_str().map(str::is_empty).unwrap_or(true)
-    {
-        return StatusCode::BAD_GATEWAY.into_response();
-    }
-    let request = apply_bili_headers(
-        state
-            .http
-            .get(parsed.as_str())
-            .header(reqwest::header::ACCEPT_ENCODING, "identity"),
-        &base_bili_headers(),
-    );
-    let upstream = match request.send().await {
-        Ok(response) => response,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    let (bytes, content_type) = match fetch_safe_image(&state, &parsed, false).await {
+        Ok(result) => result,
+        Err(response) => return response,
     };
-    let status = upstream.status();
-    if status.as_u16() != 200 {
-        return StatusCode::from_u16(status.as_u16())
-            .map(|code| code.into_response())
-            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
-    }
-    let raw_content_type = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .to_string();
-    let content_type = raw_content_type
-        .split(';')
-        .next()
-        .unwrap_or("image/jpeg")
-        .trim()
-        .to_string();
-    let lowered = content_type.to_lowercase();
-    let extension = if lowered.contains("png") {
+    let extension = if content_type.contains("png") {
         ".png"
-    } else if lowered.contains("webp") {
+    } else if content_type.contains("webp") {
         ".webp"
     } else {
         ".jpg"
     };
-    let bytes: Bytes = match upstream.bytes().await {
-        Ok(bytes) => bytes,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-    };
     let out_path = state.cache.cover_dir().join(format!("{id}{extension}"));
-    if let Some(parent) = out_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
+    let write_path = out_path.clone();
+    let write_bytes = bytes.clone();
+    let write_result = tokio::task::spawn_blocking(move || write_file_atomic(&write_path, &write_bytes))
+        .await;
+    match write_result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("写入封面缓存失败：{}", core_error_message(&err)),
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("写入封面缓存任务失败：{err}"),
+            );
+        }
     }
-    if let Err(err) = tokio::fs::write(&out_path, &bytes).await {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("写入封面缓存失败：{err}"),
-        );
-    }
-    let mut response = Response::new(Body::from(bytes));
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    };
+    let mut response = Response::new(body);
     let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&content_type) {
         headers.insert(header::CONTENT_TYPE, value);
     }
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=86400"),
@@ -385,17 +451,15 @@ pub(crate) async fn track_qualities(
     let preferred_qn = effective.preferred_qn;
     let enable_hires = effective.enable_hi_res;
     let mut cid = track.cid;
-    if cid == 0 && !track.bvid.is_empty() {
-        if let Ok(view) = state
+    if cid <= 0 && !track.bvid.is_empty() {
+        if let Ok(resolved_cid) = state
             .bili
-            .resolve_view(Some(&track.bvid), None, &effective)
+            .ensure_cid(&track.bvid, track.cid, track.page, &effective)
             .await
         {
-            if let Some(first) = view.items.first() {
-                cid = first.cid;
-                if cid != track.cid {
-                    update_track_cid(&state, &id, cid);
-                }
+            cid = resolved_cid;
+            if cid != track.cid {
+                update_track_cid(&state, &id, cid);
             }
         }
     }
@@ -416,10 +480,14 @@ pub(crate) async fn track_qualities(
     }
 }
 
-/// `GET /api/video_stream/{id}`：Range 透传的 MV 视频流代理（不落盘）。
+/// `GET/HEAD /api/video_stream/{id}`：Range 透传的 MV 视频流代理（不落盘）。
+///
+/// - `HEAD` 仅校验曲目可用性并返回元数据头，不触发上游解析与拉流（`C-P2-1`）；
+/// - 上游返回 403/410/5xx 时先切换 `backup_urls`，全部失败后再强制重解析一次 URL（`C-P1-2`）。
 pub(crate) async fn video_stream(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    method: Method,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -429,23 +497,34 @@ pub(crate) async fn video_stream(
     if track.source != "bilibili" || track.bvid.is_empty() {
         return (StatusCode::NOT_FOUND, "MV not available for this track").into_response();
     }
+    if method == Method::HEAD {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("video/mp4"),
+        );
+        response.headers_mut().insert(
+            header::ACCEPT_RANGES,
+            HeaderValue::from_static("bytes"),
+        );
+        return response;
+    }
     let effective = state.effective_settings();
     let target_qn = match params.get("qn").map(|value| value.trim()) {
         Some(value) if !value.is_empty() => value.parse::<i64>().unwrap_or(0),
         _ => effective.preferred_qn,
     };
     let mut cid = track.cid;
-    if cid == 0 {
-        if let Ok(view) = state
+    if cid <= 0 {
+        if let Ok(resolved_cid) = state
             .bili
-            .resolve_view(Some(&track.bvid), None, &effective)
+            .ensure_cid(&track.bvid, track.cid, track.page, &effective)
             .await
         {
-            if let Some(first) = view.items.first() {
-                cid = first.cid;
-                if cid != track.cid {
-                    update_track_cid(&state, &id, cid);
-                }
+            cid = resolved_cid;
+            if cid != track.cid {
+                update_track_cid(&state, &id, cid);
             }
         }
     }
@@ -463,27 +542,68 @@ pub(crate) async fn video_stream(
                 .into_response()
         }
     };
-    let mut request = apply_bili_headers(
-        state
-            .http
-            .get(&info.url)
-            .header(reqwest::header::ACCEPT_ENCODING, "identity"),
-        &build_request_headers(&effective),
-    );
-    if let Some(range) = header_string(&headers, header::RANGE) {
-        request = request.header(reqwest::header::RANGE, range);
-    }
-    let upstream = match request.send().await {
-        Ok(response) => response,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("Video stream error: {err}"),
-            )
-                .into_response()
+    let up_headers = build_request_headers(&effective);
+    let range_header = header_string(&headers, header::RANGE);
+    let cancel = state.cancel.child_token();
+
+    let first_attempt = send_upstream_candidates(
+        &state,
+        &info.candidate_urls(),
+        &up_headers,
+        range_header.as_deref(),
+        &cancel,
+    )
+    .await;
+    let upstream = match first_attempt {
+        Ok((_url, response)) => response,
+        Err(first_err) => {
+            if cancel.is_cancelled() {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Video stream error: {first_err}"),
+                )
+                    .into_response();
+            }
+            match state
+                .bili
+                .resolve_video_url_fresh(&track.bvid, cid, target_qn, &effective, true)
+                .await
+            {
+                Ok(refreshed) => match send_upstream_candidates(
+                    &state,
+                    &refreshed.candidate_urls(),
+                    &up_headers,
+                    range_header.as_deref(),
+                    &cancel,
+                )
+                .await
+                {
+                    Ok((_url, response)) => response,
+                    Err(err) => {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            format!("Video stream error: {err}"),
+                        )
+                            .into_response()
+                    }
+                },
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        format!("Video stream error: {}", core_error_message(&err)),
+                    )
+                        .into_response()
+                }
+            }
         }
     };
-    proxy_stream_response(upstream, Vec::new(), Some("video/mp4".to_string()), None)
+    proxy_stream_response(
+        upstream,
+        Vec::new(),
+        Some("video/mp4".to_string()),
+        None,
+        cancel,
+    )
 }
 
 fn user_is_vip(effective: &biliwave_core::Settings) -> bool {
@@ -499,19 +619,25 @@ fn user_is_vip(effective: &biliwave_core::Settings) -> bool {
     }
 }
 
-/// `GET /api/stream/{id}`：本地曲目、本地缓存 HIT 与在线代理 MISS（Range 200/206）。
+/// `GET/HEAD /api/stream/{id}`：本地曲目、本地缓存 HIT 与在线代理 MISS（Range 200/206）。
+///
+/// - `HEAD` 显式仅返回元数据头，不触发上游拉流与后台缓存（`C-P2-1`）；
+/// - 缓存命中限频刷新 `mtime` 维持真 LRU（`C-P1-3`）；
+/// - 在线代理遇 403/410/5xx 先切换 `backup_urls` 再强制重解析一次 URL（`C-P1-2`）。
 pub(crate) async fn stream(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    method: Method,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let Some(track) = get_track(&state, &id) else {
         return (StatusCode::NOT_FOUND, "Track not found").into_response();
     };
+    let head_only = method == Method::HEAD;
     let range_header = header_string(&headers, header::RANGE);
 
-    // 1. 本地导入音频
+    // 1. 本地导入音频（强制 canonicalize 并限制在受管 local_audio_dir 目录内，防越界读取）
     if track.source == "local" {
         let Some(local_path) = track
             .local_path
@@ -524,7 +650,17 @@ pub(crate) async fn stream(
         if !path.is_file() {
             return (StatusCode::NOT_FOUND, "Local file missing").into_response();
         }
-        return file_response(path, range_header.as_deref(), None, Vec::new()).await;
+        let Some(safe_path) = resolve_managed_local_path(local_path, &state.local_audio_dir) else {
+            return error_response(StatusCode::FORBIDDEN, "本地音频路径越界，已拒绝读取");
+        };
+        return file_response(
+            &safe_path,
+            range_header.as_deref(),
+            None,
+            Vec::new(),
+            head_only,
+        )
+        .await;
     }
 
     let effective = state.effective_settings();
@@ -545,26 +681,28 @@ pub(crate) async fn stream(
         None
     };
 
-    // 大会员缓存升级检查：已有非 hires 缓存时尝试升级为 Hi-Res FLAC。
-    if let Some(cached_path) = cached_audio.clone() {
-        if track.source == "bilibili"
-            && !track.bvid.is_empty()
-            && track.cid != 0
-            && user_is_vip(&effective)
-        {
-            let is_hires = cached_path
-                .file_name()
-                .map(|name| name.to_string_lossy().ends_with(".hires.m4a"))
-                .unwrap_or(false);
-            if !is_hires {
-                if let Ok(info) = state
-                    .bili
-                    .resolve_audio_url(&track.bvid, track.cid, target_qn, en_hires, &effective)
-                    .await
-                {
-                    if info.ext == ".hires.m4a" {
-                        let _ = tokio::fs::remove_file(&cached_path).await;
-                        cached_audio = None;
+    // 大会员缓存升级检查（仅 GET 执行，HEAD 不触发上游解析）：已有非 hires 缓存时尝试升级为 Hi-Res FLAC。
+    if !head_only {
+        if let Some(cached_path) = cached_audio.clone() {
+            if track.source == "bilibili"
+                && !track.bvid.is_empty()
+                && track.cid != 0
+                && user_is_vip(&effective)
+            {
+                let is_hires = cached_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().ends_with(".hires.m4a"))
+                    .unwrap_or(false);
+                if !is_hires {
+                    if let Ok(info) = state
+                        .bili
+                        .resolve_audio_url(&track.bvid, track.cid, target_qn, en_hires, &effective)
+                        .await
+                    {
+                        if info.ext == ".hires.m4a" {
+                            let _ = tokio::fs::remove_file(&cached_path).await;
+                            cached_audio = None;
+                        }
                     }
                 }
             }
@@ -573,35 +711,63 @@ pub(crate) async fn stream(
 
     // 2. 本地缓存命中
     if let Some(path) = cached_audio {
+        if !head_only {
+            let touch_path = path.clone();
+            let cache = state.cache.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = cache.touch_audio_cache(&touch_path);
+            });
+        }
         let content_type = guess_audio_mime(&path);
         return file_response(
             &path,
             range_header.as_deref(),
             Some(content_type),
             vec![("x-biliwave-cache", "HIT".to_string())],
+            head_only,
         )
         .await;
     }
 
-    // 3. 在线代理（Range 透传 + 后台静默缓存）
-    let (audio_url, default_mime, cache_ext, up_headers, quality_label) =
+    // HEAD 未命中本地缓存时仅返回元数据头，绝不触发上游拉流与后台缓存（C-P2-1）。
+    if head_only {
+        let quality_label = track
+            .quality
+            .clone()
+            .filter(|q| !q.is_empty())
+            .unwrap_or_else(|| "AAC".to_string());
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::OK;
+        let out_headers = response.headers_mut();
+        out_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("audio/mp4"),
+        );
+        out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        insert_str_header(out_headers, "x-biliwave-cache", "MISS");
+        insert_str_header(out_headers, "x-biliwave-quality", quality_label);
+        return response;
+    }
+
+    let cancel = state.cancel.child_token();
+
+    // 3. 在线代理（Range 透传 + 403/5xx 切 backup_urls 与强制重解析 + 后台静默缓存）
+    let (winning_url, default_mime, cache_ext, quality_label, upstream) =
         if track.source == "bilibili" {
             let mut cid = track.cid;
-            if cid == 0 && !track.bvid.is_empty() {
-                if let Ok(view) = state
+            if cid <= 0 && !track.bvid.is_empty() {
+                if let Ok(resolved_cid) = state
                     .bili
-                    .resolve_view(Some(&track.bvid), None, &effective)
+                    .ensure_cid(&track.bvid, track.cid, track.page, &effective)
                     .await
                 {
-                    if let Some(first) = view.items.first() {
-                        cid = first.cid;
-                        if cid != track.cid {
-                            update_track_cid(&state, &id, cid);
-                        }
+                    cid = resolved_cid;
+                    if cid != track.cid {
+                        update_track_cid(&state, &id, cid);
                     }
                 }
             }
-            let info = match state
+            let mut info = match state
                 .bili
                 .resolve_audio_url(&track.bvid, cid, target_qn, en_hires, &effective)
                 .await
@@ -615,6 +781,69 @@ pub(crate) async fn stream(
                         .into_response()
                 }
             };
+            let up_headers = build_request_headers(&effective);
+            let first_attempt = send_upstream_candidates(
+                &state,
+                &info.candidate_urls(),
+                &up_headers,
+                range_header.as_deref(),
+                &cancel,
+            )
+            .await;
+            let (winning_url, upstream) = match first_attempt {
+                Ok(result) => result,
+                Err(first_err) => {
+                    if cancel.is_cancelled() {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            format!("Stream error: {first_err}"),
+                        )
+                            .into_response();
+                    }
+                    match state
+                        .bili
+                        .resolve_audio_url_fresh(
+                            &track.bvid,
+                            cid,
+                            target_qn,
+                            en_hires,
+                            &effective,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(refreshed) => {
+                            info = refreshed;
+                            match send_upstream_candidates(
+                                &state,
+                                &info.candidate_urls(),
+                                &up_headers,
+                                range_header.as_deref(),
+                                &cancel,
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(err) => {
+                                    return (
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("Stream error: {err}"),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                format!("Stream error: {}", core_error_message(&err)),
+                            )
+                                .into_response()
+                        }
+                    }
+                }
+            };
+
             if !info.quality.is_empty() && track.quality.as_deref() != Some(info.quality.as_str())
             {
                 let mut store = lock_unpoison(&state.store);
@@ -633,15 +862,9 @@ pub(crate) async fn stream(
             } else {
                 track.quality.clone().unwrap_or_else(|| "AAC".to_string())
             };
-            (
-                info.url,
-                info.mime,
-                info.ext,
-                build_request_headers(&effective),
-                quality_label,
-            )
+            (winning_url, info.mime, info.ext, quality_label, upstream)
         } else {
-            match resolve_via_ytdlp(&state, &track.source_url).await {
+            let direct = match resolve_via_ytdlp(&state, &track.source_url).await {
                 Ok(value) => {
                     let direct = value
                         .get("items")
@@ -658,13 +881,7 @@ pub(crate) async fn stream(
                         )
                             .into_response();
                     }
-                    (
-                        direct,
-                        "audio/mp4".to_string(),
-                        ".m4a".to_string(),
-                        base_bili_headers(),
-                        track.quality.clone().unwrap_or_else(|| "AAC".to_string()),
-                    )
+                    direct
                 }
                 Err(YtdlpError::Unavailable) => {
                     return (
@@ -680,38 +897,42 @@ pub(crate) async fn stream(
                     )
                         .into_response()
                 }
-            }
+            };
+            let up_headers = base_bili_headers();
+            let (winning_url, upstream) = match send_upstream_candidates(
+                &state,
+                &[direct.as_str()],
+                &up_headers,
+                range_header.as_deref(),
+                &cancel,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    return (StatusCode::BAD_GATEWAY, format!("Stream error: {err}"))
+                        .into_response()
+                }
+            };
+            (
+                winning_url,
+                "audio/mp4".to_string(),
+                ".m4a".to_string(),
+                track.quality.clone().unwrap_or_else(|| "AAC".to_string()),
+                upstream,
+            )
         };
 
-    if use_cache && effective.auto_cache {
+    let upstream_status = upstream.status().as_u16();
+    if use_cache && effective.auto_cache && (upstream_status == 200 || upstream_status == 206) {
         state.spawn_background_cache(
             track.clone(),
-            audio_url.clone(),
+            winning_url,
             cache_ext,
             effective.clone(),
         );
     }
 
-    let mut request = apply_bili_headers(
-        state
-            .http
-            .get(&audio_url)
-            .header(reqwest::header::ACCEPT_ENCODING, "identity"),
-        &up_headers,
-    );
-    if let Some(range) = range_header.as_deref() {
-        request = request.header(reqwest::header::RANGE, range);
-    }
-    let upstream = match request.send().await {
-        Ok(response) => response,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("Stream error: {err}"),
-            )
-                .into_response()
-        }
-    };
     proxy_stream_response(
         upstream,
         vec![
@@ -720,5 +941,6 @@ pub(crate) async fn stream(
         ],
         None,
         Some(default_mime),
+        cancel,
     )
 }

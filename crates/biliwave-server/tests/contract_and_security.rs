@@ -94,14 +94,26 @@ async fn auth_required_enforces_header_cookie_query_and_401_json() {
     assert_eq!(health["ok"], true);
     assert_eq!(health["app"], "BiliWave");
 
-    // 查询参数 ?token= → 200。
-    let response = env
-        .client
-        .get(env.url(&format!("/api/health?token={}", env.token)))
-        .send()
-        .await
-        .expect("查询参数鉴权请求");
-    assert_eq!(response.status().as_u16(), 200);
+    // 查询参数 ?token= 不再放行非媒体查询或写接口（C-P1-4）→ 401。
+    for request in [
+        env.client
+            .get(env.url(&format!("/api/health?token={}", env.token))),
+        env.client
+            .get(env.url(&format!("/api/library?token={}", env.token))),
+        env.client
+            .post(env.url(&format!("/api/open_external?token={}", env.token)))
+            .json(&serde_json::json!({"url": "https://example.com"})),
+        env.client
+            .patch(env.url(&format!("/api/settings?token={}", env.token)))
+            .json(&serde_json::json!({"volume": 0.5})),
+        env.client
+            .delete(env.url(&format!("/api/tracks/tr_missing?token={}", env.token))),
+    ] {
+        let response = request.send().await.expect("非媒体路由查询参数鉴权请求");
+        assert_eq!(response.status().as_u16(), 401);
+        let body: Value = response.json().await.expect("解析 401 JSON");
+        assert_eq!(body["error"], "未授权的本地会话请求");
+    }
 
     // 同源 Cookie → 200。
     let response = env
@@ -113,14 +125,21 @@ async fn auth_required_enforces_header_cookie_query_and_401_json() {
         .expect("Cookie 鉴权请求");
     assert_eq!(response.status().as_u16(), 200);
 
-    // 媒体路由支持查询参数鉴权（缺失曲目返回 404 而不是 401）。
-    let response = env
-        .client
-        .get(env.url(&format!("/api/stream/tr_missing?token={}", env.token)))
-        .send()
-        .await
-        .expect("媒体路由查询参数鉴权");
-    assert_eq!(response.status().as_u16(), 404);
+    // 媒体流 / 视频流 / 封面 / 图片代理 GET 路由支持查询参数鉴权（非 401）。
+    for (path, expected_status) in [
+        (format!("/api/stream/tr_missing?token={}", env.token), 404u16),
+        (format!("/api/video_stream/tr_missing?token={}", env.token), 404u16),
+        (format!("/api/cover/tr_missing?token={}", env.token), 404u16),
+        (format!("/api/img_proxy?token={}", env.token), 400u16),
+    ] {
+        let response = env
+            .client
+            .get(env.url(&path))
+            .send()
+            .await
+            .expect("媒体路由查询参数鉴权");
+        assert_eq!(response.status().as_u16(), expected_status, "path={path}");
+    }
 }
 
 #[tokio::test]
@@ -325,6 +344,76 @@ async fn cors_only_echoes_loopback_whitelist_and_rejects_illegal_preflight() {
         .headers()
         .get("access-control-allow-origin")
         .is_none());
+}
+
+#[tokio::test]
+async fn csrf_origin_check_rejects_external_write_requests_and_allows_whitelist() {
+    let env = TestLayout::new("security-csrf").start(|config| config).await;
+    let port = env.handle.addr().port();
+
+    // 即使携带合法会话令牌或 Cookie，外部网页 Origin 或 null Origin 的写请求均直接 403。
+    for evil_origin in ["https://evil.example", "http://127.0.0.1:9999", "null"] {
+        let post_resp = env
+            .client
+            .post(env.url("/api/playlists"))
+            .header("X-BiliWave-Token", &env.token)
+            .header(header::ORIGIN, evil_origin)
+            .json(&serde_json::json!({"name": "不应创建"}))
+            .send()
+            .await
+            .expect("外部 Origin POST");
+        assert_eq!(post_resp.status().as_u16(), 403, "origin={evil_origin}");
+        assert!(post_resp.headers().get("access-control-allow-origin").is_none());
+
+        let patch_resp = env
+            .client
+            .patch(env.url("/api/settings"))
+            .header("Cookie", format!("biliwave_token={}", env.token))
+            .header(header::ORIGIN, evil_origin)
+            .json(&serde_json::json!({"volume": 0.1}))
+            .send()
+            .await
+            .expect("外部 Origin PATCH");
+        assert_eq!(patch_resp.status().as_u16(), 403, "origin={evil_origin}");
+
+        let delete_resp = env
+            .client
+            .delete(env.url("/api/tracks/tr_missing"))
+            .header("X-BiliWave-Token", &env.token)
+            .header(header::ORIGIN, evil_origin)
+            .send()
+            .await
+            .expect("外部 Origin DELETE");
+        assert_eq!(delete_resp.status().as_u16(), 403, "origin={evil_origin}");
+    }
+
+    // 确认未产生任何写副作用。
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["playlists"].as_array().unwrap().len(), 0);
+    assert_eq!(library["settings"]["volume"], 0.85);
+
+    // 白名单 Origin（本机回环与 tauri.localhost）写请求放行。
+    for good_origin in [
+        format!("http://127.0.0.1:{port}"),
+        "http://tauri.localhost".to_string(),
+    ] {
+        let resp = env
+            .client
+            .patch(env.url("/api/settings"))
+            .header("X-BiliWave-Token", &env.token)
+            .header(header::ORIGIN, &good_origin)
+            .json(&serde_json::json!({"volume": 0.6}))
+            .send()
+            .await
+            .expect("白名单 Origin PATCH");
+        assert_eq!(resp.status().as_u16(), 200, "origin={good_origin}");
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some(good_origin.as_str())
+        );
+    }
 }
 
 #[tokio::test]

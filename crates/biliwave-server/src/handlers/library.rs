@@ -1,7 +1,7 @@
 //! 曲库、曲目、歌单、设置与缓存清理路由处理器。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -30,17 +30,23 @@ const ALLOWED_LOCAL_EXTENSIONS: [&str; 7] = [
 
 const DEFAULT_PRIORITY_UP_TAG: &str = "关注 UP";
 
-/// `GET /api/health`：服务健康检查。
+/// `GET /api/health`：服务健康检查（`DEC-02`：保留 `version: "1.0.0"` 兼容冻结契约，新增 `appVersion` 与 `capabilities`）。
 pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
     let tracks = {
         let store = lock_unpoison(&state.store);
         store.tracks().len()
     };
+    let yt_dlp_configured = crate::handlers::extras::is_ytdlp_configured(&state);
     json_response(json!({
         "ok": true,
         "app": "BiliWave",
         "version": "1.0.0",
+        "appVersion": env!("CARGO_PKG_VERSION"),
         "tracks": tracks,
+        "capabilities": {
+            "whisperTranscribe": false,
+            "ytDlpConfigured": yt_dlp_configured,
+        },
     }))
 }
 
@@ -323,17 +329,29 @@ pub(crate) async fn import_tracks(
     }))
 }
 
+async fn rollback_uploaded_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
 /// `POST /api/tracks/upload_local`：接收 `files` 表单字段并流式保存本地音频。
+///
+/// 校验非空文件，任一文件读取/写盘/落库失败时自动回滚本批次已写入的全部文件（`C-P1-4`）。
 pub(crate) async fn upload_local(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Response {
     let mut pending_tracks: Vec<Track> = Vec::new();
+    let mut written_paths: Vec<PathBuf> = Vec::new();
     loop {
         let mut field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(_) => return error_response(StatusCode::BAD_REQUEST, "解析上传表单失败"),
+            Err(_) => {
+                rollback_uploaded_files(&written_paths).await;
+                return error_response(StatusCode::BAD_REQUEST, "解析上传表单失败");
+            }
         };
         if field.name() != Some("files") {
             continue;
@@ -360,6 +378,7 @@ pub(crate) async fn upload_local(
         let dest = state.local_audio_dir.join(format!("{tid}{ext}"));
         if let Some(parent) = dest.parent() {
             if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                rollback_uploaded_files(&written_paths).await;
                 return error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("创建本地音频目录失败：{err}"),
@@ -369,39 +388,50 @@ pub(crate) async fn upload_local(
         let mut file = match tokio::fs::File::create(&dest).await {
             Ok(file) => file,
             Err(err) => {
+                rollback_uploaded_files(&written_paths).await;
                 return error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("创建本地音频文件失败：{err}"),
-                )
+                );
             }
         };
+        written_paths.push(dest.clone());
         use tokio::io::AsyncWriteExt;
+        let mut bytes_written: u64 = 0;
         loop {
             match field.chunk().await {
                 Ok(Some(chunk)) => {
                     if let Err(err) = file.write_all(&chunk).await {
-                        let _ = tokio::fs::remove_file(&dest).await;
+                        drop(file);
+                        rollback_uploaded_files(&written_paths).await;
                         return error_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             format!("写入本地音频失败：{err}"),
                         );
                     }
+                    bytes_written = bytes_written.saturating_add(chunk.len() as u64);
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    let _ = tokio::fs::remove_file(&dest).await;
+                    drop(file);
+                    rollback_uploaded_files(&written_paths).await;
                     return error_response(StatusCode::BAD_REQUEST, "读取上传音频分片失败");
                 }
             }
         }
         if let Err(err) = file.flush().await {
-            let _ = tokio::fs::remove_file(&dest).await;
+            drop(file);
+            rollback_uploaded_files(&written_paths).await;
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("刷新本地音频失败：{err}"),
             );
         }
         drop(file);
+        if bytes_written == 0 {
+            rollback_uploaded_files(&written_paths).await;
+            return error_response(StatusCode::BAD_REQUEST, "上传的音频文件不能为空");
+        }
 
         let stem = FsPath::new(&filename)
             .file_stem()
@@ -433,12 +463,27 @@ pub(crate) async fn upload_local(
         pending_tracks.push(track);
     }
 
-    {
-        let mut store = lock_unpoison(&state.store);
-        for track in &pending_tracks {
-            store.document_mut().tracks.insert(0, track.clone());
-        }
-        if let Err(err) = store.save() {
+    if !pending_tracks.is_empty() {
+        let save_result = {
+            let mut store = lock_unpoison(&state.store);
+            let added_ids: HashSet<String> =
+                pending_tracks.iter().map(|track| track.id.clone()).collect();
+            for track in &pending_tracks {
+                store.document_mut().tracks.insert(0, track.clone());
+            }
+            match store.save() {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    store
+                        .document_mut()
+                        .tracks
+                        .retain(|track| !added_ids.contains(&track.id));
+                    Err(err)
+                }
+            }
+        };
+        if let Err(err) = save_result {
+            rollback_uploaded_files(&written_paths).await;
             return core_error_response(&err);
         }
     }
@@ -589,6 +634,22 @@ pub(crate) async fn delete_track(
 ) -> Response {
     let stats = {
         let mut store = lock_unpoison(&state.store);
+        // 双重防线（C-P1-1）：若本地曲目的 local_path 经 canonicalize 后不在受管 local_audio_dir 内，
+        // 先剥离该路径再删除曲目，确保绝不触碰受管目录外的任何文件。
+        if let Some(track) = store
+            .document_mut()
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == id)
+        {
+            if let Some(local) = track.local_path.as_deref() {
+                if biliwave_core::resolve_managed_local_path(local, &state.local_audio_dir)
+                    .is_none()
+                {
+                    track.local_path = None;
+                }
+            }
+        }
         match store.delete_track(&id, &state.cache) {
             Ok(stats) => stats,
             Err(CoreError::NotFound(_)) => {
@@ -669,7 +730,19 @@ fn credential_value_as_string(value: &Value) -> String {
     }
 }
 
-/// `PATCH /api/settings`：合并设置补丁（敏感字段走凭据接缝，响应脱敏）。
+fn apply_credential_update(
+    state: &AppState,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), CoreError> {
+    match value {
+        Some(trimmed) if !trimmed.is_empty() => state.credentials.save(key, trimmed),
+        _ => state.credentials.delete(key),
+    }
+}
+
+/// `PATCH /api/settings`：先校验并提交设置补丁，再原子同步凭据存储，避免非法补丁脏写凭据（`C-P1-4`）；
+/// 传入空 `sessdata` 时同步清空 `settings.user` 并失效认证缓存（`C-P1-6`）。
 pub(crate) async fn patch_settings(
     State(state): State<Arc<AppState>>,
     body: Bytes,
@@ -679,66 +752,88 @@ pub(crate) async fn patch_settings(
         Err(response) => return response,
     };
     let mut patch_map = map;
-    let mut credentials_changed = false;
 
-    if let Some(value) = patch_map.remove("sessdata") {
+    let sessdata_patch = patch_map.remove("sessdata").map(|value| {
         let text = credential_value_as_string(&value);
-        let trimmed = text.trim();
-        let result = if trimmed.is_empty() {
-            state.credentials.delete(KEY_SESSDATA)
-        } else {
-            state.credentials.save(KEY_SESSDATA, trimmed)
-        };
-        if let Err(err) = result {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                core_error_message(&err),
-            );
-        }
-        credentials_changed = true;
-    }
-    if let Some(value) = patch_map.remove("biliJct") {
+        text.trim().to_string()
+    });
+    let bili_jct_patch = patch_map.remove("biliJct").map(|value| {
         let text = credential_value_as_string(&value);
-        let trimmed = text.trim();
-        let result = if trimmed.is_empty() {
-            state.credentials.delete(KEY_BILI_JCT)
-        } else {
-            state.credentials.save(KEY_BILI_JCT, trimmed)
-        };
-        if let Err(err) = result {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                core_error_message(&err),
-            );
-        }
-        credentials_changed = true;
-    }
-    if let Some(value) = patch_map.get("dedeUserId") {
+        text.trim().to_string()
+    });
+    let dede_user_id_patch = patch_map.get("dedeUserId").map(|value| {
         let text = credential_value_as_string(value);
-        let trimmed = text.trim();
-        let result = if trimmed.is_empty() {
-            state.credentials.delete(KEY_DEDE_USER_ID)
-        } else {
-            state.credentials.save(KEY_DEDE_USER_ID, trimmed)
-        };
-        if let Err(err) = result {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                core_error_message(&err),
-            );
-        }
-    }
-    if credentials_changed {
-        state.bili.clear_stream_url_cache();
+        text.trim().to_string()
+    });
+    let credentials_changed = sessdata_patch.is_some() || bili_jct_patch.is_some();
+
+    // 传空 sessdata 时同步清理 settings.user（对齐 server.py 契约 C-P1-6）。
+    if matches!(sessdata_patch.as_deref(), Some("")) && !patch_map.contains_key("user") {
+        patch_map.insert("user".to_string(), Value::Null);
     }
 
-    let cache = {
+    // 先快照当前设置并校验/应用非敏感补丁，失败时凭据存储零副作用。
+    let (prev_settings, cache) = {
         let mut store = lock_unpoison(&state.store);
+        let prev_settings = store.settings().clone();
         match store.patch_settings(Value::Object(patch_map), &state.cache) {
-            Ok(result) => result.cache,
+            Ok(result) => (prev_settings, result.cache),
             Err(err) => return core_error_response(&err),
         }
     };
+
+    let prev_sess = if sessdata_patch.is_some() {
+        state.credentials.load(KEY_SESSDATA).ok().flatten()
+    } else {
+        None
+    };
+    let prev_jct = if bili_jct_patch.is_some() {
+        state.credentials.load(KEY_BILI_JCT).ok().flatten()
+    } else {
+        None
+    };
+    let prev_dede = if dede_user_id_patch.is_some() {
+        state.credentials.load(KEY_DEDE_USER_ID).ok().flatten()
+    } else {
+        None
+    };
+
+    let cred_result = (|| -> Result<(), CoreError> {
+        if let Some(trimmed) = sessdata_patch.as_deref() {
+            apply_credential_update(&state, KEY_SESSDATA, Some(trimmed))?;
+        }
+        if let Some(trimmed) = bili_jct_patch.as_deref() {
+            apply_credential_update(&state, KEY_BILI_JCT, Some(trimmed))?;
+        }
+        if let Some(trimmed) = dede_user_id_patch.as_deref() {
+            apply_credential_update(&state, KEY_DEDE_USER_ID, Some(trimmed))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = cred_result {
+        if sessdata_patch.is_some() {
+            let _ = apply_credential_update(&state, KEY_SESSDATA, prev_sess.as_deref());
+        }
+        if bili_jct_patch.is_some() {
+            let _ = apply_credential_update(&state, KEY_BILI_JCT, prev_jct.as_deref());
+        }
+        if dede_user_id_patch.is_some() {
+            let _ = apply_credential_update(&state, KEY_DEDE_USER_ID, prev_dede.as_deref());
+        }
+        let mut store = lock_unpoison(&state.store);
+        store.document_mut().settings = prev_settings;
+        let _ = store.save();
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            core_error_message(&err),
+        );
+    }
+
+    if credentials_changed {
+        state.bili.clear_auth_caches();
+    }
+
     let settings = state.settings_view();
     json_response(json!({ "settings": settings, "cache": cache }))
 }

@@ -15,9 +15,9 @@ use crate::util::{json_to_f64, json_to_i64, json_truthy};
 mod client;
 
 pub use client::{
-    build_request_headers, clear_login_settings, render_qr_svg, BiliClient, BiliCookieLogin,
-    BiliEndpoints, BiliHeaders, BiliUserProfile, QrLoginPoll, QrLoginResponse, BILI_ORIGIN,
-    BILI_REFERER, BILI_USER_AGENT,
+    build_default_http_client, build_request_headers, clear_login_settings, render_qr_svg,
+    BiliClient, BiliCookieLogin, BiliEndpoints, BiliHeaders, BiliUserProfile, QrLoginPoll,
+    QrLoginResponse, BILI_ORIGIN, BILI_REFERER, BILI_USER_AGENT,
 };
 
 /// B 站 DASH 音频清晰度优先顺序（Hi-Res / Dolby / 192k / 132k / 64k）。
@@ -59,8 +59,11 @@ pub struct QualityOption {
 /// 解析后的音频流信息（字段与基线 DASH 解析结果对齐）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioStreamInfo {
-    /// 音频流直链。
+    /// 音频流主直链。
     pub url: String,
+    /// 备用 CDN 音频流直链（主链遇 403/5xx 时降级切换）。
+    #[serde(rename = "backupUrls", default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
     /// 当前音质标签（如 `Hi-Res FLAC · 300k`）。
     pub quality: String,
     /// 码率（kbps）。
@@ -79,15 +82,50 @@ pub struct AudioStreamInfo {
     pub has_flac: bool,
 }
 
+impl AudioStreamInfo {
+    /// 返回去重后的完整候选流地址列表（主链在前，备用链依次在后）。
+    pub fn candidate_urls(&self) -> Vec<&str> {
+        let mut urls = Vec::with_capacity(1 + self.backup_urls.len());
+        if !self.url.is_empty() {
+            urls.push(self.url.as_str());
+        }
+        for backup in &self.backup_urls {
+            if !backup.is_empty() && !urls.contains(&backup.as_str()) {
+                urls.push(backup.as_str());
+            }
+        }
+        urls
+    }
+}
+
 /// 解析后的视频流信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoStreamInfo {
-    /// 视频流直链。
+    /// 视频流主直链。
     pub url: String,
+    /// 备用 CDN 视频流直链（主链遇 403/5xx 时降级切换）。
+    #[serde(rename = "backupUrls", default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
     /// 选中的清晰度编号。
     pub qn: i64,
     /// 选中流的编码标识（如 `avc1.640032`）。
     pub codecs: String,
+}
+
+impl VideoStreamInfo {
+    /// 返回去重后的完整候选流地址列表（主链在前，备用链依次在后）。
+    pub fn candidate_urls(&self) -> Vec<&str> {
+        let mut urls = Vec::with_capacity(1 + self.backup_urls.len());
+        if !self.url.is_empty() {
+            urls.push(self.url.as_str());
+        }
+        for backup in &self.backup_urls {
+            if !backup.is_empty() && !urls.contains(&backup.as_str()) {
+                urls.push(backup.as_str());
+            }
+        }
+        urls
+    }
 }
 
 /// `extract_bvid_and_page` 的结构化结果。

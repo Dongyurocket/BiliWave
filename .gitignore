@@ -11,5 +11,16 @@ venv/
 Thumbs.db
 /target/
 /dist/
+dist/
 crates/biliwave-ffi/target/
+desktop/node_modules/
+desktop/src-tauri/target/
+android/build/
+android/app/build/
 .pytest_cache/
+
+# Release signing secrets & degraded library backups
+*.jks
+*.keystore
+keystore.properties
+*.corrupt.*

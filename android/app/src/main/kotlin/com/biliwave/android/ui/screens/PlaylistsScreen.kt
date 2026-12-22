@@ -10,15 +10,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -32,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,25 +44,29 @@ import androidx.compose.ui.unit.dp
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.ui.BiliWaveUiState
-import com.biliwave.android.ui.theme.BiliCyan
-import com.biliwave.android.ui.theme.BiliPink
+import com.biliwave.android.ui.components.ArtworkThumb
+import com.biliwave.android.ui.theme.BiliWaveTheme
 import com.biliwave.android.ui.theme.GlassCard
-import com.biliwave.android.ui.theme.TextMuted
-import com.biliwave.android.ui.theme.TextPrimary
-import com.biliwave.android.ui.theme.TextSecondary
 
 @Composable
 fun PlaylistsScreen(
     state: BiliWaveUiState,
     onCreatePlaylist: (String) -> Unit,
+    onRenamePlaylist: (playlistId: String, newName: String) -> Unit,
     onPlayPlaylist: (PlaylistItem) -> Unit,
     onDeletePlaylist: (PlaylistItem) -> Unit,
     onRemoveTrackFromPlaylist: (playlistId: String, trackId: String) -> Unit,
-    onPlayTrack: (TrackItem) -> Unit,
+    onPlayTrackInPlaylist: (PlaylistItem, TrackItem) -> Unit,
 ) {
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var newPlaylistName by remember { mutableStateOf("") }
-    var expandedPlaylistId by remember { mutableStateOf<String?>(null) }
+    val colorScheme = MaterialTheme.colorScheme
+    val palette = BiliWaveTheme.colors
+
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var newPlaylistName by rememberSaveable { mutableStateOf("") }
+    var expandedPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var playlistPendingDelete by remember { mutableStateOf<PlaylistItem?>(null) }
+    var playlistPendingRename by remember { mutableStateOf<PlaylistItem?>(null) }
+    var renameInput by rememberSaveable { mutableStateOf("") }
 
     val trackById = remember(state.tracks) { state.tracks.associateBy { it.id } }
 
@@ -74,8 +82,12 @@ fun PlaylistsScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column {
-                Text("歌单", style = MaterialTheme.typography.headlineMedium, color = TextPrimary)
-                Text("共 ${state.playlists.size} 个自建歌单", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+                Text("歌单", style = MaterialTheme.typography.headlineMedium, color = colorScheme.onBackground)
+                Text(
+                    text = "共 ${state.playlists.size} 个自建歌单",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colorScheme.onSurfaceVariant,
+                )
             }
             FilledTonalButton(onClick = { showCreateDialog = true }) {
                 Icon(Icons.Rounded.Add, contentDescription = null)
@@ -93,80 +105,165 @@ fun PlaylistsScreen(
                     .weight(1f),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("还没有歌单，点击右上角创建一个吧", color = TextMuted)
+                Text("还没有歌单，点击右上角创建一个吧", color = palette.textMuted)
             }
         } else {
+            // A-11: Flatten expanded playlist tracks into top-level LazyColumn items so 500+ track
+            // playlists recycle lazily at 60fps+ instead of eagerly rendering inside one item.
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(state.playlists, key = { it.id }) { playlist ->
+                state.playlists.forEach { playlist ->
                     val expanded = expandedPlaylistId == playlist.id
                     val playlistTracks = playlist.trackIds.mapNotNull { trackById[it] }
-                    GlassCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 18.dp,
-                        onClick = {
-                            expandedPlaylistId = if (expanded) null else playlist.id
-                        },
+                    val playlistCover = playlistTracks.firstOrNull { it.cover.isNotBlank() }?.cover
+
+                    item(
+                        key = "playlist_header_${playlist.id}",
+                        contentType = "playlist_header",
                     ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
+                        GlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 18.dp,
+                            strong = expanded,
+                            onClick = {
+                                expandedPlaylistId = if (expanded) null else playlist.id
+                            },
+                        ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(Icons.Rounded.QueueMusic, contentDescription = null, tint = BiliCyan)
+                                ArtworkThumb(
+                                    coverUrl = playlistCover,
+                                    sizeDp = 48,
+                                    cornerRadiusDp = 12,
+                                    contentDescription = playlist.name,
+                                )
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = playlist.name,
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = TextPrimary,
+                                        color = colorScheme.onSurface,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
                                         text = "${playlistTracks.size} 首曲目",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = TextSecondary,
+                                        color = colorScheme.onSurfaceVariant,
                                     )
                                 }
                                 IconButton(onClick = { onPlayPlaylist(playlist) }) {
-                                    Icon(Icons.Rounded.PlayArrow, contentDescription = "播放歌单", tint = BiliPink)
+                                    Icon(
+                                        Icons.Rounded.PlayArrow,
+                                        contentDescription = "播放歌单",
+                                        tint = palette.accentPink,
+                                    )
                                 }
-                                IconButton(onClick = { onDeletePlaylist(playlist) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除歌单", tint = TextMuted)
+                                IconButton(
+                                    onClick = {
+                                        playlistPendingRename = playlist
+                                        renameInput = playlist.name
+                                    },
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Edit,
+                                        contentDescription = "重命名歌单",
+                                        tint = colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                IconButton(onClick = { playlistPendingDelete = playlist }) {
+                                    Icon(
+                                        Icons.Rounded.DeleteOutline,
+                                        contentDescription = "删除歌单",
+                                        tint = palette.textMuted,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (expanded) "收起歌单" else "展开歌单",
+                                    tint = palette.textMuted,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (expanded) {
+                        if (playlistTracks.isEmpty()) {
+                            item(
+                                key = "playlist_empty_${playlist.id}",
+                                contentType = "playlist_empty",
+                            ) {
+                                GlassCard(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp),
+                                    cornerRadius = 14.dp,
+                                ) {
+                                    Text(
+                                        text = "歌单暂无曲目，可在曲库点击「加入歌单」添加",
+                                        color = palette.textMuted,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.padding(14.dp),
+                                    )
                                 }
                             }
-
-                            if (expanded) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                if (playlistTracks.isEmpty()) {
-                                    Text("歌单暂无曲目，可在曲库点击「加入歌单」添加", color = TextMuted, style = MaterialTheme.typography.bodyMedium)
-                                } else {
-                                    playlistTracks.forEach { track ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            TextButton(
-                                                onClick = { onPlayTrack(track) },
-                                                modifier = Modifier.weight(1f),
-                                            ) {
-                                                Text(
-                                                    text = "${track.title} - ${track.artist}",
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    color = TextPrimary,
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                )
-                                            }
-                                            IconButton(onClick = { onRemoveTrackFromPlaylist(playlist.id, track.id) }) {
-                                                Icon(Icons.Rounded.Close, contentDescription = "移出歌单", tint = TextMuted)
-                                            }
+                        } else {
+                            itemsIndexed(
+                                items = playlistTracks,
+                                key = { idx, track -> "playlist_${playlist.id}_track_${idx}_${track.id}" },
+                                contentType = { _, _ -> "playlist_track" },
+                            ) { _, track ->
+                                // A-09: Clicking a track inside a playlist plays strictly within this playlist queue!
+                                GlassCard(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp),
+                                    cornerRadius = 14.dp,
+                                    onClick = { onPlayTrackInPlaylist(playlist, track) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        ArtworkThumb(
+                                            coverUrl = track.cover,
+                                            sizeDp = 38,
+                                            cornerRadiusDp = 10,
+                                            contentDescription = track.title,
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = track.title,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = track.artist,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        IconButton(onClick = { onRemoveTrackFromPlaylist(playlist.id, track.id) }) {
+                                            Icon(
+                                                Icons.Rounded.Close,
+                                                contentDescription = "移出歌单",
+                                                tint = palette.textMuted,
+                                            )
                                         }
                                     }
                                 }
@@ -206,6 +303,69 @@ fun PlaylistsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showCreateDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    // DEC-06: Playlist rename dialog
+    playlistPendingRename?.let { target ->
+        AlertDialog(
+            onDismissRequest = { playlistPendingRename = null },
+            title = { Text("重命名歌单") },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    label = { Text("新歌单名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (renameInput.isNotBlank()) {
+                            onRenamePlaylist(target.id, renameInput.trim())
+                            playlistPendingRename = null
+                        }
+                    },
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { playlistPendingRename = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    // A-09: Delete playlist confirmation dialog
+    playlistPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { playlistPendingDelete = null },
+            title = { Text("确认删除歌单？") },
+            text = {
+                Text(
+                    text = "将删除歌单「${target.name}」（曲库中的曲目不会被删除）。",
+                    color = colorScheme.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeletePlaylist(target)
+                        playlistPendingDelete = null
+                    },
+                ) {
+                    Text("确认删除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { playlistPendingDelete = null }) {
                     Text("取消")
                 }
             },

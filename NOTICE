@@ -1,0 +1,19 @@
+BiliWave
+Copyright (c) 2026 BiliWave Contributors
+Copyright (c) 2026 Dongyurocket
+
+Original Project Attribution:
+This project is a cross-platform rewrite and derivative work based on BiliWave v1.0.0,
+originally created by sunyiming122-ai (Bilibili: 极其极其极其Cat, https://space.bilibili.com/512412890),
+distributed under the MIT License.
+
+Current Maintainer (v2.0+ Shared Rust Core, Windows Tauri Desktop & Android Native Client):
+Dongyurocket — https://github.com/Dongyurocket/BiliWave
+
+Key Open-Source Components:
+- Rust Core & Local Server: tokio, axum, reqwest, rustls, uniffi
+- Windows Desktop Shell: Tauri v2 (WebView2)
+- Android Native Client: Jetpack Compose, AndroidX Media3 (ExoPlayer), ZXing, Kotlinx Serialization
+
+License:
+This software continues to be distributed under the MIT License. See LICENSE for the full text.
