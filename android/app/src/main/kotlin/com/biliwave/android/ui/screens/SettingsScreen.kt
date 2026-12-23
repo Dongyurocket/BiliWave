@@ -32,6 +32,10 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.runtime.LaunchedEffect
+import com.biliwave.android.ui.components.NoticeTone
+import com.biliwave.android.ui.components.ToastNotice
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -121,6 +125,8 @@ internal object SettingsCopy {
     const val CACHE_CLEAR_ACTION = "清理"
 
     // Appearance (level-1)
+    const val SWIPE_TITLE = "列表滑动快捷操作"
+    const val SWIPE_SUBTITLE = "左右滑动列表项，快捷入库、插队或移出"
     const val THEME_MODE_TITLE = "主题模式"
     const val DYNAMIC_COLOR_TITLE = "壁纸动态取色"
     const val DYNAMIC_COLOR_SUBTITLE = "跟随系统壁纸调整界面强调色"
@@ -167,6 +173,8 @@ internal object SettingsCopy {
         CACHE_USAGE_TITLE,
         CACHE_CLEAR_ACTION,
         THEME_MODE_TITLE,
+        SWIPE_TITLE,
+        SWIPE_SUBTITLE,
         DYNAMIC_COLOR_TITLE,
         DYNAMIC_COLOR_SUBTITLE,
         BACKUP_TITLE,
@@ -232,6 +240,8 @@ fun SettingsScreen(
     onOpenExportImport: () -> Unit,
     onCloseExportImport: () -> Unit,
     onImportSanitizedJson: (String) -> Unit,
+    onConfirmBackup: () -> Unit,
+    onCancelBackup: () -> Unit,
     onExportLibraryToUri: (Uri) -> Unit,
     onImportLibraryFromUri: (Uri) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -247,8 +257,15 @@ fun SettingsScreen(
     var showCacheLimitSheet by rememberSaveable { mutableStateOf(false) }
     var showBackupSheet by rememberSaveable { mutableStateOf(false) }
     var showAboutSheet by rememberSaveable { mutableStateOf(false) }
-    var legalDocDialogTitle by remember { mutableStateOf<String?>(null) }
-    var legalDocDialogContent by remember { mutableStateOf("") }
+    var legalDocDialogTitle by rememberSaveable { mutableStateOf<String?>(null) }
+    var showClearCache by rememberSaveable { mutableStateOf(false) }
+    val hasCache = state.cacheStats.cachedCount > 0 || state.cacheStats.cachedBytes > 0
+    LaunchedEffect(state.showUpdateDialog) {
+        if (state.showUpdateDialog) showAboutSheet = false
+    }
+    val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) onSaveQrToGallery() else onShowMessage("需要存储权限才能保存到相册")
+    }
 
     // SAF document launchers for sanitized library backup export/import
     val exportLibraryLauncher = rememberLauncherForActivityResult(
@@ -286,14 +303,17 @@ fun SettingsScreen(
         }
     }
 
-    fun openAssetLegalDoc(title: String, assetName: String) {
-        val text = runCatching {
+    val legalDocDialogContent = remember(legalDocDialogTitle) {
+        val assetName = when (legalDocDialogTitle) {
+            "MIT License（LICENSE）" -> SettingsCopy.LICENSE_ASSET_NAME
+            "致谢与声明（NOTICE）" -> SettingsCopy.NOTICE_ASSET_NAME
+            else -> return@remember ""
+        }
+        runCatching {
             context.assets.open(assetName).bufferedReader(Charsets.UTF_8).use { it.readText() }
         }.getOrElse {
             "未能读取内置 $assetName 文件（${it.message ?: "未知错误"}）"
         }
-        legalDocDialogTitle = title
-        legalDocDialogContent = text
     }
 
     val effectiveCacheLimitMb = MediaCacheManager.effectiveActiveCacheLimitMb(state.settings.maxCacheMB)
@@ -304,7 +324,6 @@ fun SettingsScreen(
             .fillMaxSize()
             .padding(horizontal = BiliWaveSpacing.ScreenHorizontal),
         contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         // Level-1 header aligned to Library/Discover/Playlists baseline
         item(key = "settings_header", contentType = "header") {
@@ -313,6 +332,7 @@ fun SettingsScreen(
 
         // Compact single-row top account summary card
         item(key = "settings_account", contentType = "account_card") {
+            Spacer(Modifier.height(16.dp))
             val user = state.settings.user
             val title = buildAccountDisplayTitle(state.settings.hasCookie, user)
             val subtitle = buildAccountDisplaySubtitle(state.settings.hasCookie)
@@ -387,137 +407,133 @@ fun SettingsScreen(
         }
 
         // Group 1: 播放与缓存
-        item(key = "settings_group_playback_cache", contentType = "settings_group") {
-            SettingsGroupSection(title = SettingsCopy.SECTION_PLAYBACK_CACHE) {
-                SettingSwitchRow(
-                    title = SettingsCopy.HIRES_TITLE,
-                    subtitle = SettingsCopy.HIRES_SUBTITLE,
-                    checked = state.settings.enableHiRes,
-                    onCheckedChange = onToggleHiRes,
+        settingsRow("hires", title = SettingsCopy.SECTION_PLAYBACK_CACHE) {
+            SettingSwitchRow(
+                title = SettingsCopy.HIRES_TITLE,
+                subtitle = SettingsCopy.HIRES_SUBTITLE,
+                checked = state.settings.enableHiRes,
+                onCheckedChange = onToggleHiRes,
+            )
+        }
+        settingsRow("auto_cache") {
+            SettingSwitchRow(
+                title = SettingsCopy.AUTO_CACHE_TITLE,
+                subtitle = SettingsCopy.AUTO_CACHE_SUBTITLE,
+                checked = state.settings.autoCache,
+                onCheckedChange = onToggleAutoCache,
+            )
+        }
+        if (shouldShowCacheLimitRow(state.settings.autoCache)) {
+            settingsRow("cache_limit") {
+                SettingNavigationRow(
+                    title = SettingsCopy.CACHE_LIMIT_TITLE,
+                    subtitle = SettingsCopy.CACHE_LIMIT_SUBTITLE,
+                    trailingText = MediaCacheManager.formatCacheLimitLabel(effectiveCacheLimitMb),
+                    onClick = { showCacheLimitSheet = true },
                 )
-                SettingsRowDivider()
-                SettingSwitchRow(
-                    title = "列表滑动快捷操作",
-                    subtitle = "列表项左滑/右滑快捷入库、插队与移出",
-                    checked = themePreference.listSwipeGesturesEnabled,
-                    onCheckedChange = onToggleListSwipe,
-                )
-                SettingsRowDivider()
-                SettingSwitchRow(
-                    title = SettingsCopy.AUTO_CACHE_TITLE,
-                    subtitle = SettingsCopy.AUTO_CACHE_SUBTITLE,
-                    checked = state.settings.autoCache,
-                    onCheckedChange = onToggleAutoCache,
-                )
-                AnimatedVisibility(visible = shouldShowCacheLimitRow(state.settings.autoCache)) {
-                    Column {
-                        SettingsRowDivider()
-                        SettingNavigationRow(
-                            title = SettingsCopy.CACHE_LIMIT_TITLE,
-                            subtitle = SettingsCopy.CACHE_LIMIT_SUBTITLE,
-                            trailingText = MediaCacheManager.formatCacheLimitLabel(effectiveCacheLimitMb),
-                            onClick = { showCacheLimitSheet = true },
-                        )
-                    }
-                }
-                SettingsRowDivider()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 52.dp)
-                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = SettingsCopy.CACHE_USAGE_TITLE,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = palette.textPrimary,
-                        )
-                        Text(
-                            text = formatCacheUsageSummary(
-                                cachedCount = state.cacheStats.cachedCount,
-                                cachedBytes = state.cacheStats.cachedBytes,
-                            ),
-                            style = BiliWaveTextStyles.numericLabel,
-                            color = palette.textSecondary,
-                        )
-                    }
-                    TextButton(
-                        onClick = onClearCache,
-                        modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
-                    ) {
-                        Text(SettingsCopy.CACHE_CLEAR_ACTION)
-                    }
-                }
             }
         }
-
-        // Group 2: 外观
-        item(key = "settings_group_appearance", contentType = "settings_group") {
-            SettingsGroupSection(title = SettingsCopy.SECTION_APPEARANCE) {
+        settingsRow("cache_usage", last = true) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = SettingsCopy.THEME_MODE_TITLE,
+                        text = SettingsCopy.CACHE_USAGE_TITLE,
                         style = MaterialTheme.typography.bodyLarge,
                         color = palette.textPrimary,
                     )
-                    val modes = SettingsCopy.THEME_MODE_ORDER
-                    val selectedIdx = modes.indexOf(themePreference.mode).coerceAtLeast(0)
-                    BiliWaveSegmentedControl(
-                        options = modes.map { it.labelZh },
-                        selectedIndex = selectedIdx,
-                        onSelect = { idx -> onSelectThemeMode(modes[idx]) },
+                    Text(
+                        text = formatCacheUsageSummary(
+                            cachedCount = state.cacheStats.cachedCount,
+                            cachedBytes = state.cacheStats.cachedBytes,
+                        ),
+                        style = BiliWaveTextStyles.numericLabel,
+                        color = palette.textSecondary,
                     )
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    SettingsRowDivider()
-                    SettingSwitchRow(
-                        title = SettingsCopy.DYNAMIC_COLOR_TITLE,
-                        subtitle = SettingsCopy.DYNAMIC_COLOR_SUBTITLE,
-                        checked = themePreference.dynamicColor,
-                        onCheckedChange = onToggleDynamicColor,
-                    )
+                TextButton(
+                    onClick = { showClearCache = true },
+                    enabled = hasCache,
+                    modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+                ) {
+                    Text(SettingsCopy.CACHE_CLEAR_ACTION)
                 }
             }
         }
-
-        // Group 3: 数据与关于
-        item(key = "settings_group_data_about", contentType = "settings_group") {
-            SettingsGroupSection(title = SettingsCopy.SECTION_DATA_ABOUT) {
-                SettingNavigationRow(
-                    title = SettingsCopy.BACKUP_TITLE,
-                    subtitle = SettingsCopy.BACKUP_SUBTITLE,
-                    onClick = { showBackupSheet = true },
+        settingsRow("theme", title = SettingsCopy.SECTION_APPEARANCE) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = SettingsCopy.THEME_MODE_TITLE,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = palette.textPrimary,
                 )
-                SettingsRowDivider()
-                SettingNavigationRow(
-                    title = SettingsCopy.BATTERY_PROTECTION_TITLE,
-                    subtitle = SettingsCopy.BATTERY_PROTECTION_SUBTITLE,
-                    onClick = ::openBatteryOptimizationSettings,
-                )
-                SettingsRowDivider()
-                val pendingUpdate = state.availableUpdate
-                SettingNavigationRow(
-                    title = SettingsCopy.ABOUT_TITLE,
-                    trailingText = if (pendingUpdate == null) "v${BuildConfig.VERSION_NAME}" else null,
-                    trailingBadgeText = pendingUpdate?.let {
-                        "${SettingsCopy.UPDATE_BADGE_PREFIX}${it.latestVersion.removePrefix("v")}"
-                    },
-                    onClick = { showAboutSheet = true },
+                val modes = SettingsCopy.THEME_MODE_ORDER
+                val selectedIdx = modes.indexOf(themePreference.mode).coerceAtLeast(0)
+                BiliWaveSegmentedControl(
+                    options = modes.map { it.labelZh },
+                    selectedIndex = selectedIdx,
+                    onSelect = { idx -> onSelectThemeMode(modes[idx]) },
                 )
             }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            settingsRow("dynamic_color") {
+                SettingSwitchRow(
+                    title = SettingsCopy.DYNAMIC_COLOR_TITLE,
+                    subtitle = SettingsCopy.DYNAMIC_COLOR_SUBTITLE,
+                    checked = themePreference.dynamicColor,
+                    onCheckedChange = onToggleDynamicColor,
+                )
+            }
+        }
+        settingsRow("swipe", last = true) {
+            SettingSwitchRow(
+                title = SettingsCopy.SWIPE_TITLE,
+                subtitle = SettingsCopy.SWIPE_SUBTITLE,
+                checked = themePreference.listSwipeGesturesEnabled,
+                onCheckedChange = onToggleListSwipe,
+            )
+        }
+        settingsRow("backup", title = SettingsCopy.SECTION_DATA_ABOUT) {
+            SettingNavigationRow(
+                title = SettingsCopy.BACKUP_TITLE,
+                subtitle = SettingsCopy.BACKUP_SUBTITLE,
+                onClick = { showBackupSheet = true },
+            )
+        }
+        settingsRow("battery") {
+            SettingNavigationRow(
+                title = SettingsCopy.BATTERY_PROTECTION_TITLE,
+                subtitle = SettingsCopy.BATTERY_PROTECTION_SUBTITLE,
+                onClick = ::openBatteryOptimizationSettings,
+            )
+        }
+        settingsRow("about", last = true) {
+            val pendingUpdate = state.availableUpdate
+            SettingNavigationRow(
+                title = SettingsCopy.ABOUT_TITLE,
+                trailingText = if (pendingUpdate == null) "v${BuildConfig.VERSION_NAME}" else null,
+                trailingBadgeText = pendingUpdate?.let {
+                    "${SettingsCopy.UPDATE_BADGE_PREFIX}${it.latestVersion.removePrefix("v")}"
+                },
+                onClick = { showAboutSheet = true },
+            )
         }
     }
 
@@ -816,6 +832,25 @@ fun SettingsScreen(
     }
 
     // About BiliWave & MIT Compliance ModalBottomSheet
+    if (showClearCache) {
+        BiliWaveDialog(
+            onDismissRequest = { showClearCache = false },
+            title = { Text("清理播放缓存？") },
+            text = { Text("将清理 ${formatCacheUsageSummary(state.cacheStats.cachedCount, state.cacheStats.cachedBytes)}，再次播放时需要重新下载。") },
+            confirmButton = {
+                Button(
+                    enabled = hasCache,
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
+                    onClick = {
+                        showClearCache = false
+                        onClearCache()
+                    },
+                ) { Text(SettingsCopy.CACHE_CLEAR_ACTION) }
+            },
+            dismissButton = { TextButton(onClick = { showClearCache = false }) { Text("取消") } },
+        )
+    }
+
     if (showAboutSheet) {
         val aboutSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         BiliWaveModalSheet(
@@ -845,6 +880,7 @@ fun SettingsScreen(
                     containerColor = palette.brandSoftContainer,
                     contentColor = palette.onBrandSoft,
                 )
+                ModalFeedback(state.toastNotice)
                 val sheetUpdate = state.availableUpdate
                 if (sheetUpdate != null) {
                     Surface(
@@ -983,7 +1019,7 @@ fun SettingsScreen(
                     FilledTonalButton(
                         colors = actionColors,
                         onClick = {
-                            openAssetLegalDoc("MIT License（LICENSE）", SettingsCopy.LICENSE_ASSET_NAME)
+                            legalDocDialogTitle = "MIT License（LICENSE）"
                         },
                         modifier = Modifier.weight(1f),
                     ) {
@@ -992,7 +1028,7 @@ fun SettingsScreen(
                     FilledTonalButton(
                         colors = actionColors,
                         onClick = {
-                            openAssetLegalDoc("致谢与声明（NOTICE）", SettingsCopy.NOTICE_ASSET_NAME)
+                            legalDocDialogTitle = "致谢与声明（NOTICE）"
                         },
                         modifier = Modifier.weight(1f),
                     ) {
@@ -1046,6 +1082,7 @@ fun SettingsScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    ModalFeedback(state.toastNotice)
                     if (state.isCreatingQr || qr == null) {
                         Spacer(modifier = Modifier.height(12.dp))
                         CircularProgressIndicator(color = palette.brandPrimary)
@@ -1078,7 +1115,16 @@ fun SettingsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 FilledTonalButton(
-                                    onClick = onSaveQrToGallery,
+                                    onClick = {
+                                        val permission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                        if (Build.VERSION.SDK_INT <= 28 &&
+                                            context.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                                        ) {
+                                            storagePermission.launch(permission)
+                                        } else {
+                                            onSaveQrToGallery()
+                                        }
+                                    },
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = BiliWaveSpacing.MinTouchTarget),
@@ -1184,6 +1230,7 @@ fun SettingsScreen(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    ModalFeedback(state.toastNotice)
                     Text(
                         text = "直接粘贴完整 Cookie（含 SESSDATA=...; bili_jct=...; DedeUserID=...）、单个 SESSDATA=... 或纯令牌均可自动识别。",
                         style = MaterialTheme.typography.bodySmall,
@@ -1254,9 +1301,9 @@ fun SettingsScreen(
             confirmButton = {
                 Button(
                     onClick = { onSubmitCookieLogin(cookieOrSessdata, biliJct, dedeUserId) },
-                    enabled = cookieOrSessdata.isNotBlank(),
+                    enabled = cookieOrSessdata.isNotBlank() && !state.isSubmittingCookie,
                 ) {
-                    Text("校验并加密保存")
+                    Text(if (state.isSubmittingCookie) "校验中…" else "校验并加密保存")
                 }
             },
             dismissButton = {
@@ -1269,20 +1316,27 @@ fun SettingsScreen(
 
     if (state.showExportImportDialog) {
         // BUG-01: keep potentially large library JSON out of SavedInstanceState Bundle.
-        var editableJson by remember(state.exportedLibraryJson) {
-            mutableStateOf(state.exportedLibraryJson)
-        }
+        var editableJson by remember { mutableStateOf("") }
         BiliWaveDialog(
             onDismissRequest = onCloseExportImport,
             title = { Text("脱敏 library.json（v1）") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "下方 JSON 已自动移除敏感 Cookie，可复制备份或粘贴桌面端导出的 library.json 后点击导入。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.textSecondary,
-                    )
+                    ModalFeedback(state.toastNotice)
+                    Text("导出备份", style = MaterialTheme.typography.titleSmall)
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("BiliWave Library JSON", state.exportedLibraryJson))
+                                onShowMessage("已复制脱敏备份文本")
+                            }.onFailure { onShowMessage("复制文本失败") }
+                        },
+                        enabled = state.exportedLibraryJson.isNotBlank(),
+                    ) { Text("复制脱敏 JSON") }
+                    SettingsRowDivider()
                     OutlinedTextField(
+                        label = { Text("粘贴导入") },
                         value = editableJson,
                         onValueChange = { editableJson = it },
                         minLines = 6,
@@ -1290,30 +1344,10 @@ fun SettingsScreen(
                         shape = RoundedCornerShape(BiliWaveRadius.Sm),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        TextButton(
-                            onClick = {
-                                runCatching {
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    clipboard.setPrimaryClip(ClipData.newPlainText("BiliWave Library JSON", editableJson))
-                                    onShowMessage("已复制脱敏备份文本")
-                                }.onFailure {
-                                    onShowMessage("复制文本失败")
-                                }
-                            },
-                            enabled = editableJson.isNotBlank(),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        ) {
-                            Text("复制文本")
-                        }
-                    }
                 }
             },
             confirmButton = {
-                Button(onClick = { onImportSanitizedJson(editableJson) }) {
+                Button(enabled = editableJson.isNotBlank(), onClick = { onImportSanitizedJson(editableJson) }) {
                     Text("导入此 JSON")
                 }
             },
@@ -1324,29 +1358,70 @@ fun SettingsScreen(
             },
         )
     }
+
+    state.pendingBackup?.let { backup ->
+        BiliWaveDialog(
+            onDismissRequest = onCancelBackup,
+            title = { Text("确认覆盖当前曲库？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("备份包含 ${backup.tracks} 首曲目、${backup.playlists} 个歌单。导入将覆盖当前曲库、歌单和设置，无法撤销。")
+                    Text("所有本地音频链接（local_path）都会被移除，需重新导入本地音频。")
+                    ModalFeedback(state.toastNotice)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmBackup,
+                    enabled = !state.isImportingBackup,
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
+                ) { Text(if (state.isImportingBackup) "导入中…" else "覆盖导入") }
+            },
+            dismissButton = {
+                TextButton(enabled = !state.isImportingBackup, onClick = onCancelBackup) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
-private fun SettingsGroupSection(
-    title: String,
+internal fun ModalFeedback(notice: ToastNotice?) {
+    if (notice == null) return
+    val palette = BiliWaveTheme.colors
+    Text(
+        notice.message,
+        color = if (notice.tone == NoticeTone.ERROR) palette.accentError else palette.textPrimary,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+}
+
+private fun LazyListScope.settingsRow(
+    key: String,
+    title: String? = null,
+    last: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val palette = BiliWaveTheme.colors
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelMedium,
-            color = palette.textMuted,
-            modifier = Modifier.padding(start = 6.dp),
-        )
-        SoftCardContainer(
-            modifier = Modifier.fillMaxWidth(),
-            cornerRadius = BiliWaveRadius.Md,
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                content = content,
+    item(key = "settings_$key", contentType = "settings_row") {
+        val palette = BiliWaveTheme.colors
+        val top = if (title == null) 0.dp else BiliWaveRadius.Md
+        val bottom = if (last) BiliWaveRadius.Md else 0.dp
+        if (title != null) {
+            Text(
+                title,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.textMuted,
+                modifier = Modifier.padding(start = 6.dp, top = 16.dp, bottom = 6.dp),
             )
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(top, top, bottom, bottom),
+            color = if (palette.isDark) palette.surfaceElevated else palette.surfaceBase,
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                if (title == null) SettingsRowDivider()
+                content()
+            }
         }
     }
 }

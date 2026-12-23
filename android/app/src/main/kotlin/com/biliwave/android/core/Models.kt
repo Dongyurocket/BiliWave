@@ -163,6 +163,7 @@ data class TrackPatch(
     val trimEnd: Double? = null,
     val lyricOffset: Double? = null,
     val incrementPlayCount: Boolean = false,
+    val collectionTitle: String? = null,
 )
 
 /**
@@ -431,6 +432,22 @@ fun TrackItem.toImportInput(): TrackImportInput = TrackImportInput(
     collectionId = collectionId,
     collectionTitle = collectionTitle,
 )
+
+internal class DiscoverLibraryLookup(tracks: List<TrackItem>) {
+    private val byVideo = HashMap<String, TrackItem>()
+    private val byPart = HashMap<String, TrackItem>()
+
+    init {
+        for (track in tracks) {
+            if (track.source != "bilibili" || track.isPreview || track.bvid.isBlank()) continue
+            byVideo.putIfAbsent(track.bvid, track)
+            byPart.putIfAbsent("${track.bvid}_${track.cid}", track)
+        }
+    }
+
+    operator fun get(item: DiscoverItem): TrackItem? =
+        if (item.cid == 0L) byVideo[item.bvid] else byPart[item.identityKey()]
+}
 
 /**
  * Matches a discover card against formal library tracks.

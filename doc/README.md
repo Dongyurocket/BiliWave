@@ -27,6 +27,8 @@
 
 ### 已完成归档（按需追溯，日常开发无需通读）
 
+- [2026-12-23-desktop-favorites-and-android-full-audit-plan.md](plan/2026-12-23-desktop-favorites-and-android-full-audit-plan.md) — BiliWave 全端体验升级、Android 18 项压测 + 38 项逻辑与交互深度审计、自动化测试体系与桌面端「B 站收藏夹」总计划方案（Batch M1–M6 全量合入、自动化门禁与模拟器前后复测验收全部通过）
+
 - [2026-12-23-live-ui-gesture-logic-audit-plan.md](plan/2026-12-23-live-ui-gesture-logic-audit-plan.md) — 双端实机/模拟器 UI、手势与播放逻辑深度审计及 22 项缺陷分批整改方案（Batch R1–R4 及双端实拍验收全部通过，随 `v2.6.1` 发布）
 
 - [2026-12-23-full-audit-login-discover-ui-remediation-plan.md](plan/2026-12-23-full-audit-login-discover-ui-remediation-plan.md) — 全端深度审计（84 条已核验缺陷）、安卓登录/发现页根治、安卓全端 UI 统一重塑（"BiliWave Tactile Depth"）与双端安全/稳定性/CI 分批修复规划（Batch 1–6 及双架构 `.so`/APK 已完成离线验收，随 `v2.6.0` 发布）

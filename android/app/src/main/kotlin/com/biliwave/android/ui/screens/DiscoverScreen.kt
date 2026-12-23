@@ -91,7 +91,12 @@ import com.biliwave.android.core.SearchSortOrder
 import com.biliwave.android.core.ShareUrlExtractor
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.core.UpSortOrder
-import com.biliwave.android.core.findLibraryTrackFor
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalFocusManager
+import com.biliwave.android.core.DiscoverLibraryLookup
+import com.biliwave.android.ui.BiliWaveViewModel
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import com.biliwave.android.ui.MainTab
 import com.biliwave.android.core.identityKey
 import com.biliwave.android.ui.BiliWaveUiState
 import com.biliwave.android.ui.DiscoverSubTab
@@ -130,9 +135,6 @@ private val SEARCH_QUICK_MOOD_CHIPS = listOf(
     "爵士助眠",
 )
 
-/**
- * BUG-12：判断发现条目是否正是当前播放/试听曲目。
- */
 internal fun isDiscoverItemPlaying(item: DiscoverItem, currentPlayingTrack: TrackItem?): Boolean {
     val track = currentPlayingTrack ?: return false
     if (item.bvid.isBlank() || track.bvid.isBlank() || track.bvid != item.bvid) return false
@@ -177,6 +179,7 @@ fun DiscoverScreen(
     onUpdateSearchQuery: (String) -> Unit,
     onClearSearchQuery: () -> Unit,
     onRunSearch: () -> Unit,
+    onRefreshSearch: () -> Unit = onRunSearch,
     onLoadMoreSearch: () -> Unit,
     onSelectSearchSortOrder: (SearchSortOrder) -> Unit,
     onSearchHistoryClick: (String) -> Unit,
@@ -217,11 +220,25 @@ fun DiscoverScreen(
     val palette = BiliWaveTheme.colors
     val context = LocalContext.current
 
-    var drawerItem by remember { mutableStateOf<DiscoverItem?>(null) }
-    var pickerItem by remember { mutableStateOf<DiscoverItem?>(null) }
+    val libraryLookup = remember(state.tracks) { DiscoverLibraryLookup(state.tracks) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+    var drawerKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickerKey by rememberSaveable { mutableStateOf<String?>(null) }
     var showUpManager by rememberSaveable { mutableStateOf(false) }
     var upInput by rememberSaveable { mutableStateOf("") }
     var autoCreateFavPlaylist by rememberSaveable { mutableStateOf(false) }
+    var lastAddedCount by rememberSaveable { mutableStateOf(state.priorityUpAddedCount) }
+    LaunchedEffect(state.priorityUpAddedCount) {
+        if (lastAddedCount != state.priorityUpAddedCount) {
+            upInput = ""
+            lastAddedCount = state.priorityUpAddedCount
+        }
+    }
+    val canClearSearch = state.discoverSubTab == DiscoverSubTab.SEARCH && state.searchQuery.isNotEmpty()
+    BackHandler(state.selectedTab == MainTab.DISCOVER && (state.favSelectionMode || canClearSearch)) {
+        if (state.favSelectionMode) onToggleFavSelectionMode(false) else onClearSearchQuery()
+    }
 
     val rawItems = when (state.discoverSubTab) {
         DiscoverSubTab.RECOMMEND -> state.discoverItems
@@ -232,20 +249,25 @@ fun DiscoverScreen(
     val items = remember(rawItems) {
         rawItems.distinctBy { it.identityKey() }
     }
-    val isLoading = when (state.discoverSubTab) {
+    val isRefreshing = when (state.discoverSubTab) {
         DiscoverSubTab.RECOMMEND -> state.isLoadingDiscover
         DiscoverSubTab.FAVORITES -> state.isLoadingFav
         DiscoverSubTab.SEARCH -> state.isSearching
     }
+    val loadingMore = when (state.discoverSubTab) {
+        DiscoverSubTab.RECOMMEND -> state.isLoadingMoreDiscover
+        DiscoverSubTab.FAVORITES -> state.isLoadingMoreFav
+        DiscoverSubTab.SEARCH -> state.isLoadingMoreSearch
+    }
     val pageError = when (state.discoverSubTab) {
         DiscoverSubTab.RECOMMEND -> state.discoverError
-        DiscoverSubTab.FAVORITES -> if (state.favItems.isEmpty()) state.favError else null
-        DiscoverSubTab.SEARCH -> if (state.searchResults.isEmpty()) state.searchError else null
+        DiscoverSubTab.FAVORITES -> state.favError
+        DiscoverSubTab.SEARCH -> state.searchError
     }
     val loadMoreError = when (state.discoverSubTab) {
         DiscoverSubTab.RECOMMEND -> state.discoverLoadMoreError
-        DiscoverSubTab.FAVORITES -> if (state.favItems.isNotEmpty()) state.favError else null
-        DiscoverSubTab.SEARCH -> if (state.searchResults.isNotEmpty()) state.searchError else null
+        DiscoverSubTab.FAVORITES -> state.favLoadMoreError
+        DiscoverSubTab.SEARCH -> state.searchLoadMoreError
     }
     val hasMore = when (state.discoverSubTab) {
         DiscoverSubTab.RECOMMEND -> state.hasMoreDiscover
@@ -260,31 +282,9 @@ fun DiscoverScreen(
     val onReloadFirstPage: () -> Unit = when (state.discoverSubTab) {
         DiscoverSubTab.RECOMMEND -> onRefreshDiscover
         DiscoverSubTab.FAVORITES -> onRefreshFavorites
-        DiscoverSubTab.SEARCH -> {
-            { if (state.searchQuery.isNotBlank()) onRunSearch() }
-        }
+        DiscoverSubTab.SEARCH -> onRefreshSearch
     }
-    val sourceLabel = when (state.discoverSubTab) {
-        DiscoverSubTab.RECOMMEND -> {
-            val mode = state.discoverMode
-            val upName = if (mode == DiscoverRecommendMode.UPS) {
-                state.settings.priorityUps
-                    .firstOrNull { it.mid.toString() == state.selectedUpMid }
-                    ?.name
-            } else {
-                null
-            }
-            if (upName != null) "发现 · ${mode.labelZh} · $upName" else "发现 · ${mode.labelZh}"
-        }
-        DiscoverSubTab.FAVORITES -> {
-            val folder = state.favFolders
-                .firstOrNull { it.id == state.selectedFavFolderId }
-                ?.title
-                ?.takeIf { it.isNotBlank() }
-            "收藏夹：${folder ?: "收藏夹"}"
-        }
-        DiscoverSubTab.SEARCH -> "搜索：${state.searchQuery.trim()}"
-    }
+    val sourceLabel = BiliWaveViewModel.resolveDiscoverSourceLabel(state)
 
     val activeListState = when (state.discoverSubTab) {
         DiscoverSubTab.RECOMMEND -> recommendListState
@@ -306,7 +306,7 @@ fun DiscoverScreen(
     LaunchedEffect(state.selectedFavFolderId) {
         if (favoritesListState.layoutInfo.totalItemsCount > 0) favoritesListState.scrollToItem(0)
     }
-    LaunchedEffect(state.searchSortOrder) {
+    LaunchedEffect(state.committedSearchQuery, state.searchSortOrder) {
         if (searchListState.layoutInfo.totalItemsCount > 0) searchListState.scrollToItem(0)
     }
 
@@ -321,7 +321,8 @@ fun DiscoverScreen(
     LaunchedEffect(
         shouldLoadMore,
         items.size,
-        isLoading,
+        isRefreshing,
+        loadingMore,
         hasMore,
         pageError,
         loadMoreError,
@@ -331,7 +332,8 @@ fun DiscoverScreen(
         if (
             shouldLoadMore &&
             items.isNotEmpty() &&
-            !isLoading &&
+            !isRefreshing &&
+            !loadingMore &&
             hasMore &&
             pageError == null &&
             loadMoreError == null
@@ -348,22 +350,30 @@ fun DiscoverScreen(
         Spacer(modifier = Modifier.height(12.dp))
 
         if (favBatchBarVisible) {
-            val selectableFavItems = items.filter { state.tracks.findLibraryTrackFor(it) == null }
+            val selectableFavItems = remember(items, libraryLookup) { items.filter { libraryLookup[it] == null } }
             val allPageSelected = selectableFavItems.isNotEmpty() &&
                 selectableFavItems.all { it.identityKey() in state.favSelectedKeys }
-            BiliWaveMultiSelectTopBar(
-                selectedCount = state.favSelectedKeys.size,
-                allSelected = allPageSelected,
-                onToggleSelectAll = {
-                    if (allPageSelected) {
-                        // AU-16: Direct single-shot clearFavSelection instead of N-loop toggles.
-                        onClearFavSelection()
-                    } else {
-                        onSelectAllFavItemsOnPage()
-                    }
-                },
-                onDone = { onToggleFavSelectionMode(false) },
-            )
+            if (selectableFavItems.isEmpty()) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("没有可选曲目", Modifier.weight(1f))
+                    TextButton(enabled = false, onClick = {}) { Text("全选") }
+                    TextButton(onClick = { onToggleFavSelectionMode(false) }) { Text("完成") }
+                }
+            } else {
+                BiliWaveMultiSelectTopBar(
+                    selectedCount = state.favSelectedKeys.size,
+                    allSelected = allPageSelected,
+                    onToggleSelectAll = {
+                        if (allPageSelected) {
+                            // AU-16: Direct single-shot clearFavSelection instead of N-loop toggles.
+                            onClearFavSelection()
+                        } else {
+                            onSelectAllFavItemsOnPage()
+                        }
+                    },
+                    onDone = { onToggleFavSelectionMode(false) },
+                )
+            }
         } else {
             BiliWaveTopBar(title = "发现")
         }
@@ -387,10 +397,14 @@ fun DiscoverScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
 
-                if (state.searchQuery.isBlank()) {
+                if (!state.hasSearched && !state.isSearching) {
                     SearchBlankDiscoveryPanel(
                         history = state.searchHistory,
-                        onSelectTerm = onSearchHistoryClick,
+                        onSelectTerm = { term ->
+                            keyboard?.hide()
+                            focus.clearFocus()
+                            onSearchHistoryClick(term)
+                        },
                         onRemoveHistory = onRemoveSearchHistory,
                         onClearHistory = onClearSearchHistory,
                         modifier = Modifier
@@ -401,7 +415,9 @@ fun DiscoverScreen(
                     DiscoverFeedList(
                         state = state,
                         items = items,
-                        isLoading = isLoading,
+                        isRefreshing = isRefreshing,
+                        libraryLookup = libraryLookup,
+                        loadingMore = loadingMore,
                         pageError = pageError,
                         loadMoreError = loadMoreError,
                         hasMore = hasMore,
@@ -412,7 +428,7 @@ fun DiscoverScreen(
                         onPlayItem = onPlayDiscoverItem,
                         onPlayAll = onPlayDiscoverAll,
                         onAddItem = onAddDiscoverItem,
-                        onOpenDrawer = { drawerItem = it },
+                        onOpenDrawer = { drawerKey = it.identityKey() },
                         onSelectRecommendMode = onSelectDiscoverMode,
                         onSelectUpFilter = onSelectUpFilter,
                         onSelectUpSortOrder = onSelectUpSortOrder,
@@ -426,10 +442,9 @@ fun DiscoverScreen(
                         onLoadMore = onLoadMore,
                         onPlayNext = onPlayNextDiscoverItem,
                         onSwipeEndToStart = { item, inLibrary ->
-                            if (inLibrary) pickerItem = item else onAddDiscoverItem(item)
+                            if (inLibrary) pickerKey = item.identityKey() else onAddDiscoverItem(item)
                         },
                         onGoToSettingsLogin = onGoToSettingsLogin,
-                        onRunSearch = onRunSearch,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -439,7 +454,9 @@ fun DiscoverScreen(
                 DiscoverFeedList(
                     state = state,
                     items = items,
-                    isLoading = isLoading,
+                    isRefreshing = isRefreshing,
+                    libraryLookup = libraryLookup,
+                    loadingMore = loadingMore,
                     pageError = pageError,
                     loadMoreError = loadMoreError,
                     hasMore = hasMore,
@@ -450,7 +467,7 @@ fun DiscoverScreen(
                     onPlayItem = onPlayDiscoverItem,
                     onPlayAll = onPlayDiscoverAll,
                     onAddItem = onAddDiscoverItem,
-                    onOpenDrawer = { drawerItem = it },
+                    onOpenDrawer = { drawerKey = it.identityKey() },
                     onSelectRecommendMode = onSelectDiscoverMode,
                     onSelectUpFilter = onSelectUpFilter,
                     onSelectUpSortOrder = onSelectUpSortOrder,
@@ -464,10 +481,9 @@ fun DiscoverScreen(
                     onLoadMore = onLoadMore,
                     onPlayNext = onPlayNextDiscoverItem,
                     onSwipeEndToStart = { item, inLibrary ->
-                        if (inLibrary) pickerItem = item else onAddDiscoverItem(item)
+                        if (inLibrary) pickerKey = item.identityKey() else onAddDiscoverItem(item)
                     },
                     onGoToSettingsLogin = onGoToSettingsLogin,
-                    onRunSearch = onRunSearch,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -496,10 +512,10 @@ fun DiscoverScreen(
                     Spacer(modifier = Modifier.weight(1f))
                     Button(
                         onClick = { onImportSelectedFavItems(autoCreateFavPlaylist) },
-                        enabled = state.favSelectedKeys.isNotEmpty() && !state.isLoadingFav,
+                        enabled = state.favSelectedKeys.isNotEmpty() && !state.isLoadingFav && !state.isImportingFavBatch,
                         modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
                     ) {
-                        Text("导入选中 (${state.favSelectedKeys.size})")
+                        Text(if (state.isImportingFavBatch) "导入中…" else "导入选中 (${state.favSelectedKeys.size})")
                     }
                 }
             }
@@ -507,14 +523,14 @@ fun DiscoverScreen(
         }
     }
 
-    val drawer = drawerItem
+    val drawer = drawerKey?.let { key -> items.firstOrNull { it.identityKey() == key } }
     if (drawer != null) {
-        val existing = state.tracks.findLibraryTrackFor(drawer)
+        val existing = libraryLookup[drawer]
         val inLibrary = existing != null
         val drawerPlaying = isDiscoverItemPlaying(drawer, currentPlayingTrack)
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         BiliWaveModalSheet(
-            onDismissRequest = { drawerItem = null },
+            onDismissRequest = { drawerKey = null },
             sheetState = sheetState,
         ) {
             Column(
@@ -579,7 +595,7 @@ fun DiscoverScreen(
                         modifier = Modifier.weight(1f),
                     ) {
                         onPlayDiscoverItem(drawer, items, sourceLabel)
-                        drawerItem = null
+                        drawerKey = null
                     }
                     DrawerQuickActionTile(
                         label = "下一首",
@@ -588,7 +604,7 @@ fun DiscoverScreen(
                         modifier = Modifier.weight(1f),
                     ) {
                         onPlayNextDiscoverItem(drawer)
-                        drawerItem = null
+                        drawerKey = null
                     }
                     DrawerQuickActionTile(
                         label = if (inLibrary) "已在曲库" else "加入曲库",
@@ -597,7 +613,7 @@ fun DiscoverScreen(
                         modifier = Modifier.weight(1f),
                     ) {
                         onAddDiscoverItem(drawer)
-                        drawerItem = null
+                        drawerKey = null
                     }
                     DrawerQuickActionTile(
                         label = if (existing?.favorite == true) "已收藏" else "收藏",
@@ -610,7 +626,7 @@ fun DiscoverScreen(
                         modifier = Modifier.weight(1f),
                     ) {
                         onToggleDiscoverFavorite(drawer)
-                        drawerItem = null
+                        drawerKey = null
                     }
                 }
 
@@ -625,15 +641,15 @@ fun DiscoverScreen(
                     tint = palette.accentInfo,
                 ) {
                     onAppendDiscoverItemToQueue(drawer)
-                    drawerItem = null
+                    drawerKey = null
                 }
                 DrawerSheetActionRow(
                     label = "加入歌单…",
                     icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
                     tint = palette.accentInfo,
                 ) {
-                    pickerItem = drawer
-                    drawerItem = null
+                    pickerKey = drawer.identityKey()
+                    drawerKey = null
                 }
                 DrawerSheetActionRow(
                     label = "解析分 P 选集",
@@ -643,7 +659,7 @@ fun DiscoverScreen(
                     onResolveDiscoverSelection(
                         drawer.sourceUrl.ifBlank { "https://www.bilibili.com/video/${drawer.bvid}" },
                     )
-                    drawerItem = null
+                    drawerKey = null
                 }
                 DrawerSheetActionRow(
                     label = "浏览器打开原视频",
@@ -654,25 +670,25 @@ fun DiscoverScreen(
                         context,
                         drawer.sourceUrl.ifBlank { "https://www.bilibili.com/video/${drawer.bvid}" },
                     )
-                    drawerItem = null
+                    drawerKey = null
                 }
             }
         }
     }
 
-    pickerItem?.let { item ->
+    pickerKey?.let { key -> items.firstOrNull { it.identityKey() == key } }?.let { item ->
         AddToPlaylistDialog(
             trackTitle = item.title,
             playlists = state.playlists,
-            existingTrackId = state.tracks.findLibraryTrackFor(item)?.id,
-            onDismiss = { pickerItem = null },
+            existingTrackId = libraryLookup[item]?.id,
+            onDismiss = { pickerKey = null },
             onSelectPlaylist = { playlist ->
                 onAddDiscoverItemToPlaylist(item, playlist)
-                pickerItem = null
+                pickerKey = null
             },
             onCreateAndAdd = { name ->
                 onCreatePlaylistAndAddDiscoverItem(item, name)
-                pickerItem = null
+                pickerKey = null
             },
         )
     }
@@ -696,12 +712,14 @@ fun DiscoverScreen(
                     style = MaterialTheme.typography.titleLarge,
                     color = palette.textPrimary,
                 )
+                ModalFeedback(state.toastNotice)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedTextField(
+                        enabled = !state.isAddingPriorityUp,
                         value = upInput,
                         onValueChange = { upInput = it },
                         label = { Text("粘贴空间链接或数字 UID") },
@@ -714,13 +732,12 @@ fun DiscoverScreen(
                             val clean = upInput.trim()
                             if (clean.isNotEmpty()) {
                                 onAddPriorityUp(clean)
-                                upInput = ""
                             }
                         },
-                        enabled = upInput.isNotBlank(),
+                        enabled = upInput.isNotBlank() && !state.isAddingPriorityUp,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text("添加")
+                        Text(if (state.isAddingPriorityUp) "添加中…" else "添加")
                     }
                 }
                 LazyColumn(
@@ -980,7 +997,9 @@ private fun FeaturedRailGestures(content: @Composable () -> Unit) {
 private fun DiscoverFeedList(
     state: BiliWaveUiState,
     items: List<DiscoverItem>,
-    isLoading: Boolean,
+    isRefreshing: Boolean,
+    loadingMore: Boolean,
+    libraryLookup: DiscoverLibraryLookup,
     pageError: String?,
     loadMoreError: String?,
     hasMore: Boolean,
@@ -1006,7 +1025,6 @@ private fun DiscoverFeedList(
     onPlayNext: (DiscoverItem) -> Unit,
     onSwipeEndToStart: (DiscoverItem, Boolean) -> Unit,
     onGoToSettingsLogin: () -> Unit,
-    onRunSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
@@ -1022,10 +1040,9 @@ private fun DiscoverFeedList(
         if (showFeaturedRail) items.drop(featuredItems.size) else items
     }
 
-    // LD-11: isRefreshing = isLoading (never gate on items.isNotEmpty() so empty/error pull-to-refresh works!).
     PullToRefreshBox(
-        isRefreshing = isLoading,
-        onRefresh = if (subTab == DiscoverSubTab.RECOMMEND) onNextBatch else onRefresh,
+        isRefreshing = isRefreshing,
+        onRefresh = if (subTab == DiscoverSubTab.RECOMMEND && items.isNotEmpty() && pageError == null) onNextBatch else onRefresh,
         modifier = modifier.fillMaxSize(),
     ) {
         LazyColumn(
@@ -1038,7 +1055,7 @@ private fun DiscoverFeedList(
                 item(key = "recommend_channel_bar", contentType = "recommend_header") {
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         DiscoverRecommendMode.entries.forEach { mode ->
@@ -1107,7 +1124,7 @@ private fun DiscoverFeedList(
                 if (!showFeaturedRail) {
                     item(key = "recommend_actions", contentType = "recommend_header") {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            RecommendActions(items, sourceLabel, isLoading, onPlayAll, onNextBatch)
+                            RecommendActions(items, sourceLabel, isRefreshing, onPlayAll, onNextBatch)
                         }
                     }
                 }
@@ -1226,7 +1243,7 @@ private fun DiscoverFeedList(
                     }
                 }
 
-                items.isEmpty() && isLoading -> {
+                items.isEmpty() && isRefreshing -> {
                     item(key = "skeleton_state_${subTab.name}", contentType = "skeleton") {
                         DiscoverSkeletonList(showFeaturedRail = subTab == DiscoverSubTab.RECOMMEND)
                     }
@@ -1257,13 +1274,13 @@ private fun DiscoverFeedList(
                                 } else {
                                     "输入歌曲名、歌手、UP 主或 BV 号，按键盘搜索键开始查找。"
                                 },
-                                actionLabel = if (state.hasSearched && state.searchQuery.isNotBlank()) {
+                                actionLabel = if (state.hasSearched && state.committedSearchQuery.isNotBlank()) {
                                     "重试搜索"
                                 } else {
                                     null
                                 },
-                                onAction = if (state.hasSearched && state.searchQuery.isNotBlank()) {
-                                    onRunSearch
+                                onAction = if (state.hasSearched && state.committedSearchQuery.isNotBlank()) {
+                                    onRefresh
                                 } else {
                                     null
                                 },
@@ -1302,7 +1319,7 @@ private fun DiscoverFeedList(
                                         style = MaterialTheme.typography.titleMedium,
                                         color = palette.textPrimary,
                                     )
-                                    RecommendActions(items, sourceLabel, isLoading, onPlayAll, onNextBatch)
+                                    RecommendActions(items, sourceLabel, isRefreshing, onPlayAll, onNextBatch)
                                 }
                                 FeaturedRailGestures {
                                     LazyRow(
@@ -1313,7 +1330,9 @@ private fun DiscoverFeedList(
                                             key = { "featured_${it.bvid}_${it.cid}" },
                                         ) { item ->
                                             BiliWaveFeaturedMediaCard(
-                                                inLibrary = state.tracks.findLibraryTrackFor(item) != null,
+                                                inLibrary = libraryLookup[item] != null,
+                                                isImporting = item.identityKey() in state.importingDiscoverKeys,
+                                                onMore = { onOpenDrawer(item) },
                                                 onAdd = { onAddItem(item) },
                                                 title = item.title,
                                                 subtitle = formatDiscoverRowMeta(item).ifBlank { item.artist },
@@ -1345,7 +1364,7 @@ private fun DiscoverFeedList(
                         key = { item -> "${subTab.name}_${item.bvid}_${item.cid}" },
                         contentType = { "discover_item" },
                     ) { item ->
-                        val inLibrary = state.tracks.findLibraryTrackFor(item) != null
+                        val inLibrary = libraryLookup[item] != null
                         val isPlaying = isDiscoverItemPlaying(item, currentPlayingTrack)
                         val isImporting = item.identityKey() in state.importingDiscoverKeys
                         val durationLabel = item.duration.takeIf { it > 0L }?.let { formatMs(it * 1000L) }
@@ -1418,7 +1437,7 @@ private fun DiscoverFeedList(
                         contentAlignment = Alignment.Center,
                     ) {
                         when {
-                            isLoading -> CircularProgressIndicator(
+                            loadingMore -> CircularProgressIndicator(
                                 strokeWidth = 2.dp,
                                 color = palette.accentInfo,
                                 modifier = Modifier.size(24.dp),

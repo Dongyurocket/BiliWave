@@ -869,6 +869,7 @@ class UniffiCoreGateway internal constructor(
                 patch.title?.let { put("title", it) }
                 patch.artist?.let { put("artist", it) }
                 patch.album?.let { put("album", it) }
+            patch.collectionTitle?.let { put("collectionTitle", it) }
                 patch.favorite?.let { put("favorite", it) }
                 patch.trimStart?.let { put("trimStart", it) }
                 patch.trimEnd?.let { put("trimEnd", it) }

@@ -115,6 +115,9 @@ import com.biliwave.android.core.LibraryFilterTab
 import com.biliwave.android.core.ResolvedBiliCandidate
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.playback.PlaybackProgressState
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.ButtonDefaults
+import com.biliwave.android.ui.MainTab
 import com.biliwave.android.ui.BiliWaveUiState
 import com.biliwave.android.ui.BiliWaveViewModel
 import com.biliwave.android.ui.LibrarySortOrder
@@ -183,7 +186,7 @@ fun LibraryScreen(
     onImportLocalAudioUris: (List<Uri>) -> Unit,
     onOpenImportDialog: () -> Unit,
     onAppendTracksToQueue: (List<TrackItem>) -> Unit = {},
-    onFavoriteTracks: (List<TrackItem>) -> Unit = {},
+    onFavoriteTracks: (List<TrackItem>, Boolean) -> Unit = { _, _ -> },
     onDeleteTracks: (List<TrackItem>) -> Unit = {},
     onAddTracksToPlaylist: (String, List<String>) -> Unit = { _, _ -> },
     onCreatePlaylistAndAddTracks: (String, List<String>) -> Unit = { _, _ -> },
@@ -218,7 +221,7 @@ fun LibraryScreen(
         }
     }
 
-    val displayEntries = remember(
+    val filteredEntries = remember(
         state.tracks,
         effectiveFilterTab,
         state.librarySearchQuery,
@@ -236,6 +239,41 @@ fun LibraryScreen(
         )
     }
 
+    var manuallyCollapsedSearchKeys by rememberSaveable(state.librarySearchQuery) {
+        mutableStateOf(emptyList<String>())
+    }
+    var showAllMatchedCollectionKeys by rememberSaveable(state.librarySearchQuery) {
+        mutableStateOf(emptyList<String>())
+    }
+    val members = remember(state.tracks) {
+        state.tracks.groupBy { LibraryCollectionGrouper.groupKeyForTrack(it) }
+    }
+    val chapterNumbers = remember(members) {
+        buildMap {
+            for ((key, tracks) in members) {
+                if (key != null && LibraryCollectionGrouper.kindForGroupKey(key) == LibraryCollectionKind.CHAPTERS) {
+                    putAll(canonicalChapterNumbers(tracks))
+                }
+            }
+        }
+    }
+    fun progressFor(key: String): CollectionProgress? {
+        val progress = state.collectionProgressMap[key] ?: return null
+        return chapterNumbers[progress.lastTrackId]?.let { progress.copy(lastPage = it) } ?: progress
+    }
+    val displayEntries = remember(filteredEntries, members, showAllMatchedCollectionKeys, state.reversedCollectionKeys) {
+        filteredEntries.map { entry ->
+            if (entry !is LibraryDisplayEntry.Collection || entry.collection.key !in showAllMatchedCollectionKeys) {
+                entry
+            } else {
+                val col = entry.collection
+                val full = LibraryCollectionGrouper.sortCollectionTracks(
+                    members[col.key] ?: col.tracks, col.kind, reversed = col.key in state.reversedCollectionKeys,
+                )
+                LibraryDisplayEntry.Collection(col.copy(tracks = full, showingMatchedOnly = false))
+            }
+        }
+    }
     val visibleTracks = remember(displayEntries) {
         displayEntries.flatMap { entry ->
             when (entry) {
@@ -256,8 +294,6 @@ fun LibraryScreen(
 
     // Single-open accordion state (`DEC-2`); search auto-expansion overrides cleanly.
     var expandedCollectionKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var manuallyCollapsedSearchKeys by remember { mutableStateOf(setOf<String>()) }
-    var showAllMatchedCollectionKeys by remember { mutableStateOf(setOf<String>()) }
     var partSearchActiveForKey by rememberSaveable { mutableStateOf<String?>(null) }
     var partSearchQuery by rememberSaveable { mutableStateOf("") }
 
@@ -287,14 +323,32 @@ fun LibraryScreen(
     val exitMultiSelect: () -> Unit = {
         multiSelectMode = false
         selectedTrackIdList = emptyList()
+        showBatchPlaylistPicker = false
+        showBatchDeleteConfirm = false
     }
 
+    LaunchedEffect(state.selectedTab) {
+        if (state.selectedTab != MainTab.LIBRARY) exitMultiSelect()
+    }
+    BackHandler(
+        state.selectedTab == MainTab.LIBRARY &&
+            (multiSelectMode || partSearchActiveForKey != null || searchBarExpanded || state.librarySearchQuery.isNotEmpty()),
+    ) {
+        when {
+            multiSelectMode -> exitMultiSelect()
+            partSearchActiveForKey != null -> {
+                partSearchActiveForKey = null
+                partSearchQuery = ""
+            }
+            else -> {
+                onUpdateLibrarySearch("")
+                searchBarExpanded = false
+            }
+        }
+    }
     LaunchedEffect(state.librarySearchQuery) {
-        manuallyCollapsedSearchKeys = emptySet()
         if (state.librarySearchQuery.isNotBlank()) {
             searchBarExpanded = true
-        } else {
-            showAllMatchedCollectionKeys = emptySet()
         }
     }
     LaunchedEffect(pendingExpandCollectionKey) {
@@ -305,10 +359,14 @@ fun LibraryScreen(
             onConsumePendingExpandCollectionKey()
         }
     }
-    LaunchedEffect(state.tracks) {
-        val validIds = state.tracks.mapTo(HashSet()) { it.id }
+    LaunchedEffect(visibleTracks) {
+        val validIds = visibleTracks.mapTo(HashSet()) { it.id }
         if (selectedTrackIdList.any { it !in validIds }) {
             selectedTrackIdList = selectedTrackIdList.filter { it in validIds }
+            if (selectedTrackIdList.isEmpty()) {
+                showBatchDeleteConfirm = false
+                showBatchPlaylistPicker = false
+            }
         }
     }
     LaunchedEffect(multiSelectMode) { onSelectionModeChanged(multiSelectMode) }
@@ -350,7 +408,7 @@ fun LibraryScreen(
 
         if (multiSelectMode) {
             BiliWaveMultiSelectTopBar(
-                selectedCount = selectedTrackIds.size,
+                selectedCount = selectedTracks.size,
                 allSelected = allVisibleSelected,
                 onToggleSelectAll = {
                     selectedTrackIdList = if (allVisibleSelected) {
@@ -578,11 +636,10 @@ fun LibraryScreen(
                                 cursor += 1
                                 val effectiveParts = resolveVisiblePartsForCollection(
                                     collection = col,
-                                    allTracks = state.tracks,
-                                    forceShowAll = col.key in showAllMatchedCollectionKeys,
-                                    reversed = col.key in state.reversedCollectionKeys,
+                                    chapterNumbers = chapterNumbers,
                                     partQuery = if (partSearchActiveForKey == col.key) partSearchQuery else "",
                                 )
+                                if (effectiveParts.isEmpty()) cursor += 1
                                 effectiveParts.forEach { part ->
                                     map["${col.key}::${part.id}"] = cursor
                                     cursor += 1
@@ -715,7 +772,7 @@ fun LibraryScreen(
 
                             is LibraryDisplayEntry.Collection -> {
                                 val col = entry.collection
-                                val progress = state.collectionProgressMap[col.key]
+                                val progress = progressFor(col.key)
                                 val isReversed = col.key in state.reversedCollectionKeys
                                 val isExpanded = (col.autoExpandedBySearch &&
                                     col.key !in manuallyCollapsedSearchKeys) ||
@@ -788,9 +845,7 @@ fun LibraryScreen(
                                     val activePartQuery = if (partSearchActiveForKey == col.key) partSearchQuery else ""
                                     val visibleParts = resolveVisiblePartsForCollection(
                                         collection = col,
-                                        allTracks = state.tracks,
-                                        forceShowAll = forceShowAll,
-                                        reversed = isReversed,
+                                        chapterNumbers = chapterNumbers,
                                         partQuery = activePartQuery,
                                     )
                                     val locateTargetId = currentTrackId?.takeIf { id ->
@@ -806,6 +861,7 @@ fun LibraryScreen(
                                         CollectionExpandedControls(
                                             collection = col,
                                             progress = progress,
+                                            chapterNumbers = chapterNumbers,
                                             isReversed = isReversed,
                                             showPartSearchToggle = col.totalCountInLibrary >= 15 || col.tracks.size >= 15,
                                             partSearchActive = partSearchActiveForKey == col.key,
@@ -841,11 +897,16 @@ fun LibraryScreen(
                                         )
                                     }
 
+                                    if (visibleParts.isEmpty()) {
+                                        item(key = "empty_parts_${col.key}", contentType = "empty_parts") {
+                                            Text("未找到匹配分 P", Modifier.padding(16.dp), color = palette.textSecondary)
+                                        }
+                                    }
                                     itemsIndexed(
                                         items = visibleParts,
                                         key = { _, part -> "col_part_${col.key}_${part.id}" },
                                         contentType = { _, _ -> "collection_part" },
-                                    ) { idx, part ->
+                                    ) { _, part ->
                                         val isCached = BiliWaveViewModel.isTrackCachedForUi(part, state.cachedTrackKeys)
                                         val partProgressFraction = if (
                                             progress != null &&
@@ -869,7 +930,7 @@ fun LibraryScreen(
                                         ) {
                                             CollectionPartRow(
                                                 part = part,
-                                                displayIndex = idx + 1,
+                                                displayIndex = chapterNumbers[part.id] ?: part.page,
                                                 kind = col.kind,
                                                 isPlayingCurrent = part.id == currentTrackId,
                                                 isCached = isCached,
@@ -886,7 +947,7 @@ fun LibraryScreen(
                                                 },
                                                 onPlay = {
                                                     onPlayCollection(
-                                                        col.copy(tracks = visibleParts),
+                                                        col,
                                                         false,
                                                         part,
                                                     )
@@ -905,7 +966,7 @@ fun LibraryScreen(
         }
 
         if (multiSelectMode) {
-            val batchEnabled = selectedTrackIds.isNotEmpty()
+            val batchEnabled = selectedTracks.isNotEmpty()
             Spacer(modifier = Modifier.height(6.dp))
             BiliWaveBatchBar(
                 actions = listOf(
@@ -925,11 +986,11 @@ fun LibraryScreen(
                         },
                     ),
                     BiliWaveBatchAction(
-                        label = "收藏",
+                        label = if (effectiveFilterTab == LibraryFilterTab.FAVORITES) "取消收藏" else "收藏",
                         icon = Icons.Rounded.FavoriteBorder,
                         enabled = batchEnabled,
                         onClick = {
-                            onFavoriteTracks(selectedTracks)
+                            onFavoriteTracks(selectedTracks, effectiveFilterTab != LibraryFilterTab.FAVORITES)
                             exitMultiSelect()
                         },
                     ),
@@ -1008,12 +1069,13 @@ fun LibraryScreen(
             title = { Text("删除整个合集？") },
             text = {
                 Text(
-                    text = "将从曲库及所有歌单中移除「${targetCol.title}」的全部 ${targetCol.totalCountInLibrary} 个分 P，并清理关联缓存。",
+                    text = "将从曲库及所有歌单中移除「${targetCol.title}」的全部 ${targetCol.totalCountInLibrary} ${targetCol.countUnit()}，并清理关联缓存。",
                     color = palette.textSecondary,
                 )
             },
             confirmButton = {
                 Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
                     onClick = {
                         onDeleteCollection(targetCol)
                         if (expandedCollectionKey == targetCol.key) expandedCollectionKey = null
@@ -1043,6 +1105,7 @@ fun LibraryScreen(
             },
             confirmButton = {
                 Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
                     onClick = {
                         onDeleteTrack(pending)
                         trackPendingDeleteId = null
@@ -1061,7 +1124,7 @@ fun LibraryScreen(
 
     if (showBatchPlaylistPicker) {
         AddToPlaylistDialog(
-            trackTitle = "已选 ${selectedTrackIds.size} 首曲目",
+            trackTitle = "已选 ${selectedTracks.size} 首曲目",
             playlists = state.playlists,
             onDismiss = { showBatchPlaylistPicker = false },
             onSelectPlaylist = { playlist ->
@@ -1080,7 +1143,7 @@ fun LibraryScreen(
     if (showBatchDeleteConfirm) {
         BiliWaveDialog(
             onDismissRequest = { showBatchDeleteConfirm = false },
-            title = { Text("确认删除 ${selectedTrackIds.size} 首曲目？") },
+            title = { Text("确认删除 ${selectedTracks.size} 首曲目？") },
             text = {
                 Text(
                     text = "将从曲库及所有歌单中移除所选曲目，并清理其关联缓存。",
@@ -1089,6 +1152,7 @@ fun LibraryScreen(
             },
             confirmButton = {
                 Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
                     onClick = {
                         val targets = selectedTracks
                         showBatchDeleteConfirm = false
@@ -1134,7 +1198,7 @@ fun LibraryScreen(
     // Collection actions bottom sheet
     drawerCollectionKey?.let { collectionByKey[it] }?.let { targetCol ->
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val colProgress = state.collectionProgressMap[targetCol.key]
+        val colProgress = progressFor(targetCol.key)
         val colReversed = targetCol.key in state.reversedCollectionKeys
         BiliWaveModalSheet(
             onDismissRequest = { drawerCollectionKey = null },
@@ -1181,7 +1245,7 @@ fun LibraryScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     DrawerQuickActionTile(
-                        label = if (colProgress != null && !colProgress.completed) "继续播放" else "顺序播放",
+                        label = if (colProgress != null && !colProgress.completed) "继续播放" else if (colReversed) "倒序播放" else "顺序播放",
                         icon = Icons.Rounded.PlayArrow,
                         tint = palette.brandPrimary,
                         modifier = Modifier.weight(1f),
@@ -1264,7 +1328,7 @@ fun LibraryScreen(
                     color = palette.borderSubtle,
                 )
                 DrawerSheetActionRow(
-                    label = "删除整个合集（${targetCol.totalCountInLibrary} 集）",
+                    label = "删除整个合集（${targetCol.totalCountInLibrary} ${targetCol.countUnit()}）",
                     icon = Icons.Rounded.DeleteOutline,
                     tint = palette.accentError,
                     labelColor = palette.accentError,
@@ -1456,31 +1520,29 @@ fun LibraryScreen(
     }
 }
 
-private fun resolveVisiblePartsForCollection(
+private fun LibraryCollectionItem.countUnit() = when (kind) {
+    LibraryCollectionKind.CHAPTERS -> "章"
+    LibraryCollectionKind.CUSTOM -> "首"
+    LibraryCollectionKind.MULTI_PART -> "个分 P"
+}
+
+internal fun canonicalChapterNumbers(tracks: List<TrackItem>): Map<String, Int> =
+    LibraryCollectionGrouper.sortCollectionTracks(tracks, LibraryCollectionKind.CHAPTERS, reversed = false)
+        .mapIndexed { index, track -> track.id to index + 1 }.toMap()
+
+internal fun resolveVisiblePartsForCollection(
     collection: LibraryCollectionItem,
-    allTracks: List<TrackItem>,
-    forceShowAll: Boolean,
-    reversed: Boolean,
+    chapterNumbers: Map<String, Int>,
     partQuery: String,
 ): List<TrackItem> {
-    val base = if (forceShowAll && collection.showingMatchedOnly) {
-        val fullMembers = allTracks.filter {
-            LibraryCollectionGrouper.groupKeyForTrack(it) == collection.key
-        }
-        LibraryCollectionGrouper.sortCollectionTracks(
-            if (fullMembers.isNotEmpty()) fullMembers else collection.tracks,
-            collection.kind,
-            reversed = reversed,
-        )
-    } else {
-        collection.tracks
-    }
+    val base = collection.tracks
     val q = partQuery.trim()
     if (q.isEmpty()) return base
     return base.filter { part ->
+        val number = chapterNumbers[part.id] ?: part.page
         part.title.contains(q, ignoreCase = true) ||
-            "p${part.page}".contains(q, ignoreCase = true) ||
-            part.page.toString() == q
+            "p$number".contains(q, ignoreCase = true) ||
+            number.toString() == q
     }
 }
 
@@ -1506,7 +1568,7 @@ private fun buildCollectionSubtitle(
     if (collection.tracks.size < collection.totalCountInLibrary) {
         append("已筛选 ${collection.tracks.size} / ")
     }
-    append("共 ${collection.totalCountInLibrary} 集")
+    append("共 ${collection.totalCountInLibrary} ${collection.countUnit()}")
     if (collection.artist.isNotBlank()) append(" · ${collection.artist}")
     if (resume == null) {
         val duration = formatCollectionDuration(collection.totalDurationSec)
@@ -1623,7 +1685,7 @@ private fun CollectionHeaderCard(
                     text = buildCollectionSubtitle(collection, progress),
                     style = MaterialTheme.typography.bodySmall,
                     color = if (hasResume) palette.accentInfo else palette.textSecondary,
-                    maxLines = if (hasResume) 2 else 1,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1653,6 +1715,7 @@ private fun CollectionExpandedControls(
     collection: LibraryCollectionItem,
     progress: CollectionProgress?,
     isReversed: Boolean,
+    chapterNumbers: Map<String, Int>,
     showPartSearchToggle: Boolean,
     partSearchActive: Boolean,
     partSearchQuery: String,
@@ -1674,7 +1737,9 @@ private fun CollectionExpandedControls(
             "继续播放 P${progress.lastPage}"
         }
     } else {
-        "从 P1 顺序播放"
+        val first = collection.tracks.firstOrNull()
+        val number = chapterNumbers[first?.id] ?: first?.page ?: 1
+        if (isReversed) "从 P$number 倒序播放" else "从 P$number 顺序播放"
     }
 
     Column(
@@ -1694,7 +1759,6 @@ private fun CollectionExpandedControls(
                 modifier = Modifier.align(Alignment.CenterVertically),
             )
             Row(
-                modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

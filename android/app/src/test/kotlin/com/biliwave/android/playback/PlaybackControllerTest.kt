@@ -416,6 +416,7 @@ class PlaybackControllerTest {
                 startIndex = 1,
                 source = QueueSource.playlist(playlistWithOverride.id, playlistWithOverride.name),
                 playModeOverride = playlistWithOverride.resolvedDefaultPlayMode,
+                isModeOverride = true,
             )
             advanceUntilIdle()
             assertEquals(PlayMode.ORDER_ONCE, session1.state.value.playMode)
@@ -423,6 +424,7 @@ class PlaybackControllerTest {
             assertEquals("pl_night", storage.latest?.sourceId)
             assertEquals("歌单：夜听", storage.latest?.sourceLabel)
             assertEquals("playlist", storage.latest?.sourceType)
+            assertTrue(storage.latest?.isModeOverride == true)
         } finally {
             session1.release()
         }
@@ -448,6 +450,14 @@ class PlaybackControllerTest {
             assertEquals(PlayMode.ORDER_ONCE, session2.state.value.playMode)
             assertEquals("歌单：夜听", session2.state.value.queue.source.label)
             assertEquals("pl_night", session2.state.value.queue.source.id)
+            assertTrue(session2.isModeOverride)
+            val nextMode = com.biliwave.android.ui.BiliWaveViewModel.resolveEffectiveModeForQueueStart(
+                playlistDefaultMode = null,
+                globalPlayMode = PlayMode.LIST_LOOP,
+                wasOverrideActive = session2.isModeOverride,
+            )
+            assertEquals(PlayMode.LIST_LOOP, nextMode.playModeOverride)
+            assertFalse(nextMode.nextOverrideActive)
 
             // Second restore call is a no-op because live queue is already non-empty
             assertFalse(session2.restorePersistedQueueIfEmpty(remainingTracks, fallbackPlayMode = PlayMode.LIST_LOOP))
@@ -458,6 +468,8 @@ class PlaybackControllerTest {
             assertEquals(listOf("t2", "t4", "t3"), session2.state.value.queue.items.map { it.id })
 
             session2.setPlayMode(PlayMode.SHUFFLE, random = Random(9))
+            assertFalse(session2.isModeOverride)
+            assertEquals(false, storage.latest?.isModeOverride)
             assertEquals(PlayMode.SHUFFLE, session2.state.value.playMode)
             assertEquals("t2", session2.state.value.currentTrack?.id)
 

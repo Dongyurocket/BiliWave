@@ -73,6 +73,7 @@ data class BiliWaveExtendedColors(
     val playerGradient: List<Color>,
     val navBarContainer: Color,
     val sliderInactiveTrack: Color,
+    val onBrandPrimaryFill: Color = Color.White,
 ) {
     // Semantic convenience aliases matching the tactile palette.
     val accentPink: Color get() = brandPrimary
@@ -153,7 +154,7 @@ internal val LightExtendedColors = BiliWaveExtendedColors(
 )
 
 internal val BiliWaveDarkColorScheme = darkColorScheme(
-    primary = BrandPrimaryDark,
+    primary = BrandPrimaryFillDark,
     onPrimary = Color.White,
     primaryContainer = BrandSoftContainerDark,
     onPrimaryContainer = OnBrandSoftDark,
@@ -259,6 +260,7 @@ internal fun resolveExtendedColors(
         borderSubtle = subtleLine,
         brandPrimary = colorScheme.primary,
         brandPrimaryFill = colorScheme.primary,
+        onBrandPrimaryFill = colorScheme.onPrimary,
         brandSoftContainer = colorScheme.primaryContainer,
         onBrandSoft = colorScheme.onPrimaryContainer,
         accentInfo = colorScheme.secondary,

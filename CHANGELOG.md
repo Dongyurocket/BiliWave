@@ -6,6 +6,39 @@
 
 ---
 
+## [2.7.0] - 2026-12-23
+
+基于 [全端体验升级、Android 18 项压测 + 38 项逻辑与交互深度审计及桌面端「B 站收藏夹」总方案](doc/plan/2026-12-23-desktop-favorites-and-android-full-audit-plan.md) 完成 Windows 桌面端「B 站收藏夹」一级视图、Android 播放器手势与全端渲染流畅度根治、38 项操作逻辑与人机交互修复及长效自动化测试体系建设：
+
+### Added
+- **Windows 桌面端「B 站收藏夹」一级视图（`Batch M6`）**：
+  - 侧栏主导航「音乐推荐」下方新增独立一级项「B 站收藏夹」（与本地「我喜欢」清晰区分），支持收藏夹横向切换、封面卡片浏览、点击直连试听、整夹「播放全部」、单曲 `+` 多 P 自动探测入库、右键菜单、夹内标题/UP 主实时筛选与分页去重加载。
+  - 支持多选批量导入（「全选未入库 / 全选本页」、自动建同名歌单、串行补 `cid` 防重入锁定）、扫码/Cookie 登录自动拉夹、登出/过期立即清缓存防隐私残留与「定位当前播放」回跳；移除冗余旧搬歌弹窗 `#favImportModal`，原入口统一跳转至一级视图。
+- **双端自动化回归与帧率基准体系（`Batch M5`）**：
+  - 新增 18 项端到端 Android 硬件帧率基准脚本 `scripts/bench_android_jank.ps1`（输出 `results.csv`、`report.md` 与播放器下滑录屏）。
+  - 首次落盘 Android Compose Instrumented UI 回归套件 `BiliWaveUiRegressionTest.kt`（覆盖 4 Tab 导航、`BackHandler` 返回栈、搜索/筛选/主题持久化及全屏播放器下滑逐帧 Y 坐标单调性与零回跳断言）。
+  - 新增桌面端 `tests/web/test_favorites_view.mjs`（9 项离线单测）及 Android `PlaybackEngineTest`（16 项）、`PlayerComponentPolicyTest`（4 项）、`AndroidAuditTest`（9 项）JVM 单测。
+
+### Changed
+- **Android 播放器手势与全端渲染流畅度根治（`PERF-01` ~ `PERF-08`）**：
+  - **根治全屏播放器下滑抖动与松手闪跳**：将竖向手势监听移至 `.graphicsLayer { translationY = ... }` 之前的静止外层容器，消除局部坐标反馈环与组合期高频重组；移除整页半透 Overdraw；接入 `VelocityTracker`，达距离/速度阈值后从当前位置顺滑滑出屏幕再关闭。
+  - 封面横滑与迷你播放条滑动改用 `graphicsLayer` 绘制层位移；`PlayingEqualizerOverlay` 改写为单 `Canvas` 绘制（播放中静止空载 `slowUI = 0`）；发现页曲库状态判定预建 `HashSet` 实现 `O(1)` 查找；缩略图按目标像素显式降采样并取消小图列表淡入；隔离输入法动画期间 `bottomChromeHeightPx` 根级回写与行滑组合期高频 `offset`；拆细设置页巨型分组 Item 并使用初始索引定位队列弹层。
+  - 同口径模拟器复测：`T15` 发现页快滑掉帧 `14.04% → 4.31%`、`T10` 封面滑切歌 P99 `400ms → 101ms`、`T11` 封面/歌词切换 `11.26% → 3.59%`、`T17` 设置页滚动 `22.46% → 8.86%`、`T13` 队列弹层 P99 `300ms → 81ms`。
+- **Android 对比度、布局与设置体验统一（`HCI-24` ~ `HCI-27`、`HCI-36`、`HCI-38`）**：
+  - 补齐动态取色 `onBrandPrimaryFill` 与 `SwipeAction` 自适应 AA 对比度前景色，强化深色分段控制器选中态；修复 360dp–390dp 歌单工具栏、合集控制栏与裁剪调整行溢出；缓存「清理」增加二次确认与空态禁用，将「列表滑动快捷操作」归位至外观组；歌词顶栏保留多 P 后缀并收紧省略间距。
+
+### Fixed
+- **Android P0 播控状态机、数据安全与模态反馈（`HCI-01` ~ `HCI-06`）**：
+  - 解决所有 `ModalBottomSheet` / `AlertDialog` 遮挡底层 Toast 的问题：队列弹层内置可见可点的「撤销」条，Cookie/JSON/关于/二维码/精选 UP 弹窗改用内联状态与报错反馈。
+  - 备份导入增加破坏性二次确认（展示曲目/歌单数并提示本地路径剥离）、分离 JSON 导出复制与粘贴导入、导入后同步缓存/播放模式与流注册表。
+  - 修复 `Player.STATE_ENDED` 后播放键失灵、切歌或解析失败时上一首继续出声并串写进度与歌词、移出当前曲目导致 ExoPlayer 时间线错位、以及 `promoteTrack()` 存在重复正式曲目时损坏 `currentIndex` 与 ExoPlayer 计数的问题。
+- **Android 全端返回栈、搜索、账号与曲库/合集/歌词修复（`HCI-07` ~ `HCI-23`、`HCI-28` ~ `HCI-37`）**：
+  - 补齐曲库搜索/多选、歌单多选、发现收藏夹多选/搜索及主 Tab 的按页门控 `BackHandler`，切 Tab 自动退出多选；搜索提交与点历史/氛围词自动收起软键盘。
+  - 发现页搜索新增 `committedSearchQuery` 消除改字翻页串词；登出/过期/切号取消在途收藏夹请求并清理状态；修复收藏夹重复页无限分页死循环、刷新/加载更多报错混淆与多处异步防重入锁；补齐 Android 8–9 保存二维码权限兼容。
+  - 修复「播完本首」定时在单曲循环/1 首队列永不停止、`MiniPlayerBar` 隐藏播放报错、空队列未复位全屏态、换词结果跨曲残留与弹窗未锁目标曲目、歌词滚动长拖 4 秒强拉回、进度条松手回跳竞态与暂停/外部 seek 冻结、临时播放模式跨重启泄漏、曲库多选计数失步、`renameCollection` 漏同步 `collectionTitle`、合集搜分 P 截断队列与拆章章号错乱、重复加歌单误报成功及旋转丢状态等问题。
+
+---
+
 ## [2.6.1] - 2026-12-23
 
 基于 [双端实测 UI、手势与逻辑深度审计及整改方案](doc/plan/2026-12-23-live-ui-gesture-logic-audit-plan.md) 完成双端实机与模拟器全链路巡检中定位的 22 项 UI、手势与播放逻辑修复：

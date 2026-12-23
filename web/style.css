@@ -1904,26 +1904,96 @@ body.sheet-open #dockAddLibraryBtn { display: none !important; }
   padding-top: 6px;
 }
 
-.fav-folder-bar {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
+.nav-btn[data-view="bili_fav"].active { color: var(--text-1); }
+:is(#favControls, #favBatchBar, .fav-feed) :is(.pill-action, .tiny-pill-btn) {
+  color: var(--text-1);
+  border-color: var(--hairline);
+  background: var(--hairline);
 }
-.fav-folder-pill {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-2);
-  font-size: 12.5px;
-  cursor: pointer;
-}
-.fav-folder-pill.active {
+:is(#favControls, #favBatchBar, .fav-feed) .pill-action.primary {
   background: var(--accent);
-  border-color: transparent;
-  color: #fff;
-  font-weight: 600;
+  box-shadow: 0 6px 18px var(--accent-soft);
+}
+:is(#favControls, #favBatchBar, #favStrip, .fav-feed) button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+#favStrip {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  overflow-x: auto;
+  padding: 4px;
+  scrollbar-width: thin;
+}
+#favStrip .up-pill {
+  flex: none;
+  background: var(--hairline);
+  border-color: var(--hairline);
+  color: var(--text-2);
+}
+#favStrip .up-pill:hover,
+#favStrip .up-pill.active,
+#favControls #favSelectBtn[aria-pressed="true"] {
+  color: var(--text-1);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+#favBatchBar, .fav-empty {
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 16px;
+  background: var(--bg);
+  color: var(--text-1);
+}
+#favBatchBar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.fav-empty {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 180px;
+  text-align: center;
+}
+.rec-card[aria-pressed] :is(.rec-add-btn, .rec-play-btn, .rec-priority-badge) {
+  display: none;
+}
+.rec-card[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.fav-check, .fav-in-library {
+  z-index: 3;
+  position: absolute;
+  top: 10px;
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text-1);
+}
+.fav-check {
+  left: 10px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--text-2);
+}
+.rec-card[aria-pressed="true"] .fav-check::after {
+  content: "✓";
+  color: var(--accent);
+  font-weight: 700;
+}
+.fav-in-library {
+  right: 10px;
+  padding: 3px 7px;
+  font-size: 12px;
 }
 
 /* ================= Modals & Context Menu ================= */
@@ -1952,7 +2022,6 @@ body.sheet-open #dockAddLibraryBtn { display: none !important; }
 .modal-head h3 { font-size: 16px; font-weight: 600; color: var(--text-1); }
 .modal-body { padding: 18px 20px 20px; overflow-y: auto; min-height: 0; }
 .modal-input-row { display: flex; gap: 10px; }
-#favImportModal input[type="checkbox"] { accent-color: var(--accent); }
 .settings-advanced-body .full-input {
   flex: none;
   height: 36px;

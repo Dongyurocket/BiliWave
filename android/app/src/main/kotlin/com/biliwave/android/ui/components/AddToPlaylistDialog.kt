@@ -89,6 +89,7 @@ fun AddToPlaylistDialog(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(BiliWaveRadius.Sm),
                                 color = if (alreadyInPlaylist) palette.surfaceSubtle else Color.Transparent,
+                                enabled = !alreadyInPlaylist,
                                 onClick = { onSelectPlaylist(playlist) },
                             ) {
                                 Row(

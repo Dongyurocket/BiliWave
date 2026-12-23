@@ -69,6 +69,10 @@ import androidx.compose.ui.unit.dp
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.TrackItem
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.ButtonDefaults
+import com.biliwave.android.ui.MainTab
 import com.biliwave.android.ui.BiliWaveUiState
 import com.biliwave.android.ui.BiliWaveViewModel
 import com.biliwave.android.ui.components.AddToPlaylistDialog
@@ -123,7 +127,7 @@ internal fun reconcilePlaylistUiState(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun PlaylistsScreen(
     state: BiliWaveUiState,
@@ -165,6 +169,7 @@ fun PlaylistsScreen(
     var drawerPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
     var drawerTrackPairIds by rememberSaveable { mutableStateOf<Pair<String, String>?>(null) }
     var trackPendingAddOtherPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var sourcePlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
     var multiSelectPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedPlaylistTrackIdList by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val selectedPlaylistTrackIds = remember(selectedPlaylistTrackIdList) { selectedPlaylistTrackIdList.toSet() }
@@ -173,6 +178,12 @@ fun PlaylistsScreen(
     val exitPlaylistMultiSelect: () -> Unit = {
         multiSelectPlaylistId = null
         selectedPlaylistTrackIdList = emptyList()
+    }
+    BackHandler(state.selectedTab == MainTab.PLAYLISTS && multiSelectPlaylistId != null) {
+        exitPlaylistMultiSelect()
+    }
+    LaunchedEffect(state.selectedTab) {
+        if (state.selectedTab != MainTab.PLAYLISTS) exitPlaylistMultiSelect()
     }
 
     // `BUG-15`: defensively clear stale expanded/multi-select IDs if playlists are deleted/changed.
@@ -370,15 +381,15 @@ fun PlaylistsScreen(
                                 key = "playlist_toolbar_${playlist.id}",
                                 contentType = "playlist_toolbar",
                             ) {
-                                Row(
+                                FlowRow(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(start = 12.dp, end = 2.dp, top = 2.dp, bottom = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     BiliWavePlayPillButton(
-                                        text = "顺序播放",
+                                        text = "播放全部",
                                         enabled = playlistTracks.isNotEmpty(),
                                         onClick = { onPlayPlaylist(playlist) },
                                     )
@@ -389,7 +400,6 @@ fun PlaylistsScreen(
                                         enabled = playlistTracks.isNotEmpty(),
                                         sizeDp = 34,
                                     )
-                                    Spacer(modifier = Modifier.weight(1f))
                                     IconButton(
                                         onClick = { onAppendPlaylistToQueue(playlist) },
                                         enabled = playlistTracks.isNotEmpty(),
@@ -665,7 +675,7 @@ fun PlaylistsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     DrawerQuickActionTile(
-                        label = "顺序播放",
+                        label = "播放全部",
                         icon = Icons.Rounded.PlayArrow,
                         tint = palette.brandPrimary,
                         modifier = Modifier.weight(1f),
@@ -856,6 +866,7 @@ fun PlaylistsScreen(
                         tint = palette.accentInfo,
                         modifier = Modifier.weight(1f),
                     ) {
+                        sourcePlaylistId = playlist.id
                         trackPendingAddOtherPlaylistId = track.id
                         drawerTrackPairIds = null
                     }
@@ -892,7 +903,7 @@ fun PlaylistsScreen(
     trackPendingAddOtherPlaylistId?.let { trackById[it] }?.let { targetTrack ->
         AddToPlaylistDialog(
             trackTitle = targetTrack.title,
-            playlists = state.playlists,
+            playlists = state.playlists.filterNot { it.id == sourcePlaylistId },
             existingTrackId = targetTrack.id,
             onDismiss = { trackPendingAddOtherPlaylistId = null },
             onSelectPlaylist = { targetPlaylist ->
@@ -907,8 +918,12 @@ fun PlaylistsScreen(
     }
 
     if (showCreateDialog) {
+        val cancelCreate = {
+            newPlaylistName = ""
+            showCreateDialog = false
+        }
         BiliWaveDialog(
-            onDismissRequest = { showCreateDialog = false },
+            onDismissRequest = cancelCreate,
             title = { Text("新建歌单") },
             text = {
                 OutlinedTextField(
@@ -935,7 +950,7 @@ fun PlaylistsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showCreateDialog = false }) {
+                TextButton(onClick = cancelCreate) {
                     Text("取消")
                 }
             },
@@ -1048,6 +1063,7 @@ fun PlaylistsScreen(
             },
             confirmButton = {
                 Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
                     onClick = {
                         if (expandedPlaylistId == target.id) {
                             expandedPlaylistId = null

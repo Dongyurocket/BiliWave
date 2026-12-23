@@ -33,6 +33,18 @@ class LocalDemoCoreGatewayTest {
     }
 
     @Test
+    fun importedLocalPathsAreRemovedAndCustomCollectionRenamesPersist() = runTest {
+        val gateway = createGateway()
+        val document = LibraryDocumentV1(
+            tracks = listOf(TrackItem(id = "local", collectionTitle = "原名", localPath = "private.mp3")),
+        )
+        val imported = gateway.importSanitizedLibraryJson(LibrarySanitizer.exportSanitized(document))
+        assertNull(imported.tracks.single().localPath)
+        gateway.patchTrack("local", TrackPatch(collectionTitle = "新名", album = "新名"))
+        assertEquals("新名", gateway.loadLibrary().tracks.single().collectionTitle)
+    }
+
+    @Test
     fun fullTrackPlaylistSettingsAndSanitizedPersistenceFlow() = runTest {
         val gateway = createGateway(seed = false)
 

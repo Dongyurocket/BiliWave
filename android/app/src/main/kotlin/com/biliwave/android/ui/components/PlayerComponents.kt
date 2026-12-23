@@ -18,7 +18,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,7 +32,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -41,9 +39,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -90,6 +91,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -104,26 +106,32 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -134,8 +142,8 @@ import com.biliwave.android.core.LyricSearchResult
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.TrackItem
-import com.biliwave.android.core.playbackPartSuffix
 import com.biliwave.android.core.lyricsTitle
+import com.biliwave.android.core.playbackPartSuffix
 import com.biliwave.android.core.playbackTitle
 import com.biliwave.android.playback.BiliImageHeaders
 import com.biliwave.android.playback.PlaybackProgressState
@@ -149,16 +157,17 @@ import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveSpacing
 import com.biliwave.android.ui.theme.BiliWaveTextStyles
 import com.biliwave.android.ui.theme.BiliWaveTheme
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sign
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 fun playModeIcon(mode: PlayMode): ImageVector = when (mode) {
     PlayMode.LIST_LOOP -> Icons.Rounded.Repeat
@@ -217,6 +226,7 @@ private fun Modifier.playerSwipe(
                     if (horizontal == null && maxOf(abs(delta.x), abs(delta.y)) > slop) {
                         horizontal = SwipeMath.playerHorizontal(delta.x, delta.y)
                         if (!horizontal && (!expandOnSwipeUp || abs(delta.x) > abs(delta.y))) break
+                        if (expandOnSwipeUp && !horizontal && delta.y > 0f) break
                         if (horizontal) rebound?.cancel()
                     }
                     if (horizontal == true) dragX = delta.x.coerceIn(-limit, limit)
@@ -244,7 +254,7 @@ private fun Modifier.playerSwipe(
                 }
             }
         }
-    }.offset { IntOffset(dragX.roundToInt(), 0) }
+    }.graphicsLayer { translationX = dragX }
 }
 
 @Composable
@@ -257,6 +267,7 @@ fun MiniPlayerBar(
     onSkipNext: () -> Unit,
     onOpenQueue: () -> Unit,
     modifier: Modifier = Modifier,
+    onRetry: (() -> Unit)? = null,
 ) {
     val track = playback.currentTrack ?: return
     val palette = BiliWaveTheme.colors
@@ -282,6 +293,14 @@ fun MiniPlayerBar(
                 Row(
                     modifier = Modifier
                         .weight(1f)
+                        .clipToBounds()
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            onClick(label = "展开播放页") {
+                                onExpand()
+                                true
+                            }
+                        }
                         .playerSwipe(
                             trackId = track.id,
                             onTap = onExpand,
@@ -312,23 +331,27 @@ fun MiniPlayerBar(
                             color = palette.textPrimary,
                         )
                         Text(
-                            text = if (playback.qualityLabel.isNotBlank()) {
+                            text = if (playback.isErrorNotice) {
+                                playback.statusNotice ?: "播放失败"
+                            } else if (playback.qualityLabel.isNotBlank()) {
                                 "${track.artist} · ${playback.qualityLabel}"
                             } else {
                                 track.artist
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = palette.textSecondary,
+                            color = if (playback.isErrorNotice) palette.accentError else palette.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
                 IconButton(
-                    onClick = onTogglePlayPause,
+                    onClick = if (playback.isErrorNotice) onRetry ?: onTogglePlayPause else onTogglePlayPause,
                     modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
                 ) {
-                    if (playback.isBuffering) {
+                    if (playback.isErrorNotice) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "重试", tint = palette.accentError)
+                    } else if (playback.isBuffering) {
                         CircularProgressIndicator(
                             strokeWidth = 2.dp,
                             color = palette.brandPrimary,
@@ -391,6 +414,9 @@ private fun MiniPlayerThinProgressBar(
     )
 }
 
+internal fun shouldDismissPlayer(offset: Float, threshold: Float, velocityY: Float): Boolean =
+    offset > threshold || velocityY > 900f
+
 @Composable
 fun FullNowPlayingSheet(
     playback: PlaybackUiState,
@@ -420,6 +446,7 @@ fun FullNowPlayingSheet(
     onUpdateTrackTrim: (TrackItem, Double, Double) -> Unit,
     onRetry: () -> Unit = onTogglePlayPause,
     sleepTimerStateFlow: StateFlow<SleepTimerState>? = null,
+    onClearLyricSearchResults: () -> Unit = {},
 ) {
     val track = playback.currentTrack ?: return
     val palette = BiliWaveTheme.colors
@@ -430,12 +457,14 @@ fun FullNowPlayingSheet(
 
     // AU-21: Cover-first (0) + Full-height Lyrics (1) dual-view player.
     var activeViewMode by rememberSaveable { mutableIntStateOf(0) }
-    var showLyricsDialog by rememberSaveable { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
-    var showPlaylistPicker by rememberSaveable { mutableStateOf(false) }
-    var showTrimEditor by rememberSaveable { mutableStateOf(false) }
-    var dragOffsetY by remember { mutableFloatStateOf(0f) }
-    var settleJob by remember { mutableStateOf<Job?>(null) }
+    var lyricsTarget by remember(track.id) { mutableStateOf<TrackItem?>(null) }
+    var playlistTarget by remember { mutableStateOf<TrackItem?>(null) }
+    var trimTarget by remember { mutableStateOf<TrackItem?>(null) }
+    val clearResults by rememberUpdatedState(onClearLyricSearchResults)
+    LaunchedEffect(track.id) { clearResults() }
+    val sheetOffsetY = remember { Animatable(0f) }
+    val dismiss by rememberUpdatedState(onDismiss)
 
     var lastStatusNotice by remember { mutableStateOf<String?>(null) }
     var lastStatusNoticeIsError by remember { mutableStateOf(false) }
@@ -447,55 +476,71 @@ fun FullNowPlayingSheet(
             activeStatusNotice.contains("错误")
     }
 
-    val settleDragBack: () -> Unit = {
-        settleJob?.cancel()
-        val start = dragOffsetY
-        settleJob = scope.launch {
-            val animation = Animatable(start)
-            animation.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-            ) {
-                dragOffsetY = value
+    // The pointer stays in window coordinates even as the content moves.
+    val verticalSheetDrag = Modifier.pointerInput(dismissThresholdPx) {
+        var settleJob: Job? = null
+        var dismissing = false
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            if (dismissing) return@awaitEachGesture
+            val tracker = VelocityTracker()
+            tracker.addPosition(down.uptimeMillis, down.position)
+            var dragging = false
+            var released = false
+            var origin = 0f
+            while (true) {
+                val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                if (change.id != down.id || change.isConsumed) break
+                tracker.addPosition(change.uptimeMillis, change.position)
+                if (!change.pressed) {
+                    released = true
+                    break
+                }
+                val delta = change.position - down.position
+                if (!dragging) {
+                    if (abs(delta.x) > viewConfiguration.touchSlop && abs(delta.x) >= abs(delta.y)) break
+                    if (abs(delta.y) <= viewConfiguration.touchSlop) continue
+                    if (delta.y < 0f && sheetOffsetY.value == 0f) break
+                    settleJob?.cancel()
+                    origin = sheetOffsetY.value - viewConfiguration.touchSlop * delta.y.sign
+                    dragging = true
+                }
+                change.consume()
+                val target = (origin + delta.y).coerceIn(0f, size.height.toFloat())
+                scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetOffsetY.snapTo(target) }
+            }
+            if (dragging) {
+                val screenHeightPx = size.height.toFloat()
+                val velocityY = tracker.calculateVelocity().y
+                dismissing = released && shouldDismissPlayer(sheetOffsetY.value, dismissThresholdPx, velocityY)
+                settleJob = scope.launch {
+                    if (dismissing) {
+                        // Keep the layer offscreen throughout the host AnimatedVisibility exit.
+                        sheetOffsetY.animateTo(screenHeightPx, tween(180))
+                        dismiss()
+                    } else {
+                        sheetOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                    }
+                }
             }
         }
-    }
-    val verticalSheetDrag = Modifier.pointerInput(Unit) {
-        detectVerticalDragGestures(
-            onDragStart = { settleJob?.cancel() },
-            onVerticalDrag = { change, dragAmount ->
-                change.consume()
-                dragOffsetY = (dragOffsetY + dragAmount).coerceAtLeast(0f)
-            },
-            onDragEnd = {
-                if (dragOffsetY > dismissThresholdPx) {
-                    dragOffsetY = 0f
-                    onDismiss()
-                } else {
-                    settleDragBack()
-                }
-            },
-            onDragCancel = { settleDragBack() },
-        )
     }
 
     // A-07: Intercept system back button / swipe-back so fullscreen player collapses cleanly.
     BackHandler(enabled = true) {
         when {
-            showLyricsDialog -> showLyricsDialog = false
+            lyricsTarget != null -> lyricsTarget = null
             activeViewMode == 1 -> activeViewMode = 0
             else -> onDismiss()
         }
     }
 
-    val dismissAlpha = (1f - (dragOffsetY / (dismissThresholdPx * 3f)).coerceIn(0f, 0.25f))
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .semantics { isTraversalGroup = true }
-            .offset { IntOffset(0, dragOffsetY.roundToInt()) }
-            .alpha(dismissAlpha)
+            .then(verticalSheetDrag)
+            .graphicsLayer { translationY = sheetOffsetY.value }
             .background(Brush.verticalGradient(palette.playerGradient))
             // Block clicks & modal interaction from leaking to the underlying Scaffold
             .clickable(
@@ -511,8 +556,7 @@ fun FullNowPlayingSheet(
             // Top bar: collapse + dual-view switcher (封面 / 歌词) + queue origin + favorite
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .then(verticalSheetDrag),
+                    .fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -653,8 +697,7 @@ fun FullNowPlayingSheet(
                     // --- Cover-first View ---
                     Column(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .then(verticalSheetDrag),
+                            .fillMaxSize(),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.SpaceEvenly,
                     ) {
@@ -692,11 +735,7 @@ fun FullNowPlayingSheet(
                                             onSkipNext = onSkipNext,
                                             onSkipPrevious = onSkipPrevious,
                                         )
-                                        .shadow(
-                                            elevation = if (palette.isDark) 18.dp else 14.dp,
-                                            shape = RoundedCornerShape(BiliWaveRadius.Lg),
-                                            clip = false,
-                                        ),
+                                        .border(0.75.dp, palette.borderHairline, RoundedCornerShape(BiliWaveRadius.Lg)),
                                     coverUrl = track.cover,
                                     sizeDp = coverDp.value.roundToInt(),
                                     cornerRadiusDp = 24,
@@ -818,12 +857,11 @@ fun FullNowPlayingSheet(
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = track.playbackTitle,
-                                    style = MaterialTheme.typography.titleMedium,
+                                CompactTrackTitle(
+                                    title = track.playbackTitle,
+                                    suffix = track.playbackPartSuffix,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = palette.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     text = track.artist,
@@ -888,30 +926,33 @@ fun FullNowPlayingSheet(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        OffsetChip("-0.5s") { onAdjustLyricOffset(-0.5) }
-                                        OffsetChip(
-                                            if (playback.lyricOffsetSec == 0.0) {
-                                                "0.0s"
-                                            } else {
-                                                String.format(
-                                                    Locale.US,
-                                                    "%+.1fs",
-                                                    playback.lyricOffsetSec,
-                                                )
-                                            },
-                                        ) { onResetLyricOffset() }
-                                        OffsetChip("+0.5s") { onAdjustLyricOffset(0.5) }
+                                    if (playback.lyrics.isNotEmpty()) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            OffsetChip("-0.5s") { onAdjustLyricOffset(-0.5) }
+                                            OffsetChip(
+                                                if (playback.lyricOffsetSec == 0.0) {
+                                                    "0.0s"
+                                                } else {
+                                                    String.format(
+                                                        Locale.US,
+                                                        "%+.1fs",
+                                                        playback.lyricOffsetSec,
+                                                    )
+                                                },
+                                            ) { onResetLyricOffset() }
+                                            OffsetChip("+0.5s") { onAdjustLyricOffset(0.5) }
+                                        }
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(6.dp))
                                 SynchronizedLyricsContent(
+                                    trackId = track.id,
                                     lyrics = playback.lyrics,
                                     lyricOffsetSec = playback.lyricOffsetSec,
                                     progressStateFlow = progressStateFlow,
                                     canMutateLyrics = canMutateLyrics,
                                     onSeekTo = onSeekTo,
-                                    onOpenLyricsDialog = { showLyricsDialog = true },
+                                    onOpenLyricsDialog = { lyricsTarget = track },
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }
@@ -975,7 +1016,7 @@ fun FullNowPlayingSheet(
                     label = if (canMutateLyrics) "换词" else "歌词",
                     contentDescription = "管理歌词",
                     tint = palette.textSecondary,
-                    onClick = { showLyricsDialog = true },
+                    onClick = { lyricsTarget = track },
                     modifier = Modifier.weight(1f),
                 )
 
@@ -986,7 +1027,7 @@ fun FullNowPlayingSheet(
                         label = "裁剪",
                         contentDescription = "掐头去尾",
                         tint = if (trimActive) palette.accentInfo else palette.textSecondary,
-                        onClick = { showTrimEditor = true },
+                        onClick = { trimTarget = track },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -996,7 +1037,7 @@ fun FullNowPlayingSheet(
                     label = "歌单",
                     contentDescription = "加入歌单",
                     tint = palette.textSecondary,
-                    onClick = { showPlaylistPicker = true },
+                    onClick = { playlistTarget = track },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1051,7 +1092,7 @@ fun FullNowPlayingSheet(
                     Box(contentAlignment = Alignment.Center) {
                         if (playback.isBuffering) {
                             CircularProgressIndicator(
-                                color = Color.White,
+                                color = palette.onBrandPrimaryFill,
                                 strokeWidth = 3.dp,
                                 modifier = Modifier.size(28.dp),
                             )
@@ -1059,7 +1100,7 @@ fun FullNowPlayingSheet(
                             Icon(
                                 imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                 contentDescription = if (playback.isPlaying) "暂停" else "播放",
-                                tint = Color.White,
+                                tint = palette.onBrandPrimaryFill,
                                 modifier = Modifier.size(34.dp),
                             )
                         }
@@ -1086,59 +1127,65 @@ fun FullNowPlayingSheet(
         }
     }
 
-    if (showLyricsDialog) {
+    lyricsTarget?.let { target ->
+        // The legacy lyric callbacks target the current track. Drop the dialog on advance.
+        DisposableEffect(target.id) { onDispose { clearResults() } }
+        var requestedLyrics by remember(target.id) { mutableStateOf(false) }
         LyricsManagerDialog(
-            track = track,
+            track = target,
             canMutateLyrics = canMutateLyrics,
-            lyricSearchResults = lyricSearchResults,
+            lyricSearchResults = if (requestedLyrics && !isSearchingLyrics) lyricSearchResults else emptyList(),
             isSearching = isSearchingLyrics,
-            onDismiss = { showLyricsDialog = false },
-            onSearch = onSearchLyrics,
+            onDismiss = { lyricsTarget = null },
+            onSearch = { query ->
+                requestedLyrics = true
+                onSearchLyrics(query)
+            },
             onSelectCandidate = { candidate ->
                 onApplyLyricCandidate(candidate)
-                showLyricsDialog = false
+                lyricsTarget = null
             },
             onSaveCustom = { raw ->
                 onSaveCustomLyrics(raw)
-                showLyricsDialog = false
+                lyricsTarget = null
             },
             onDeleteAndRefresh = {
                 onDeleteAndRefreshLyrics()
-                showLyricsDialog = false
+                lyricsTarget = null
             },
             onImportTrack = {
-                onImportCurrentTrack(track)
-                showLyricsDialog = false
+                onImportCurrentTrack(target)
+                lyricsTarget = null
             },
         )
     }
 
-    if (showPlaylistPicker) {
+    playlistTarget?.let { target ->
         AddToPlaylistDialog(
-            trackTitle = track.title,
+            trackTitle = target.title,
             playlists = playlists,
-            existingTrackId = track.id.takeIf { !track.isPreview },
-            onDismiss = { showPlaylistPicker = false },
+            existingTrackId = target.id.takeIf { !target.isPreview },
+            onDismiss = { playlistTarget = null },
             onSelectPlaylist = { playlist ->
-                onAddToPlaylist(track, playlist)
-                showPlaylistPicker = false
+                onAddToPlaylist(target, playlist)
+                playlistTarget = null
             },
             onCreateAndAdd = { name ->
-                onCreatePlaylistAndAdd(track, name)
-                showPlaylistPicker = false
+                onCreatePlaylistAndAdd(target, name)
+                playlistTarget = null
             },
         )
     }
 
-    if (showTrimEditor && !track.isPreview) {
+    trimTarget?.takeUnless { it.isPreview }?.let { target ->
         TrimEditorDialog(
-            track = track,
-            isCurrentTrack = true,
+            track = target,
+            isCurrentTrack = target.id == track.id,
             progressStateFlow = progressStateFlow,
-            onDismiss = { showTrimEditor = false },
+            onDismiss = { trimTarget = null },
             onSave = { trimStart, trimEnd ->
-                showTrimEditor = false
-                onUpdateTrackTrim(track, trimStart, trimEnd)
+                trimTarget = null
+                onUpdateTrackTrim(target, trimStart, trimEnd)
             },
         )
     }
@@ -1309,6 +1356,7 @@ private fun SleepTimerToolAction(
  */
 @Composable
 private fun SynchronizedLyricsContent(
+    trackId: String,
     lyrics: List<LyricLineItem>,
     lyricOffsetSec: Double,
     progressStateFlow: StateFlow<PlaybackProgressState>,
@@ -1345,60 +1393,45 @@ private fun SynchronizedLyricsContent(
     val activeLyricIndex by activeLyricIndexFlow.collectAsStateWithLifecycle(
         initialValue = progressStateFlow.value.activeLyricIndex,
     )
-    val guard = remember { LyricAutoScrollGuard() }
-    val coroutineScope = rememberCoroutineScope()
-    var autoScrolling by remember { mutableStateOf(false) }
-    var manualScrollActive by remember { mutableStateOf(false) }
-    var showReturnToCurrent by remember { mutableStateOf(false) }
-    val currentActiveLine by rememberUpdatedState(activeLyricIndex)
+    val guard = remember(trackId, lyrics) { LyricAutoScrollGuard() }
+    var autoScrolling by remember(guard) { mutableStateOf(false) }
+    var manualScrollActive by remember(guard) { mutableStateOf(false) }
+    var showReturnToCurrent by remember(guard) { mutableStateOf(false) }
 
-    LaunchedEffect(activeLyricIndex) {
-        if (activeLyricIndex in lyrics.indices) {
-            if (guard.canAutoScroll(System.currentTimeMillis())) {
-                autoScrolling = true
-                try {
-                    listState.animateScrollToItem((activeLyricIndex - 1).coerceAtLeast(0))
-                } finally {
-                    autoScrolling = false
-                }
-            } else {
-                showReturnToCurrent = true
-            }
-        }
-    }
-
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (scrolling && !autoScrolling) {
+    LaunchedEffect(guard) {
+        guard.reset()
+        listState.scrollToItem(0)
+        snapshotFlow { listState.isScrollInProgress && !autoScrolling }.collect { scrolling ->
+            if (scrolling) {
                 manualScrollActive = true
                 guard.onUserScrollStart(System.currentTimeMillis())
                 showReturnToCurrent = true
             } else if (!scrolling && manualScrollActive) {
-                manualScrollActive = false
                 guard.onUserScrollEnd(System.currentTimeMillis())
+                manualScrollActive = false
             }
         }
     }
 
-    LaunchedEffect(showReturnToCurrent) {
-        if (!showReturnToCurrent) return@LaunchedEffect
-        while (isActive) {
-            val now = System.currentTimeMillis()
-            if (guard.tick(now)) {
+    // Only the release timer can expire the guard, even when a new line becomes active.
+    LaunchedEffect(guard, showReturnToCurrent, manualScrollActive) {
+        if (!showReturnToCurrent || manualScrollActive) return@LaunchedEffect
+        while (guard.isCoolingDown && !manualScrollActive) {
+            delay(guard.remainingMs(System.currentTimeMillis()))
+            if (!manualScrollActive && guard.tick(System.currentTimeMillis())) {
                 showReturnToCurrent = false
-                val line = currentActiveLine
-                if (line in lyrics.indices) {
-                    autoScrolling = true
-                    try {
-                        listState.animateScrollToItem((line - 1).coerceAtLeast(0))
-                    } finally {
-                        autoScrolling = false
-                    }
-                }
-                break
             }
-            val remaining = guard.remainingMs(now)
-            delay(remaining.coerceIn(50L, 150L))
+        }
+    }
+
+    LaunchedEffect(guard, activeLyricIndex, showReturnToCurrent) {
+        if (!showReturnToCurrent && !manualScrollActive && activeLyricIndex in lyrics.indices) {
+            autoScrolling = true
+            try {
+                listState.animateScrollToItem((activeLyricIndex - 1).coerceAtLeast(0))
+            } finally {
+                autoScrolling = false
+            }
         }
     }
 
@@ -1423,6 +1456,9 @@ private fun SynchronizedLyricsContent(
                             val targetMs = ((line.timeSec - lyricOffsetSec) * 1000.0)
                                 .toLong()
                                 .coerceAtLeast(0L)
+                            guard.reset()
+                            manualScrollActive = false
+                            showReturnToCurrent = false
                             onSeekTo(targetMs)
                         }
                         .padding(horizontal = 12.dp, vertical = 7.dp),
@@ -1454,18 +1490,8 @@ private fun SynchronizedLyricsContent(
             Surface(
                 onClick = {
                     guard.reset()
+                    manualScrollActive = false
                     showReturnToCurrent = false
-                    coroutineScope.launch {
-                        val line = currentActiveLine
-                        if (line in lyrics.indices) {
-                            autoScrolling = true
-                            try {
-                                listState.animateScrollToItem((line - 1).coerceAtLeast(0))
-                            } finally {
-                                autoScrolling = false
-                            }
-                        }
-                    }
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -1613,22 +1639,28 @@ fun PlaybackQueueBottomSheet(
     onMoveToNext: (Int) -> Unit,
     onClearQueue: () -> Unit,
     onSaveAsPlaylist: (String) -> Unit,
+    undoMessage: String? = null,
+    undoActionLabel: String? = null,
+    onUndo: (() -> Unit)? = null,
+    onDismissUndo: (() -> Unit)? = null,
 ) {
     val items = playback.queue.items
     val source = playback.queue.source
     val palette = BiliWaveTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val listState = rememberLazyListState()
+    val currentIndex = playback.queue.currentIndex
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = (currentIndex - 1).coerceAtLeast(0))
+    var lastMode by remember { mutableStateOf(playback.playMode) }
 
     var showSavePlaylistDialog by rememberSaveable { mutableStateOf(false) }
     var savePlaylistName by rememberSaveable { mutableStateOf("") }
     var showClearConfirmDialog by rememberSaveable { mutableStateOf(false) }
-    val previewCount = items.count { it.isPreview }
+    val previewCount = remember(items) { items.count { it.isPreview } }
 
-    LaunchedEffect(Unit) {
-        val cur = playback.queue.currentIndex
-        if (cur in items.indices) {
-            listState.scrollToItem((cur - 1).coerceAtLeast(0))
+    LaunchedEffect(playback.playMode) {
+        if (lastMode != playback.playMode) {
+            lastMode = playback.playMode
+            if (currentIndex in items.indices) listState.scrollToItem(currentIndex)
         }
     }
 
@@ -1643,6 +1675,23 @@ fun PlaybackQueueBottomSheet(
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 16.dp),
         ) {
+            if (!undoMessage.isNullOrBlank()) {
+                Surface(shape = RoundedCornerShape(BiliWaveRadius.Sm), color = palette.infoSoftContainer) {
+                    Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(undoMessage, Modifier.weight(1f), color = palette.onInfoSoft)
+                        if (onUndo != null) {
+                            TextButton(onClick = onUndo) {
+                                Text(undoActionLabel ?: "撤销", color = palette.onInfoSoft)
+                            }
+                        }
+                        if (onDismissUndo != null) {
+                            IconButton(onClick = onDismissUndo) {
+                                Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.onInfoSoft)
+                            }
+                        }
+                    }
+                }
+            }
             // Sheet header: clickable PlayMode pill + QueueSource subtitle + Save/Clear actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1796,6 +1845,7 @@ fun PlaybackQueueBottomSheet(
                                         ) {
                                             DropdownMenuItem(
                                                 text = { Text("置顶为下一首") },
+                                                enabled = !isCurrent && index != currentIndex + 1,
                                                 onClick = {
                                                     showReorderMenu = false
                                                     onMoveToNext(index)
@@ -1983,6 +2033,13 @@ private fun LyricsManagerDialog(
                     )
 
                     if (selectedTab == 0) {
+                        val keyboard = LocalSoftwareKeyboardController.current
+                        val focus = LocalFocusManager.current
+                        val submitSearch: () -> Unit = {
+                            keyboard?.hide()
+                            focus.clearFocus()
+                            if (!isSearching) onSearch(searchQuery)
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1990,6 +2047,8 @@ private fun LyricsManagerDialog(
                         ) {
                             OutlinedTextField(
                                 value = searchQuery,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { submitSearch() }),
                                 onValueChange = { searchQuery = it },
                                 label = { Text("关键词") },
                                 singleLine = true,
@@ -1997,7 +2056,7 @@ private fun LyricsManagerDialog(
                                 modifier = Modifier.weight(1f),
                             )
                             FilledTonalButton(
-                                onClick = { onSearch(searchQuery) },
+                                onClick = submitSearch,
                                 enabled = !isSearching,
                                 modifier = Modifier.heightIn(min = 48.dp),
                             ) {
@@ -2112,6 +2171,13 @@ private fun LyricsManagerDialog(
     )
 }
 
+internal fun isValidTrackTrim(start: Double, end: Double, duration: Long): Boolean {
+    if (end < 0.0 || !isValidTrimRange(start, end)) return false
+    if (duration <= 0L) return true
+    val effectiveEnd = if (end == 0.0) duration.toDouble() else end
+    return effectiveEnd <= duration && effectiveEnd > start + 0.5
+}
+
 /**
  * Shared trim editor (`DEC` I4) supporting ±1s/±5s nudges, reset, and one-tap current position
  * marking when the edited track is currently playing.
@@ -2127,22 +2193,17 @@ fun TrimEditorDialog(
     val palette = BiliWaveTheme.colors
     var startInput by rememberSaveable(track.id) { mutableStateOf(formatTrimSec(track.trimStart)) }
     var endInput by rememberSaveable(track.id) { mutableStateOf(formatTrimSec(track.trimEnd)) }
-    val liveProgress = if (progressStateFlow != null) {
-        progressStateFlow.collectAsStateWithLifecycle().value
-    } else {
-        null
-    }
-    val currentSec = liveProgress?.let { (it.currentPositionMs / 1000.0).coerceAtLeast(0.0) }
-    val canMarkCurrent = isCurrentTrack && currentSec != null
+    val canMarkCurrent = isCurrentTrack && progressStateFlow != null
+    fun currentSec() = progressStateFlow?.value?.currentPositionMs?.coerceAtLeast(0L)?.div(1000.0)
     val startValue = startInput.trim().toDoubleOrNull()
     val endValue = endInput.trim().toDoubleOrNull()
-    val valid = startValue != null && endValue != null && isValidTrimRange(startValue, endValue)
+    val valid = startValue != null && endValue != null && isValidTrackTrim(startValue, endValue, track.duration)
 
     BiliWaveDialog(
         onDismissRequest = onDismiss,
         title = { Text("掐头去尾") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = track.title,
                     style = MaterialTheme.typography.bodySmall,
@@ -2150,6 +2211,9 @@ fun TrimEditorDialog(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (track.duration > 0) {
+                    Text("总时长 ${track.duration} 秒", style = BiliWaveTextStyles.numericLabel)
+                }
                 Text(
                     text = "起点（秒）",
                     style = MaterialTheme.typography.labelMedium,
@@ -2169,7 +2233,7 @@ fun TrimEditorDialog(
                     onDelta = { delta ->
                         startValue?.let { startInput = formatTrimSec((it + delta).coerceAtLeast(0.0)) }
                     },
-                    onMarkCurrent = { currentSec?.let { startInput = formatTrimSec(it) } },
+                    onMarkCurrent = { currentSec()?.let { startInput = formatTrimSec(it) } },
                 )
                 Text(
                     text = "终点（秒，0 表示完整结尾）",
@@ -2190,13 +2254,13 @@ fun TrimEditorDialog(
                     onDelta = { delta ->
                         endValue?.let { endInput = formatTrimSec((it + delta).coerceAtLeast(0.0)) }
                     },
-                    onMarkCurrent = { currentSec?.let { endInput = formatTrimSec(it) } },
+                    onMarkCurrent = { currentSec()?.let { endInput = formatTrimSec(it) } },
                 )
                 Text(
                     text = if (valid) {
                         "起点 ${formatTrimSec(startValue)}s · 终点 ${formatTrimSec(endValue)}s"
                     } else {
-                        "区间无效：终点需大于起点 0.5 秒以上（0 表示完整结尾）"
+                        "裁剪区间须在曲长内，且长度须超过 0.5 秒"
                     },
                     style = BiliWaveTextStyles.numericLabel,
                     color = if (valid) palette.textSecondary else palette.accentError,
@@ -2249,7 +2313,7 @@ private fun TrimAdjustRow(
                 onClick = { onDelta(delta) },
                 enabled = enabled,
                 contentPadding = PaddingValues(horizontal = 5.dp, vertical = 4.dp),
-                modifier = Modifier.defaultMinSize(minWidth = 36.dp, minHeight = 40.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
             ) {
                 Text(
                     text = if (delta > 0) "+${delta}s" else "${delta}s",
@@ -2258,9 +2322,10 @@ private fun TrimAdjustRow(
                 )
             }
         }
+    }
+    if (canMarkCurrent) {
         TextButton(
             onClick = onMarkCurrent,
-            enabled = canMarkCurrent,
             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
             modifier = Modifier.defaultMinSize(minWidth = 36.dp, minHeight = 40.dp),
         ) {
@@ -2277,7 +2342,7 @@ private fun formatTrimSec(value: Double): String =
     String.format(Locale.US, "%.1f", value.coerceAtLeast(0.0))
 
 /**
- * Real album / video cover artwork with smooth crossfade, memory/disk caching via global
+ * Real album / video cover artwork with optional crossfade, memory/disk caching via global
  * anti-hotlink Coil [coil.ImageLoader], and graceful gradient + music-note fallback.
  */
 @Composable
@@ -2287,8 +2352,10 @@ fun ArtworkThumb(
     coverUrl: String? = null,
     cornerRadiusDp: Int = 12,
     contentDescription: String? = null,
+    enableCrossfade: Boolean = false,
 ) {
     val context = LocalContext.current
+    val sizePx = with(LocalDensity.current) { sizeDp.dp.roundToPx().coerceAtLeast(1) }
     val palette = BiliWaveTheme.colors
     val normalizedUrl = remember(coverUrl) { BiliImageHeaders.normalizeImageUrl(coverUrl) }
 
@@ -2311,10 +2378,11 @@ fun ArtworkThumb(
             modifier = Modifier.size((sizeDp * 0.46f).dp),
         )
         if (normalizedUrl != null) {
-            val request = remember(context, normalizedUrl) {
+            val request = remember(context, normalizedUrl, sizePx, enableCrossfade) {
                 ImageRequest.Builder(context)
                     .data(normalizedUrl)
-                    .crossfade(220)
+                    .size(sizePx)
+                    .crossfade(if (enableCrossfade) 220 else 0)
                     .build()
             }
             AsyncImage(

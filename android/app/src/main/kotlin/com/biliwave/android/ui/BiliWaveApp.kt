@@ -14,6 +14,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -68,7 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -136,12 +138,31 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
 
     // AU-10: Measure actual rendered bottom chrome height dynamically instead of hardcoding 164dp/92dp.
     var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
+    val chromeVisibility = remember { MutableTransitionState(!imeVisible) }
+    chromeVisibility.targetState = !imeVisible
+    val chromeMeasurement = remember { mutableIntStateOf(0) }
+    LaunchedEffect(chromeVisibility, imeVisible) {
+        if (imeVisible) return@LaunchedEffect
+        snapshotFlow {
+            if (chromeVisibility.isIdle && chromeVisibility.currentState) chromeMeasurement.intValue else null
+        }.collect { height ->
+            if (height != null && height > 0) bottomChromeHeightPx = height
+        }
+    }
+    BackHandler(enabled = state.selectedTab != MainTab.LIBRARY && !state.showNowPlayingSheet) {
+        viewModel.selectTab(MainTab.LIBRARY)
+    }
     var lastTabTapMs by remember { mutableStateOf(0L) }
     var lastTappedTab by remember { mutableStateOf<MainTab?>(null) }
 
     LaunchedEffect(state.toastNotice?.id) {
         val notice = state.toastNotice ?: return@LaunchedEffect
-        delay(ToastNoticePolicy.durationMs(notice.tone, hasAction = notice.actionLabel != null))
+        val duration = ToastNoticePolicy.durationMs(
+            notice.tone,
+            hasAction = notice.actionLabel != null,
+            messageLength = notice.message.length,
+        )
+        delay(duration)
         viewModel.dismissToast(notice.id)
     }
 
@@ -263,16 +284,14 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         // AU-10: Auto-hide NavigationBar & MiniPlayerBar smoothly when IME is visible
                         // so search results have full screen space above the keyboard.
                         AnimatedVisibility(
-                            visible = !imeVisible,
+                            visibleState = chromeVisibility,
                             enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
                             exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom),
                         ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .onGloballyPositioned { coords ->
-                                        bottomChromeHeightPx = coords.size.height
-                                    },
+                                    .onSizeChanged { chromeMeasurement.intValue = it.height },
                             ) {
                                 if (playback.currentTrack != null) {
                                     MiniPlayerBar(
@@ -280,6 +299,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                         progressStateFlow = viewModel.playbackProgress,
                                         onExpand = { viewModel.openNowPlaying(true) },
                                         onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
+                                        onRetry = { viewModel.playbackController.retryCurrentTrack(forceRefresh = true) },
                                         onSkipPrevious = { viewModel.playbackController.skipPrevious() },
                                         onSkipNext = { viewModel.playbackController.skipNext() },
                                         onOpenQueue = { viewModel.openQueueSheet(true) },
@@ -361,7 +381,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onImportLocalAudioUris = viewModel::importLocalAudioUris,
                                 onOpenImportDialog = { viewModel.openImportDialog() },
                                 onAppendTracksToQueue = viewModel::appendTracksToQueue,
-                                onFavoriteTracks = viewModel::favoriteTracks,
+                                onFavoriteTracks = { tracks, favorite -> viewModel.favoriteTracks(tracks, favorite) },
                                 onDeleteTracks = viewModel::deleteTracks,
                                 onAddTracksToPlaylist = viewModel::addTracksToPlaylist,
                                 onCreatePlaylistAndAddTracks = viewModel::createPlaylistAndAddTracks,
@@ -392,6 +412,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onUpdateSearchQuery = viewModel::updateSearchQuery,
                                 onClearSearchQuery = viewModel::clearSearchQuery,
                                 onRunSearch = viewModel::runSearch,
+                                onRefreshSearch = viewModel::refreshSearch,
                                 onLoadMoreSearch = viewModel::loadMoreSearch,
                                 onSelectSearchSortOrder = viewModel::selectSearchSortOrder,
                                 onSearchHistoryClick = viewModel::searchFromHistory,
@@ -453,7 +474,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onPlayNextTrack = viewModel::playNextInQueue,
                                 onAppendTrackToQueue = viewModel::appendTrackToQueue,
                                 onAppendTracksToQueue = viewModel::appendTracksToQueue,
-                                onFavoriteTracks = viewModel::favoriteTracks,
+                                onFavoriteTracks = { viewModel.favoriteTracks(it) },
                                 onRemoveTracksFromPlaylist = viewModel::removeTracksFromPlaylist,
                                 onSelectionModeChanged = { playlistsMultiSelecting = it },
                                 onToggleFavorite = viewModel::toggleFavorite,
@@ -482,6 +503,8 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onOpenExportImport = viewModel::openExportImportDialog,
                                 onCloseExportImport = viewModel::closeExportImportDialog,
                                 onImportSanitizedJson = viewModel::importSanitizedLibraryJson,
+                                onConfirmBackup = viewModel::confirmBackupImport,
+                                onCancelBackup = viewModel::cancelBackupImport,
                                 onExportLibraryToUri = viewModel::exportLibraryToUri,
                                 onImportLibraryFromUri = viewModel::importLibraryFromUri,
                                 onShowMessage = viewModel::postMessage,
@@ -499,6 +522,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                     enter = slideInVertically(initialOffsetY = { it }),
                     exit = slideOutVertically(targetOffsetY = { it }),
                 ) {
+                    val lyricTrackId = playback.currentTrack?.id
                     FullNowPlayingSheet(
                         playback = playback,
                         progressStateFlow = viewModel.playbackProgress,
@@ -517,9 +541,10 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         onAdjustLyricOffset = { viewModel.playbackController.adjustLyricOffset(it) },
                         onResetLyricOffset = { viewModel.playbackController.resetLyricOffset() },
                         onSearchLyrics = viewModel::searchLyricsForCurrentTrack,
-                        onApplyLyricCandidate = viewModel::applyLyricCandidate,
-                        onSaveCustomLyrics = viewModel::saveCustomLyricsForCurrentTrack,
-                        onDeleteAndRefreshLyrics = viewModel::deleteAndRefreshLyricsForCurrentTrack,
+                        onClearLyricSearchResults = viewModel::clearLyricSearchResults,
+                        onApplyLyricCandidate = { viewModel.applyLyricCandidate(it, lyricTrackId) },
+                        onSaveCustomLyrics = { viewModel.saveCustomLyricsForCurrentTrack(it, lyricTrackId) },
+                        onDeleteAndRefreshLyrics = { viewModel.deleteAndRefreshLyricsForCurrentTrack(lyricTrackId) },
                         playlists = state.playlists,
                         onImportCurrentTrack = viewModel::importTrackToLibrary,
                         onAddToPlaylist = viewModel::addTrackItemToPlaylist,
@@ -533,8 +558,13 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                 }
 
                 if (state.showQueueSheet) {
+                    val undo = state.toastNotice?.takeIf { it.id == state.queueUndoId }
                     PlaybackQueueBottomSheet(
                         playback = playback,
+                        undoMessage = undo?.message,
+                        undoActionLabel = undo?.actionLabel,
+                        onUndo = undo?.let { { viewModel.performToastAction(it.id) } },
+                        onDismissUndo = undo?.let { { viewModel.dismissToast(it.id) } },
                         onDismiss = { viewModel.openQueueSheet(false) },
                         onCyclePlayMode = { viewModel.cyclePlayMode(silent = true) },
                         onSelectIndex = { idx ->
@@ -626,7 +656,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
             }
         }
         BiliWaveToastBanner(
-            notice = state.toastNotice,
+            notice = state.toastNotice?.takeUnless { state.showQueueSheet && it.id == state.queueUndoId },
             onDismiss = viewModel::clearToast,
             onAction = viewModel::performToastAction,
             modifier = toastModifier,
@@ -656,6 +686,7 @@ private fun AppUpdateBottomSheet(
         UpdateManager.validateInAppDownloadEligibility(update)
     }
     val canDirectDownload = inAppEligibilityError == null && UpdateManager.canDownloadInApp(update)
+    val busy = downloadState is UpdateDownloadState.Downloading || downloadState is UpdateDownloadState.Verifying
 
     BiliWaveModalSheet(
         onDismissRequest = onDismiss,
@@ -862,7 +893,7 @@ private fun AppUpdateBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedButton(
+                if (!busy) OutlinedButton(
                     onClick = onDismiss,
                     modifier = Modifier
                         .weight(1f)
@@ -870,7 +901,7 @@ private fun AppUpdateBottomSheet(
                 ) {
                     Text("稍后提醒", maxLines = 1)
                 }
-                OutlinedButton(
+                if (canDirectDownload) OutlinedButton(
                     onClick = onOpenInBrowser,
                     modifier = Modifier
                         .weight(1f)
@@ -884,7 +915,7 @@ private fun AppUpdateBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center,
             ) {
-                TextButton(onClick = onIgnoreVersion) {
+                if (!busy) TextButton(onClick = onIgnoreVersion) {
                     Text(
                         text = "忽略此版本",
                         style = MaterialTheme.typography.bodySmall,

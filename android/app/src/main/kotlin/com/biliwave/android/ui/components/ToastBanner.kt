@@ -104,16 +104,15 @@ object ToastNoticePolicy {
         "完成",
     )
 
-    fun durationMs(tone: NoticeTone, hasAction: Boolean = false): Long =
-        if (hasAction) {
-            ACTION_DURATION_MS
-        } else {
-            when (tone) {
-                NoticeTone.INFO -> INFO_DURATION_MS
-                NoticeTone.SUCCESS -> SUCCESS_DURATION_MS
-                NoticeTone.ERROR -> ERROR_DURATION_MS
-            }
+    fun durationMs(tone: NoticeTone, hasAction: Boolean = false, messageLength: Int = 0): Long {
+        if (hasAction) return ACTION_DURATION_MS
+        val base = when (tone) {
+            NoticeTone.INFO -> INFO_DURATION_MS
+            NoticeTone.SUCCESS -> SUCCESS_DURATION_MS
+            NoticeTone.ERROR -> return ERROR_DURATION_MS
         }
+        return if (messageLength > 16) maxOf(base, 2_400L) else base
+    }
 
     fun inferTone(message: String): NoticeTone {
         val trimmed = message.trim()

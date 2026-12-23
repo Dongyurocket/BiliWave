@@ -169,6 +169,7 @@ class LocalDemoCoreGateway(
                 title = patch.title ?: current.title,
                 artist = patch.artist ?: current.artist,
                 album = patch.album ?: current.album,
+                collectionTitle = patch.collectionTitle ?: current.collectionTitle,
                 favorite = patch.favorite ?: current.favorite,
                 trimStart = patch.trimStart?.coerceAtLeast(0.0) ?: current.trimStart,
                 trimEnd = patch.trimEnd?.coerceAtLeast(0.0) ?: current.trimEnd,
@@ -675,7 +676,10 @@ class LocalDemoCoreGateway(
                 user = document.settings.user,
                 hasCookie = hasStoredCookie(),
             )
-            document = imported.copy(settings = mergedSettings)
+            document = imported.copy(
+                tracks = imported.tracks.map { it.copy(localPath = null) },
+                settings = mergedSettings,
+            )
             saveDocumentAtomic()
             snapshotUnlocked()
         }

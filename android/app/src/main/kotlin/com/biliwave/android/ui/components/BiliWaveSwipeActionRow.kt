@@ -8,7 +8,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,20 +31,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.biliwave.android.ui.theme.BiliWaveRadius
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 internal val LocalListSwipeGesturesEnabled = compositionLocalOf { true }
 
@@ -73,11 +73,16 @@ internal object SwipeMath {
     fun reached(distance: Float, threshold: Float) = abs(distance) >= threshold
 }
 
+// White meets AA through luminance 1.05 / 4.5 - 0.05. Above it black meets AA.
+internal fun swipeForeground(background: Color): Color =
+    if (background.luminance() <= 1.05f / 4.5f - 0.05f) Color.White else Color.Black
+
 internal class SwipeAction(
     val label: String,
     val icon: ImageVector,
     val color: Color,
     val destructive: Boolean = false,
+    val contentColor: Color = swipeForeground(color),
     val onTrigger: () -> Unit,
 )
 
@@ -103,6 +108,7 @@ internal fun BiliWaveSwipeActionRow(
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f
     val scope = rememberCoroutineScope()
     var offset by remember(rowKey) { mutableFloatStateOf(0f) }
+    var swipeSide by remember(rowKey) { mutableIntStateOf(0) }
     var armed by remember(rowKey) { mutableStateOf(false) }
     var rebound by remember(rowKey) { mutableStateOf<Job?>(null) }
 
@@ -122,6 +128,7 @@ internal fun BiliWaveSwipeActionRow(
                     val slop = viewConfiguration.touchSlop
                     var locked = false
                     var ticked = false
+                    var dragDistance = 0f
                     try {
                         while (true) {
                             val change = awaitPointerEvent().changes.singleOrNull() ?: break
@@ -141,7 +148,15 @@ internal fun BiliWaveSwipeActionRow(
                                 notify(rowKey, true)
                             }
                             change.consume()
-                            if (action == null) {
+                            val side = when {
+                                action == null || x == 0f -> 0
+                                x > 0f -> 1
+                                else -> -1
+                            }
+                            if (side != swipeSide) ticked = false
+                            swipeSide = side
+                            if (action == null || side == 0) {
+                                dragDistance = 0f
                                 offset = 0f
                                 armed = false
                                 if (!change.pressed) break
@@ -149,7 +164,9 @@ internal fun BiliWaveSwipeActionRow(
                             }
                             val threshold = SwipeMath.rowThreshold(size.width, density, action.destructive)
                             armed = SwipeMath.reached(x, threshold)
-                            offset = SwipeMath.resistedOffset(x, threshold)
+                            dragDistance = SwipeMath.resistedOffset(x, threshold)
+                            offset = dragDistance * direction
+                            if (!armed) ticked = false
                             if (armed && !ticked) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 ticked = true
@@ -164,34 +181,35 @@ internal fun BiliWaveSwipeActionRow(
                             armed = false
                             notify(rowKey, false)
                             rebound = scope.launch {
-                                Animatable(offset).animateTo(0f, spring()) { offset = value }
+                                Animatable(dragDistance * direction).animateTo(0f, spring()) { offset = value }
+                                swipeSide = 0
                             }
                         }
                     }
                 }
             },
     ) {
-        val action = if (offset > 0f) start else end
-        if (offset != 0f && action != null) {
+        val action = if (swipeSide > 0) start else end
+        if (swipeSide != 0 && action != null) {
             Box(
                 Modifier.matchParentSize()
                     .drawWithContent {
-                        val left = if (offset * direction > 0f) 0f else size.width - abs(offset)
+                        val left = if (offset > 0f) 0f else size.width - abs(offset)
                         clipRect(left = left, right = left + abs(offset)) { this@drawWithContent.drawContent() }
                     }
                     .background(action.color)
                     .padding(horizontal = 10.dp),
-                contentAlignment = if (offset > 0f) Alignment.CenterStart else Alignment.CenterEnd,
+                contentAlignment = if (swipeSide > 0) Alignment.CenterStart else Alignment.CenterEnd,
             ) {
                 Column(
                     Modifier.scale(if (armed) 1.12f else 0.9f),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Icon(action.icon, null, Modifier.size(20.dp), tint = Color.White)
-                    Text(action.label, color = Color.White, style = MaterialTheme.typography.labelSmall)
+                    Icon(action.icon, null, Modifier.size(20.dp), tint = action.contentColor)
+                    Text(action.label, color = action.contentColor, style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
-        Box(Modifier.offset { IntOffset(offset.roundToInt(), 0) }) { content() }
+        Box(Modifier.graphicsLayer { translationX = offset }) { content() }
     }
 }

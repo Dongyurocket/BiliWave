@@ -333,15 +333,16 @@ class UpdateManager(context: Context) {
             supportedAbis: Array<String> = runCatching { Build.SUPPORTED_ABIS }.getOrDefault(emptyArray()),
         ): Boolean = validateInAppDownloadEligibility(info, supportedAbis) == null
 
-        fun verifyFileSha256(file: File, expectedHex: String): Boolean {
+        suspend fun verifyFileSha256(file: File, expectedHex: String): Boolean {
             val normalizedExpected = expectedHex.trim().lowercase()
             if (!SHA256_HEX_REGEX.matches(normalizedExpected)) return false
             if (!file.exists() || !file.isFile) return false
-            return runCatching {
+            return try {
                 val digest = MessageDigest.getInstance("SHA-256")
                 FileInputStream(file).use { input ->
                     val buffer = ByteArray(16 * 1024)
                     while (true) {
+                        coroutineContext.ensureActive()
                         val read = input.read(buffer)
                         if (read == -1) break
                         digest.update(buffer, 0, read)
@@ -349,7 +350,11 @@ class UpdateManager(context: Context) {
                 }
                 val actualHex = digest.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
                 actualHex == normalizedExpected
-            }.getOrDefault(false)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                false
+            }
         }
 
         fun cleanupStaleApks(cacheDir: File): Int {

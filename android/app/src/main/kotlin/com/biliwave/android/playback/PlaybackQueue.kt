@@ -256,24 +256,26 @@ data class PlaybackQueue(
                 source = source,
             )
         }
-        val clamped = startIndex.coerceIn(0, tracks.lastIndex)
+        val selectedId = tracks[startIndex.coerceIn(0, tracks.lastIndex)].id
+        val unique = tracks.distinctBy { it.id }
+        val clamped = unique.indexOfFirst { it.id == selectedId }
         if (playMode == PlayMode.SHUFFLE) {
-            val anchor = tracks[clamped]
-            val remaining = tracks.filterIndexed { index, _ -> index != clamped }
+            val anchor = unique[clamped]
+            val remaining = unique.filterIndexed { index, _ -> index != clamped }
             val shuffled = listOf(anchor) + fisherYatesShuffled(remaining, random)
             return PlaybackQueue(
                 items = shuffled,
                 currentIndex = 0,
                 playMode = PlayMode.SHUFFLE,
-                originalItems = tracks,
+                originalItems = unique,
                 source = source,
             )
         }
         return PlaybackQueue(
-            items = tracks,
+            items = unique,
             currentIndex = clamped,
             playMode = playMode,
-            originalItems = tracks,
+            originalItems = unique,
             source = source,
         )
     }
@@ -296,12 +298,13 @@ data class PlaybackQueue(
                 source = source,
             )
         }
-        val shuffled = fisherYatesShuffled(tracks, random)
+        val unique = tracks.distinctBy { it.id }
+        val shuffled = fisherYatesShuffled(unique, random)
         return PlaybackQueue(
             items = shuffled,
             currentIndex = 0,
             playMode = PlayMode.SHUFFLE,
-            originalItems = tracks,
+            originalItems = unique,
             source = source,
         )
     }
@@ -530,21 +533,13 @@ data class PlaybackQueue(
         val oldIdx = items.indexOfFirst { it.id == oldId }
         if (oldIdx < 0) return this
 
-        val duplicateIdx = items.indexOfFirst { it.id == realTrack.id }
-        val nextItems = items.toMutableList()
-        nextItems[oldIdx] = realTrack
-        var nextCurrentIndex = currentIndex
-        if (duplicateIdx >= 0 && duplicateIdx != oldIdx) {
-            nextItems.removeAt(duplicateIdx)
-            if (duplicateIdx < oldIdx) {
-                nextCurrentIndex -= 1
-            }
-        }
-
-        val nextOriginal = originalItems.ifEmpty { items }
+        val activeId = if (currentTrack?.id == oldId) realTrack.id else currentTrack?.id
+        fun promote(tracks: List<TrackItem>) = tracks
+            .filterNot { it.id == realTrack.id }
             .map { if (it.id == oldId) realTrack else it }
-            .distinctBy { it.id }
-
+        val nextItems = promote(items)
+        val nextCurrentIndex = nextItems.indexOfFirst { it.id == activeId }
+        val nextOriginal = promote(originalItems.ifEmpty { items })
         return copy(
             items = nextItems,
             originalItems = nextOriginal,

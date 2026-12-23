@@ -98,7 +98,7 @@ class UpdateManagerTest {
     }
 
     @Test
-    fun verifyFileSha256DetectsMatchAndMismatch() {
+    fun verifyFileSha256DetectsMatchAndMismatch() = kotlinx.coroutines.runBlocking {
         val sampleFile = tempFolder.newFile("sample.apk")
         val payload = "BiliWave-Android-Release-APK-Test-Payload".toByteArray(Charsets.UTF_8)
         sampleFile.writeBytes(payload)

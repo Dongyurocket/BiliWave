@@ -163,6 +163,10 @@ object BiliAuthDeepLinkHelper {
         matrix: QrMatrix,
         displayName: String = "BiliWave_QR_${System.currentTimeMillis()}.png",
     ): Result<Uri> = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            check(context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED) { "请允许存储权限后再保存二维码" }
+        }
         val (size, pixels) = renderQrMatrixToPixels(matrix)
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         bitmap.setPixels(pixels, 0, size, 0, 0, size, size)

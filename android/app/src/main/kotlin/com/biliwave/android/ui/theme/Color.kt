@@ -27,6 +27,7 @@ val BorderHairlineLight = Color(0x140F172A) // rgba(15,23,42, 0.08)
 val BorderSubtleLight = Color(0x0D0F172A) // rgba(15,23,42, 0.05)
 
 // Brand accents & soft containers (NEVER place cyan/info text on brandSoftContainer)
+// Bright accent for icons and text. Filled controls use BrandPrimaryFillDark.
 val BrandPrimaryDark = Color(0xFFFF4D6D)
 val BrandPrimaryFillDark = Color(0xFFE11D48) // #FFFFFF on #E11D48 = 4.7:1 AA
 val BrandSoftContainerDark = Color(0xFF2D141E)
