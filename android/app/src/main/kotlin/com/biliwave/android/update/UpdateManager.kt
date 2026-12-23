@@ -20,6 +20,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import kotlin.coroutines.coroutineContext
 
 sealed interface UpdateDownloadState {
@@ -77,10 +78,12 @@ class UpdateManager(context: Context) {
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
         onVerifying: () -> Unit = {},
     ): UpdateDownloadResult = withContext(Dispatchers.IO) {
-        val rawUrl = info.downloadUrl?.trim().orEmpty()
-        if (!isAllowedDownloadUrl(rawUrl)) {
-            return@withContext UpdateDownloadResult.Failed("不支持的下载地址，请通过浏览器前往发布页下载")
+        val preflightError = validateInAppDownloadEligibility(info)
+        if (preflightError != null) {
+            return@withContext UpdateDownloadResult.Failed(preflightError)
         }
+        val rawUrl = info.downloadUrl!!.trim()
+        val expectedSha = info.expectedSha256!!.trim()
 
         val updatesDir = File(appContext.cacheDir, UPDATES_DIR_NAME).apply { mkdirs() }
         val fileName = sanitizeApkFileName(info.assetName, info.latestVersion)
@@ -130,13 +133,11 @@ class UpdateManager(context: Context) {
             }
             onProgress(downloaded, if (expectedTotal > 0L) expectedTotal else downloaded)
 
-            val expectedSha = info.expectedSha256?.trim().orEmpty()
-            if (expectedSha.isNotEmpty()) {
-                onVerifying()
-                if (!verifyFileSha256(partFile, expectedSha)) {
-                    partFile.delete()
-                    return@withContext UpdateDownloadResult.Failed("安装包校验失败，已自动删除，请重试或通过浏览器下载")
-                }
+            // DEC-2 / AU-13: Strict Fail-Closed SHA-256 verification (never skip missing/blank hashes).
+            onVerifying()
+            if (!verifyFileSha256(partFile, expectedSha)) {
+                partFile.delete()
+                return@withContext UpdateDownloadResult.Failed("安装包校验失败，已自动删除，请重试或通过浏览器下载")
             }
 
             if (targetApk.exists()) targetApk.delete()
@@ -236,6 +237,7 @@ class UpdateManager(context: Context) {
         const val KEY_IGNORED_VERSION = "ignored_version"
         const val UPDATES_DIR_NAME = "updates"
         const val TARGET_ANDROID_ARM64 = "android_arm64"
+        const val REQUIRED_APK_ABI = "arm64-v8a"
         const val DEFAULT_THROTTLE_MS = 24L * 60L * 60L * 1000L
         const val AUTO_CHECK_STARTUP_DELAY_MS = 4_000L
 
@@ -293,6 +295,44 @@ class UpdateManager(context: Context) {
             return host in ALLOWED_DOWNLOAD_HOSTS
         }
 
+        fun isArm64Supported(
+            supportedAbis: Array<String> = runCatching { Build.SUPPORTED_ABIS }.getOrDefault(emptyArray()),
+        ): Boolean = supportedAbis.any { it.equals(REQUIRED_APK_ABI, ignoreCase = true) }
+
+        fun isValidSha256Hex(expectedHex: String?): Boolean {
+            val normalized = expectedHex?.trim()?.lowercase().orEmpty()
+            return SHA256_HEX_REGEX.matches(normalized)
+        }
+
+        /**
+         * Validates whether [info] is eligible for in-app APK download & install (`AU-13` / `DEC-2`):
+         * 1. Device must support `arm64-v8a` (otherwise redirect user to browser Release page).
+         * 2. Download URL must be HTTPS on an allowlisted GitHub Releases host.
+         * 3. `expectedSha256` must be present and valid 64-hex (Fail-Closed).
+         *
+         * Returns `null` when eligible, or a clear user-facing error message when blocked.
+         */
+        fun validateInAppDownloadEligibility(
+            info: UpdateCheckInfo,
+            supportedAbis: Array<String> = runCatching { Build.SUPPORTED_ABIS }.getOrDefault(emptyArray()),
+        ): String? {
+            if (!isArm64Supported(supportedAbis)) {
+                return "当前设备不支持 arm64-v8a 安装包，请通过浏览器前往 GitHub Release 页面手动下载"
+            }
+            if (!isAllowedDownloadUrl(info.downloadUrl)) {
+                return "不支持的下载地址，请通过浏览器前往发布页下载"
+            }
+            if (!isValidSha256Hex(info.expectedSha256)) {
+                return "未获取到官方 SHA-256 校验和，为保障安全已禁止应用内自动安装，请前往 GitHub Release 页面手动下载"
+            }
+            return null
+        }
+
+        fun canDownloadInApp(
+            info: UpdateCheckInfo,
+            supportedAbis: Array<String> = runCatching { Build.SUPPORTED_ABIS }.getOrDefault(emptyArray()),
+        ): Boolean = validateInAppDownloadEligibility(info, supportedAbis) == null
+
         fun verifyFileSha256(file: File, expectedHex: String): Boolean {
             val normalizedExpected = expectedHex.trim().lowercase()
             if (!SHA256_HEX_REGEX.matches(normalizedExpected)) return false
@@ -307,7 +347,7 @@ class UpdateManager(context: Context) {
                         digest.update(buffer, 0, read)
                     }
                 }
-                val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+                val actualHex = digest.digest().joinToString("") { String.format(Locale.US, "%02x", it) }
                 actualHex == normalizedExpected
             }.getOrDefault(false)
         }
@@ -342,10 +382,10 @@ class UpdateManager(context: Context) {
             if (value <= 0L) return ""
             val mb = value / (1024.0 * 1024.0)
             return if (mb >= 1.0) {
-                "${"%.1f".format(mb)} MB"
+                "${String.format(Locale.US, "%.1f", mb)} MB"
             } else {
                 val kb = (value / 1024.0).coerceAtLeast(1.0)
-                "${"%.0f".format(kb)} KB"
+                "${String.format(Locale.US, "%.0f", kb)} KB"
             }
         }
     }

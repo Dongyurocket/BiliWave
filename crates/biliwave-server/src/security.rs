@@ -1,6 +1,7 @@
 //! 本地服务安全中间件：会话令牌鉴权与收紧的同源 CORS 白名单（ADR-003）。
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::State;
@@ -8,9 +9,15 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, St
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use biliwave_core::hmac_sha256_hex;
 use serde_json::json;
 
 use crate::state::AppState;
+use crate::token::SessionToken;
+
+/// 作用域媒体流令牌默认有效期（10 分钟，`CD-15`）。
+pub const DEFAULT_MEDIA_TOKEN_TTL_SECS: u64 = 600;
+const MEDIA_TOKEN_PREFIX: &str = "m1";
 
 /// 会话令牌请求头名（小写匹配，HTTP 头名大小写不敏感）。
 pub(crate) const TOKEN_HEADER: &str = "x-biliwave-token";
@@ -138,12 +145,84 @@ pub(crate) fn query_token_allowed_for_route(method: &Method, path: &str) -> bool
         || path.starts_with("/api/cover/")
 }
 
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..ab.len() {
+        diff |= ab[i] ^ bb[i];
+    }
+    diff == 0
+}
+
+/// 签发绑定单个媒体路由路径与截止时间戳的短效 HMAC-SHA256 令牌（`CD-15` / ADR-003）。
+///
+/// 格式：`m1.<exp_unix_secs>.<64-hex-hmac>`，仅可用于指定 `path` 且在 `exp_unix_secs` 前有效。
+pub fn issue_media_token_at(token: &SessionToken, path: &str, exp_unix_secs: u64) -> String {
+    let payload = format!("media|v1|{path}|{exp_unix_secs}");
+    let sig = hmac_sha256_hex(token.as_bytes(), payload.as_bytes());
+    format!("{MEDIA_TOKEN_PREFIX}.{exp_unix_secs}.{sig}")
+}
+
+/// 签发有效期为 `ttl_secs` 秒的作用域媒体令牌。
+pub fn issue_media_token(token: &SessionToken, path: &str, ttl_secs: u64) -> String {
+    let exp = unix_now_secs().saturating_add(ttl_secs);
+    issue_media_token_at(token, path, exp)
+}
+
+/// 校验作用域媒体令牌：校验格式、路径绑定、未过期与常量时间 HMAC 签名。
+pub fn verify_media_token_at(
+    token: &SessionToken,
+    path: &str,
+    candidate: &str,
+    now_unix_secs: u64,
+) -> bool {
+    let mut parts = candidate.split('.');
+    let Some(prefix) = parts.next() else {
+        return false;
+    };
+    let Some(exp_str) = parts.next() else {
+        return false;
+    };
+    let Some(sig) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() || prefix != MEDIA_TOKEN_PREFIX || sig.len() != 64 {
+        return false;
+    }
+    let Ok(exp) = exp_str.parse::<u64>() else {
+        return false;
+    };
+    if exp < now_unix_secs {
+        return false;
+    }
+    let payload = format!("media|v1|{path}|{exp}");
+    let expected = hmac_sha256_hex(token.as_bytes(), payload.as_bytes());
+    constant_time_str_eq(&sig.to_ascii_lowercase(), &expected)
+}
+
+/// 以当前系统时间校验作用域媒体令牌。
+pub fn verify_media_token(token: &SessionToken, path: &str, candidate: &str) -> bool {
+    verify_media_token_at(token, path, candidate, unix_now_secs())
+}
+
 /// 判断请求是否携带合法会话令牌。
 ///
 /// 按以下顺序检查，任一命中即通过：
 /// 1. `X-BiliWave-Token` 请求头；
 /// 2. 同源 `Cookie` 中的 `biliwave_token=<hex>`；
-/// 3. 查询参数 `?token=<hex>`（**仅限**媒体流/视频流/封面/图片代理/首页 `GET` 路由）。
+/// 3. 查询参数 `?token=<scoped_media_token_or_hex>`（**仅限**媒体流/视频流/封面/图片代理/首页 `GET` 路由；
+///    支持短效 HMAC 作用域媒体令牌 `m1.<exp>.<hmac>`，同时向后兼容既有主令牌查询参数）。
 pub(crate) fn request_authorized(
     state: &AppState,
     method: &Method,
@@ -177,11 +256,15 @@ pub(crate) fn request_authorized(
         }
     }
 
-    // 3. 查询参数 ?token=<hex>（仅限媒体/封面/图片代理/首页 GET 路由）
+    // 3. 查询参数 ?token=...（仅限媒体/封面/图片代理/首页 GET 路由）
     if query_token_allowed_for_route(method, path) {
         if let Some(query) = query {
             if let Some(candidate) = query_param(query, TOKEN_QUERY) {
-                if state.session_token.matches_header(Some(candidate.trim())) {
+                let trimmed = candidate.trim();
+                if verify_media_token(&state.session_token, path, trimmed) {
+                    return true;
+                }
+                if state.session_token.matches_header(Some(trimmed)) {
                     return true;
                 }
             }
@@ -301,5 +384,29 @@ mod tests {
         assert!(!query_token_allowed_for_route(&Method::PATCH, "/api/settings"));
         assert!(!query_token_allowed_for_route(&Method::DELETE, "/api/tracks/tr_1"));
         assert!(!query_token_allowed_for_route(&Method::POST, "/api/img_proxy"));
+    }
+
+    #[test]
+    fn scoped_media_token_enforces_path_expiry_and_signature() {
+        let token = SessionToken::from_bytes([0x42; 32]);
+        let other_token = SessionToken::from_bytes([0x43; 32]);
+        let path = "/api/stream/tr_abc1234567";
+        let scoped = issue_media_token_at(&token, path, 2_000_000);
+
+        assert!(verify_media_token_at(&token, path, &scoped, 1_999_999));
+        assert!(verify_media_token_at(&token, path, &scoped, 2_000_000));
+        // 过期必须拒绝
+        assert!(!verify_media_token_at(&token, path, &scoped, 2_000_001));
+        // 跨路径重放必须拒绝
+        assert!(!verify_media_token_at(
+            &token,
+            "/api/stream/tr_other",
+            &scoped,
+            1_999_999
+        ));
+        // 伪造密钥或篡改签名必须拒绝
+        assert!(!verify_media_token_at(&other_token, path, &scoped, 1_999_999));
+        let tampered = format!("{}0", &scoped[..scoped.len() - 1]);
+        assert!(!verify_media_token_at(&token, path, &tampered, 1_999_999));
     }
 }

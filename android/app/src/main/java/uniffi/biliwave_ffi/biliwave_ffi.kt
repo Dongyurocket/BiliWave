@@ -792,6 +792,10 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -851,6 +855,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_items_json(`ptr`: Pointer,`folderId`: Long,`page`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_items_v2_json(`ptr`: Pointer,`mediaId`: RustBuffer.ByValue,`page`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_lyrics_json(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,`refresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_preview_lyrics_json(`ptr`: Pointer,`bvid`: RustBuffer.ByValue,`cid`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -870,6 +876,8 @@ internal interface UniffiLib : Library {
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_patch_track_json(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,`patchJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_poll_qr_login_json(`ptr`: Pointer,`qrKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_refresh_auth_status_json(`ptr`: Pointer,`refresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_audio_stream_fresh_json(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,`forceRefresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1039,6 +1047,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_items_json(
     ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_items_v2_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_lyrics_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_preview_lyrics_json(
@@ -1058,6 +1068,8 @@ internal interface UniffiLib : Library {
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_patch_track_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_poll_qr_login_json(
+    ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_refresh_auth_status_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_audio_stream_fresh_json(
     ): Short
@@ -1151,6 +1163,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_items_json() != 26975.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_items_v2_json() != 21809.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_lyrics_json() != 63658.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1166,7 +1181,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_load_library_json() != 46070.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_login_with_cookie_json() != 41268.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_login_with_cookie_json() != 9500.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_logout_json() != 55276.toShort()) {
@@ -1175,10 +1190,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_patch_settings_json() != 12931.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_patch_track_json() != 3232.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_patch_track_json() != 458.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_poll_qr_login_json() != 48571.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_refresh_auth_status_json() != 268.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_audio_stream_fresh_json() != 41454.toShort()) {
@@ -1671,6 +1689,11 @@ public interface BiliWaveFfiCoreInterface {
     fun `getFavoriteItemsJson`(`folderId`: kotlin.Long, `page`: kotlin.Long): kotlin.String
     
     /**
+     * Lists items inside a Bilibili favorite folder with pagination metadata (`{ items, hasMore }`).
+     */
+    fun `getFavoriteItemsV2Json`(`mediaId`: kotlin.String, `page`: kotlin.UInt): kotlin.String
+    
+    /**
      * Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB).
      */
     fun `getLyricsJson`(`trackId`: kotlin.String, `refresh`: kotlin.Boolean): kotlin.String
@@ -1698,6 +1721,9 @@ public interface BiliWaveFfiCoreInterface {
     /**
      * Logs in with raw Cookie string or `SESSDATA`. When `verify_remote` is true, validates against
      * Bilibili nav API; otherwise parses fields locally and stores in memory.
+     *
+     * Returns the updated `SettingsView` JSON enriched with normalized parsed credentials
+     * (`sessdata`, `biliJct`, `dedeUserId`) once so Android can persist exact parsed values in Keystore.
      */
     fun `loginWithCookieJson`(`rawCookieInput`: kotlin.String, `verifyRemote`: kotlin.Boolean): kotlin.String
     
@@ -1712,7 +1738,7 @@ public interface BiliWaveFfiCoreInterface {
     fun `patchSettingsJson`(`patchJson`: kotlin.String): kotlin.String
     
     /**
-     * Patches a track's editable fields (`title`, `artist`, `favorite`, `trimStart`, `trimEnd`, `lyricOffset`, `playCount`, `incrementPlayCount`).
+     * Patches a track's editable fields (`title`, `artist`, `album`, `favorite`, `trimStart`, `trimEnd`, `lyricOffset`, `playCount`, `incrementPlayCount`, `collectionId`, `collectionTitle`).
      */
     fun `patchTrackJson`(`trackId`: kotlin.String, `patchJson`: kotlin.String): kotlin.String
     
@@ -1721,6 +1747,12 @@ public interface BiliWaveFfiCoreInterface {
      * once so Android stores them in Android Keystore.
      */
     fun `pollQrLoginJson`(`qrKey`: kotlin.String): kotlin.String
+    
+    /**
+     * Refreshes and returns current Bilibili auth status (`{ loggedIn, hasCookie, user }`),
+     * persisting updated profile metadata or clearing expired cached `settings.user`.
+     */
+    fun `refreshAuthStatusJson`(`refresh`: kotlin.Boolean): kotlin.String
     
     /**
      * Resolves playable audio stream with explicit `force_refresh` control (`C-P1-5`):
@@ -2172,6 +2204,22 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
+     * Lists items inside a Bilibili favorite folder with pagination metadata (`{ items, hasMore }`).
+     */
+    @Throws(FfiException::class)override fun `getFavoriteItemsV2Json`(`mediaId`: kotlin.String, `page`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_items_v2_json(
+        it, FfiConverterString.lower(`mediaId`),FfiConverterUInt.lower(`page`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB).
      */
     @Throws(FfiException::class)override fun `getLyricsJson`(`trackId`: kotlin.String, `refresh`: kotlin.Boolean): kotlin.String {
@@ -2254,6 +2302,9 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
     /**
      * Logs in with raw Cookie string or `SESSDATA`. When `verify_remote` is true, validates against
      * Bilibili nav API; otherwise parses fields locally and stores in memory.
+     *
+     * Returns the updated `SettingsView` JSON enriched with normalized parsed credentials
+     * (`sessdata`, `biliJct`, `dedeUserId`) once so Android can persist exact parsed values in Keystore.
      */
     @Throws(FfiException::class)override fun `loginWithCookieJson`(`rawCookieInput`: kotlin.String, `verifyRemote`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
@@ -2301,7 +2352,7 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Patches a track's editable fields (`title`, `artist`, `favorite`, `trimStart`, `trimEnd`, `lyricOffset`, `playCount`, `incrementPlayCount`).
+     * Patches a track's editable fields (`title`, `artist`, `album`, `favorite`, `trimStart`, `trimEnd`, `lyricOffset`, `playCount`, `incrementPlayCount`, `collectionId`, `collectionTitle`).
      */
     @Throws(FfiException::class)override fun `patchTrackJson`(`trackId`: kotlin.String, `patchJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -2326,6 +2377,23 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_poll_qr_login_json(
         it, FfiConverterString.lower(`qrKey`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Refreshes and returns current Bilibili auth status (`{ loggedIn, hasCookie, user }`),
+     * persisting updated profile metadata or clearing expired cached `settings.user`.
+     */
+    @Throws(FfiException::class)override fun `refreshAuthStatusJson`(`refresh`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_refresh_auth_status_json(
+        it, FfiConverterBoolean.lower(`refresh`),_status)
 }
     }
     )

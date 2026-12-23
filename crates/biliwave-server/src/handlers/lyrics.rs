@@ -65,6 +65,9 @@ async fn get_preview_lyrics(
     else {
         return error_response(StatusCode::BAD_REQUEST, "缺少 bvid 参数");
     };
+    if !is_safe_track_id(&bvid) {
+        return error_response(StatusCode::BAD_REQUEST, "无效的 bvid 参数");
+    }
     let requested_cid = params
         .get("cid")
         .map(|value| value.trim().parse::<i64>().unwrap_or(0))

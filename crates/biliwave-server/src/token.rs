@@ -43,6 +43,11 @@ impl SessionToken {
         Ok(Self(out))
     }
 
+    /// 返回原始 32 字节令牌切片（供 HMAC-SHA256 作用域媒体令牌签发使用）。
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// 返回 64 位小写十六进制文本。
     pub fn to_hex(&self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";

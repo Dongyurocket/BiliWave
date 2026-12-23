@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.biliwave.android.BiliWaveApplication
 import com.biliwave.android.BuildConfig
 import com.biliwave.android.CoreInitState
+import com.biliwave.android.core.BiliAuthDeepLinkHelper
 import com.biliwave.android.core.BiliWaveCoreGateway
 import com.biliwave.android.core.CacheStatsData
 import com.biliwave.android.core.CollectionProgress
@@ -61,12 +62,15 @@ import com.biliwave.android.update.UpdateDownloadResult
 import com.biliwave.android.update.UpdateDownloadState
 import com.biliwave.android.update.UpdateInstallLaunchResult
 import com.biliwave.android.update.UpdateManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -75,6 +79,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class MainTab(val labelZh: String) {
     LIBRARY("曲库"),
@@ -190,6 +196,8 @@ data class BiliWaveUiState(
     val isLoadingDiscover: Boolean = false,
     val hasMoreDiscover: Boolean = true,
     val discoverError: String? = null,
+    val discoverLoadMoreError: String? = null,
+    val importingDiscoverKeys: Set<String> = emptySet(),
     val discoverMode: DiscoverRecommendMode = DiscoverRecommendMode.UPS,
     val selectedUpMid: String = "all",
     val upSortOrder: UpSortOrder = UpSortOrder.CLICK,
@@ -215,12 +223,14 @@ data class BiliWaveUiState(
     val showImportDialog: Boolean = false,
     val importInputText: String = "",
     val resolvedCandidates: List<ResolvedBiliCandidate> = emptyList(),
+    val resolveSessionId: Long = 0L,
     val isResolving: Boolean = false,
     // Lyrics search & custom editor
     val lyricSearchResults: List<LyricSearchResult> = emptyList(),
     val isSearchingLyrics: Boolean = false,
     // Auth modals
     val qrLoginState: QrLoginState? = null,
+    val isCreatingQr: Boolean = false,
     val showQrDialog: Boolean = false,
     val showCookieDialog: Boolean = false,
     // Library JSON export/import modal
@@ -268,18 +278,28 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(BiliWaveUiState())
     val uiState: StateFlow<BiliWaveUiState> = _uiState.asStateFlow()
 
+    private var qrCreateJob: Job? = null
     private var qrPollJob: Job? = null
+    private val qrPollInFlight = AtomicBoolean(false)
     private var discoverJob: Job? = null
+    private val discoverRequestId = AtomicLong(0L)
     private var searchJob: Job? = null
+    private val searchRequestId = AtomicLong(0L)
     private var favJob: Job? = null
+    private val favRequestId = AtomicLong(0L)
     private var resolveJob: Job? = null
+    private val resolveRequestId = AtomicLong(0L)
     private var lyricSearchJob: Job? = null
+    private val lyricSearchRequestId = AtomicLong(0L)
     private var autoUpdateJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var pendingShareText: String? = null
     private var hasLoadedInitialData = false
     private var playlistModeOverrideActive = false
     private val toastActionByNoticeId = LinkedHashMap<Long, () -> Unit>()
+    private var lastObservedProgressTrackId: String? = null
+    private var lastObservedProgressPosMs: Long = 0L
+    private var lastObservedProgressDurMs: Long = 0L
 
     init {
         _uiState.update { it.copy(autoCheckUpdate = updateManager.isAutoCheckEnabled()) }
@@ -295,28 +315,75 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(collectionProgressMap = progressMap) }
             }
         }
+        // Periodic throttled progress tracking during active playback
         viewModelScope.launch {
-            var lastTrackedTrackId: String? = null
-            var lastIsPlaying = false
             playbackController.progressState.collect { progress ->
                 val pbState = playbackController.state.value
                 val track = pbState.currentTrack
                 if (track == null || track.isPreview) {
-                    lastTrackedTrackId = null
-                    lastIsPlaying = false
+                    lastObservedProgressTrackId = null
+                    lastObservedProgressPosMs = 0L
+                    lastObservedProgressDurMs = 0L
                     return@collect
                 }
-                val isPlayingNow = pbState.isPlaying
-                val trackChanged = lastTrackedTrackId != null && lastTrackedTrackId != track.id
-                val pausedNow = lastIsPlaying && !isPlayingNow
-                lastTrackedTrackId = track.id
-                lastIsPlaying = isPlayingNow
+                val durMs = progress.durationMs.takeIf { it > 0L } ?: (track.duration * 1000L)
+                lastObservedProgressTrackId = track.id
+                lastObservedProgressPosMs = progress.currentPositionMs
+                lastObservedProgressDurMs = durMs
                 recordProgressForTrack(
                     track = track,
                     positionMs = progress.currentPositionMs,
-                    durationMs = progress.durationMs.takeIf { it > 0L } ?: (track.duration * 1000L),
-                    force = pausedNow || trackChanged,
+                    durationMs = durMs,
+                    force = false,
                 )
+            }
+        }
+        // AU-06: Independent play/pause & track-switch collector so pause/switch ALWAYS force-flushes
+        // progress even though `progressState` stops emitting when `!isPlaying`.
+        viewModelScope.launch {
+            var prevTrack: TrackItem? = null
+            var prevIsPlaying = false
+            playbackController.state
+                .map { it.currentTrack to it.isPlaying }
+                .distinctUntilChanged { old, new ->
+                    old.first?.id == new.first?.id && old.second == new.second
+                }
+                .collect { (curTrack, curIsPlaying) ->
+                    val prev = prevTrack
+                    if (prev != null && !prev.isPreview) {
+                        val trackChanged = prev.id != curTrack?.id
+                        val pausedNow = prevIsPlaying && !curIsPlaying && curTrack?.id == prev.id
+                        if (trackChanged || pausedNow) {
+                            val flushPosMs = if (lastObservedProgressTrackId == prev.id) {
+                                lastObservedProgressPosMs
+                            } else {
+                                playbackController.progressState.value.currentPositionMs
+                            }
+                            val flushDurMs = if (lastObservedProgressTrackId == prev.id && lastObservedProgressDurMs > 0L) {
+                                lastObservedProgressDurMs
+                            } else {
+                                playbackController.progressState.value.durationMs.takeIf { it > 0L }
+                                    ?: (prev.duration * 1000L)
+                            }
+                            recordProgressForTrack(
+                                track = prev,
+                                positionMs = flushPosMs,
+                                durationMs = flushDurMs,
+                                force = true,
+                            )
+                        }
+                    }
+                    prevTrack = curTrack
+                    prevIsPlaying = curIsPlaying
+                }
+        }
+        // AU-07: Sync live playCount increments from PlaybackController into uiState.tracks.
+        viewModelScope.launch {
+            playbackController.playCountIncremented.collect { updated ->
+                _uiState.update { st ->
+                    if (st.tracks.none { it.id == updated.id }) st
+                    else st.copy(tracks = st.tracks.map { if (it.id == updated.id) updated else it })
+                }
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -354,10 +421,36 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         app.retryInitialization()
     }
 
+    /**
+     * Lifecycle hook (`ON_STOP` / app backgrounding, `AU-06`) that immediately persists the
+     * active track's playback progress with `force = true`.
+     */
+    fun flushPlaybackProgress() {
+        val track = playbackController.state.value.currentTrack ?: return
+        if (track.isPreview) return
+        val progress = playbackController.progressState.value
+        val posMs = if (lastObservedProgressTrackId == track.id) {
+            maxOf(progress.currentPositionMs, lastObservedProgressPosMs)
+        } else {
+            progress.currentPositionMs
+        }
+        val durMs = progress.durationMs.takeIf { it > 0L }
+            ?: lastObservedProgressDurMs.takeIf { lastObservedProgressTrackId == track.id && it > 0L }
+            ?: (track.duration * 1000L)
+        recordProgressForTrack(
+            track = track,
+            positionMs = posMs,
+            durationMs = durMs,
+            force = true,
+        )
+    }
+
     fun refreshAll() {
         viewModelScope.launch {
-            runCatching {
+            var hasStoredCookie = false
+            runCatchingNonCancellation {
                 val snapshot = gateway.loadLibrary()
+                hasStoredCookie = snapshot.settings.hasCookie
                 mediaCacheManager.updateSettings(
                     autoCache = snapshot.settings.autoCache,
                     maxCacheMB = snapshot.settings.maxCacheMB,
@@ -387,6 +480,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 postError("加载曲库失败：${err.message ?: "未知错误"}")
             }
 
+            if (hasStoredCookie) {
+                refreshAuthStatus(refresh = true, silent = true)
+            }
             refreshDiscover(silent = true)
             refreshFavorites(silent = true)
         }
@@ -394,9 +490,15 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun selectTab(tab: MainTab) {
         _uiState.update { stateAfterSelectTab(it, tab) }
+        if (tab == MainTab.DISCOVER && shouldAutoRetryDiscoverOnTabSelect(_uiState.value)) {
+            refreshDiscover(silent = true)
+        }
         if (tab == MainTab.SETTINGS) {
             viewModelScope.launch(Dispatchers.IO) {
                 mediaCacheManager.refreshStats()
+            }
+            if (_uiState.value.settings.hasCookie) {
+                refreshAuthStatus(refresh = true, silent = true)
             }
         }
     }
@@ -612,6 +714,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 showImportDialog = true,
                 importInputText = extracted,
                 resolvedCandidates = emptyList(),
+                resolveSessionId = it.resolveSessionId + 1L,
             )
         }
         resolveImportUrl(extracted)
@@ -623,12 +726,14 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 showImportDialog = true,
                 importInputText = prefill,
                 resolvedCandidates = emptyList(),
+                resolveSessionId = it.resolveSessionId + 1L,
             )
         }
     }
 
     fun closeImportDialog() {
         resolveJob?.cancel()
+        resolveRequestId.incrementAndGet()
         _uiState.update {
             it.copy(showImportDialog = false, resolvedCandidates = emptyList(), isResolving = false)
         }
@@ -645,13 +750,22 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             return
         }
         resolveJob?.cancel()
+        val reqId = resolveRequestId.incrementAndGet()
         resolveJob = viewModelScope.launch {
             _uiState.update { it.copy(isResolving = true) }
-            runCatching { gateway.resolveBilibiliUrl(query) }
+            runCatchingNonCancellation { gateway.resolveBilibiliUrl(query) }
                 .onSuccess { list ->
-                    _uiState.update { it.copy(isResolving = false, resolvedCandidates = list) }
+                    if (resolveRequestId.get() != reqId) return@launch
+                    _uiState.update {
+                        it.copy(
+                            isResolving = false,
+                            resolvedCandidates = list,
+                            resolveSessionId = it.resolveSessionId + 1L,
+                        )
+                    }
                 }
                 .onFailure { err ->
+                    if (resolveRequestId.get() != reqId) return@launch
                     _uiState.update { it.copy(isResolving = false) }
                     postError("解析失败：${err.message ?: "未知错误"}")
                 }
@@ -921,59 +1035,67 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun addDiscoverItemToLibrary(item: DiscoverItem) {
+        val itemKey = item.identityKey()
+        if (itemKey in _uiState.value.importingDiscoverKeys) return
+        _uiState.update { it.copy(importingDiscoverKeys = it.importingDiscoverKeys + itemKey) }
         viewModelScope.launch {
-            runCatching {
-                val existing = _uiState.value.tracks.findLibraryTrackFor(item)
-                if (existing != null) {
-                    playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), existing)
-                    postMessage("已在曲库中", NoticeTone.INFO)
-                    return@runCatching
-                }
-                // Probe multi-P before blindly importing only P1 (plan §2.3 G4).
-                val resolved = if (item.bvid.isNotBlank()) {
-                    runCatching { gateway.resolveBilibiliUrl(item.bvid) }.getOrNull()
-                } else {
-                    null
-                }
-                if (resolved != null && resolved.size > 1) {
-                    _uiState.update {
-                        it.copy(
-                            showImportDialog = true,
-                            importInputText = item.bvid,
-                            resolvedCandidates = resolved,
-                            isResolving = false,
-                        )
+            try {
+                runCatchingNonCancellation {
+                    val existing = _uiState.value.tracks.findLibraryTrackFor(item)
+                    if (existing != null) {
+                        playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), existing)
+                        postMessage("已在曲库中", NoticeTone.INFO)
+                        return@runCatchingNonCancellation
                     }
-                    return@runCatching
-                }
-                if (resolved != null && resolved.size == 1) {
-                    val single = resolved.first()
-                    val added = importTracksAndPromote(
-                        inputs = listOf(
-                            TrackImportInput(
-                                source = "bilibili",
-                                bvid = single.bvid,
-                                cid = single.cid,
-                                page = single.page,
-                                title = single.title,
-                                artist = single.artist,
-                                album = single.album,
-                                cover = single.cover,
-                                duration = single.duration,
-                                sourceUrl = single.sourceUrl,
+                    // Probe multi-P before blindly importing only P1 (plan §2.3 G4).
+                    val resolved = if (item.bvid.isNotBlank()) {
+                        runCatchingNonCancellation { gateway.resolveBilibiliUrl(item.bvid) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    if (resolved != null && resolved.size > 1) {
+                        _uiState.update {
+                            it.copy(
+                                showImportDialog = true,
+                                importInputText = item.bvid,
+                                resolvedCandidates = resolved,
+                                resolveSessionId = it.resolveSessionId + 1L,
+                                isResolving = false,
+                            )
+                        }
+                        return@runCatchingNonCancellation
+                    }
+                    if (resolved != null && resolved.size == 1) {
+                        val single = resolved.first()
+                        val added = importTracksAndPromote(
+                            inputs = listOf(
+                                TrackImportInput(
+                                    source = "bilibili",
+                                    bvid = single.bvid,
+                                    cid = single.cid,
+                                    page = single.page,
+                                    title = single.title,
+                                    artist = single.artist,
+                                    album = single.album,
+                                    cover = single.cover,
+                                    duration = single.duration,
+                                    sourceUrl = single.sourceUrl,
+                                ),
                             ),
-                        ),
-                        previewRefs = listOf(Triple(previewTrackId(item.bvid, item.cid), item.bvid, item.cid)),
-                    )
-                    if (added.isNotEmpty()) {
-                        postSuccess("已加入曲库")
-                        return@runCatching
+                            previewRefs = listOf(Triple(previewTrackId(item.bvid, item.cid), item.bvid, item.cid)),
+                        )
+                        if (added.isNotEmpty()) {
+                            postSuccess("已加入曲库")
+                            return@runCatchingNonCancellation
+                        }
                     }
+                    importDiscoverItems(listOf(item))
+                    postSuccess("已加入曲库")
+                }.onFailure { err ->
+                    postError("加入曲库失败：${err.message ?: "未知错误"}")
                 }
-                importDiscoverItems(listOf(item))
-                postSuccess("已加入曲库")
-            }.onFailure { err ->
-                postError("加入曲库失败：${err.message ?: "未知错误"}")
+            } finally {
+                _uiState.update { it.copy(importingDiscoverKeys = it.importingDiscoverKeys - itemKey) }
             }
         }
     }
@@ -1254,6 +1376,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 showImportDialog = true,
                 importInputText = clean,
                 resolvedCandidates = emptyList(),
+                resolveSessionId = it.resolveSessionId + 1L,
             )
         }
         resolveImportUrl(clean)
@@ -1307,15 +1430,11 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         resumeFromProgress: Boolean = true,
         startTrack: TrackItem? = null,
     ) {
-        val orderedTracks = if (startTrack != null) {
-            collection.tracks
-        } else {
-            LibraryCollectionGrouper.sortCollectionTracks(
-                collection.tracks,
-                collection.kind,
-                reversed = false,
-            )
-        }
+        val orderedTracks = resolveCollectionPlaybackOrder(
+            collection = collection,
+            startTrack = startTrack,
+            reversedCollectionKeys = _uiState.value.reversedCollectionKeys,
+        )
         if (orderedTracks.isEmpty()) return
 
         val (startIdx, resumePosMs) = if (startTrack != null) {
@@ -1431,6 +1550,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 showImportDialog = true,
                 importInputText = collection.bvid,
                 resolvedCandidates = emptyList(),
+                resolveSessionId = it.resolveSessionId + 1L,
             )
         }
         resolveImportUrl(collection.bvid)
@@ -1838,18 +1958,25 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun searchLyricsForCurrentTrack(query: String) {
         val track = playbackController.state.value.currentTrack ?: return
+        if (!canMutateLyricsForTrack(track)) {
+            postMessage("试听曲目请先加入曲库后再搜索替换歌词", NoticeTone.INFO)
+            return
+        }
         val q = query.trim().ifEmpty { track.title }
         lyricSearchJob?.cancel()
+        val reqId = lyricSearchRequestId.incrementAndGet()
         lyricSearchJob = viewModelScope.launch {
             _uiState.update { it.copy(isSearchingLyrics = true) }
-            runCatching { gateway.searchLyrics(track.id, q) }
+            runCatchingNonCancellation { gateway.searchLyrics(track.id, q) }
                 .onSuccess { results ->
+                    if (lyricSearchRequestId.get() != reqId) return@launch
                     _uiState.update { it.copy(isSearchingLyrics = false, lyricSearchResults = results) }
                     if (results.isEmpty()) {
                         postMessage("未找到匹配歌词，可尝试简化关键词", NoticeTone.INFO)
                     }
                 }
                 .onFailure { err ->
+                    if (lyricSearchRequestId.get() != reqId) return@launch
                     _uiState.update { it.copy(isSearchingLyrics = false) }
                     postError("搜索歌词失败：${err.message ?: "未知错误"}")
                 }
@@ -1858,10 +1985,14 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun applyLyricCandidate(candidate: LyricSearchResult) {
         val track = playbackController.state.value.currentTrack ?: return
+        if (!canMutateLyricsForTrack(track)) {
+            postMessage("试听曲目请先加入曲库后再保存歌词", NoticeTone.INFO)
+            return
+        }
         val offset = playbackController.state.value.lyricOffsetSec
         val payload = UniffiCoreGateway.buildCandidateSavePayload(candidate)
         viewModelScope.launch {
-            runCatching { gateway.saveLyrics(track.id, payload, offset) }
+            runCatchingNonCancellation { gateway.saveLyrics(track.id, payload, offset) }
                 .onSuccess { doc ->
                     playbackController.applySavedLyrics(doc)
                     postSuccess("已切换歌词")
@@ -1874,6 +2005,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun saveCustomLyricsForCurrentTrack(rawText: String) {
         val track = playbackController.state.value.currentTrack ?: return
+        if (!canMutateLyricsForTrack(track)) {
+            postMessage("试听曲目请先加入曲库后再保存自定义歌词", NoticeTone.INFO)
+            return
+        }
         val clean = rawText.trim()
         if (clean.isEmpty()) {
             postError("歌词内容不能为空")
@@ -1881,7 +2016,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
         val offset = playbackController.state.value.lyricOffsetSec
         viewModelScope.launch {
-            runCatching { gateway.saveLyrics(track.id, clean, offset) }
+            runCatchingNonCancellation { gateway.saveLyrics(track.id, clean, offset) }
                 .onSuccess { doc ->
                     playbackController.applySavedLyrics(doc)
                     postSuccess("已保存自定义歌词（${doc.lines.size} 行）")
@@ -1895,11 +2030,22 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun deleteAndRefreshLyricsForCurrentTrack() {
         val track = playbackController.state.value.currentTrack ?: return
         viewModelScope.launch {
-            runCatching {
-                gateway.deleteLyrics(track.id)
-                val fresh = gateway.getLyrics(track.id, refresh = true)
-                playbackController.applySavedLyrics(fresh)
-                postSuccess(if (fresh.lines.isNotEmpty()) "已重新匹配歌词" else "已清除自定义歌词")
+            runCatchingNonCancellation {
+                if (track.isPreview) {
+                    val fresh = gateway.getPreviewLyrics(
+                        bvid = track.bvid,
+                        cid = track.cid,
+                        title = track.title,
+                        artist = track.artist,
+                    )
+                    playbackController.applySavedLyrics(fresh)
+                    postSuccess(if (fresh.lines.isNotEmpty()) "已重新获取试听歌词" else "暂无匹配歌词")
+                } else {
+                    gateway.deleteLyrics(track.id)
+                    val fresh = gateway.getLyrics(track.id, refresh = true)
+                    playbackController.applySavedLyrics(fresh)
+                    postSuccess(if (fresh.lines.isNotEmpty()) "已重新匹配歌词" else "已清除自定义歌词")
+                }
             }.onFailure { err ->
                 postError("重刷歌词失败：${err.message ?: "未知错误"}")
             }
@@ -2122,29 +2268,44 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun selectDiscoverMode(mode: DiscoverRecommendMode) {
         if (_uiState.value.discoverMode == mode) return
-        _uiState.update { it.copy(discoverMode = mode) }
+        _uiState.update { stateAfterDiscoverChannelChange(it, discoverMode = mode) }
         refreshDiscover()
     }
 
     fun selectUpFilter(upMid: String) {
         val clean = upMid.trim().ifBlank { "all" }
         if (_uiState.value.selectedUpMid == clean) return
-        _uiState.update { it.copy(selectedUpMid = clean) }
-        if (_uiState.value.discoverMode == DiscoverRecommendMode.UPS) refreshDiscover()
+        val isUpsMode = _uiState.value.discoverMode == DiscoverRecommendMode.UPS
+        _uiState.update {
+            if (isUpsMode) stateAfterDiscoverChannelChange(it, selectedUpMid = clean)
+            else it.copy(selectedUpMid = clean)
+        }
+        if (isUpsMode) refreshDiscover()
     }
 
     fun selectUpSortOrder(order: UpSortOrder) {
         if (_uiState.value.upSortOrder == order) return
-        _uiState.update { it.copy(upSortOrder = order) }
-        if (_uiState.value.discoverMode == DiscoverRecommendMode.UPS) refreshDiscover()
+        val isUpsMode = _uiState.value.discoverMode == DiscoverRecommendMode.UPS
+        _uiState.update {
+            if (isUpsMode) stateAfterDiscoverChannelChange(it, upSortOrder = order)
+            else it.copy(upSortOrder = order)
+        }
+        if (isUpsMode) refreshDiscover()
     }
 
     fun refreshDiscover(silent: Boolean = false) {
         discoverJob?.cancel()
+        val reqId = discoverRequestId.incrementAndGet()
         val request = resolveDiscoverFeedRequest(_uiState.value, page = 1)
         discoverJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingDiscover = true, discoverError = null) }
-            runCatching {
+            _uiState.update {
+                it.copy(
+                    isLoadingDiscover = true,
+                    discoverError = null,
+                    discoverLoadMoreError = null,
+                )
+            }
+            runCatchingNonCancellation {
                 gateway.getDiscoverFeed(
                     category = request.mode.wireValue,
                     page = request.page,
@@ -2153,6 +2314,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 )
             }
                 .onSuccess { list ->
+                    if (discoverRequestId.get() != reqId) return@launch
                     _uiState.update {
                         it.copy(
                             discoverItems = list,
@@ -2160,13 +2322,84 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             isLoadingDiscover = false,
                             hasMoreDiscover = list.isNotEmpty(),
                             discoverError = null,
+                            discoverLoadMoreError = null,
                         )
                     }
                 }
                 .onFailure { err ->
+                    if (discoverRequestId.get() != reqId) return@launch
                     val detail = err.message ?: "网络连接失败，请稍后重试"
-                    _uiState.update { it.copy(isLoadingDiscover = false, discoverError = detail) }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingDiscover = false,
+                            discoverError = detail,
+                            discoverLoadMoreError = null,
+                        )
+                    }
                     if (!silent) postError("刷新推荐失败：$detail")
+                }
+        }
+    }
+
+    /**
+     * Advances Discover recommendations to the next batch (`discoverPage + 1`), automatically
+     * wrapping back to `page = 1` when the next page is empty (matching desktop `web/app.js`, `LD-11`).
+     */
+    fun nextDiscoverBatch() {
+        discoverJob?.cancel()
+        val reqId = discoverRequestId.incrementAndGet()
+        val targetPage = _uiState.value.discoverPage.coerceAtLeast(1) + 1
+        val request = resolveDiscoverFeedRequest(_uiState.value, page = targetPage)
+        discoverJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingDiscover = true,
+                    discoverError = null,
+                    discoverLoadMoreError = null,
+                )
+            }
+            runCatchingNonCancellation {
+                val nextItems = gateway.getDiscoverFeed(
+                    category = request.mode.wireValue,
+                    page = targetPage,
+                    upMid = request.upMid,
+                    order = request.order.wireValue,
+                )
+                if (nextItems.isNotEmpty()) {
+                    targetPage to nextItems
+                } else {
+                    val wrapped = gateway.getDiscoverFeed(
+                        category = request.mode.wireValue,
+                        page = 1,
+                        upMid = request.upMid,
+                        order = request.order.wireValue,
+                    )
+                    1 to wrapped
+                }
+            }
+                .onSuccess { (effectivePage, list) ->
+                    if (discoverRequestId.get() != reqId) return@launch
+                    _uiState.update {
+                        it.copy(
+                            discoverItems = list,
+                            discoverPage = effectivePage,
+                            isLoadingDiscover = false,
+                            hasMoreDiscover = list.isNotEmpty(),
+                            discoverError = null,
+                            discoverLoadMoreError = null,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (discoverRequestId.get() != reqId) return@launch
+                    val detail = err.message ?: "换一批失败，请稍后重试"
+                    _uiState.update { st ->
+                        st.copy(
+                            isLoadingDiscover = false,
+                            discoverError = if (st.discoverItems.isEmpty()) detail else st.discoverError,
+                        )
+                    }
+                    postError("换一批失败：$detail")
                 }
         }
     }
@@ -2176,9 +2409,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         if (st.isLoadingDiscover || !st.hasMoreDiscover) return
         val request = resolveDiscoverFeedRequest(st, page = st.discoverPage + 1)
         discoverJob?.cancel()
+        val reqId = discoverRequestId.incrementAndGet()
         discoverJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingDiscover = true, discoverError = null) }
-            runCatching {
+            _uiState.update { it.copy(isLoadingDiscover = true, discoverLoadMoreError = null) }
+            runCatchingNonCancellation {
                 gateway.getDiscoverFeed(
                     category = request.mode.wireValue,
                     page = request.page,
@@ -2187,6 +2421,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 )
             }
                 .onSuccess { more ->
+                    if (discoverRequestId.get() != reqId) return@launch
                     _uiState.update { current ->
                         val existingKeys = current.discoverItems.map { it.identityKey() }.toHashSet()
                         val fresh = more.filter { existingKeys.add(it.identityKey()) }
@@ -2195,13 +2430,19 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             discoverPage = request.page,
                             isLoadingDiscover = false,
                             hasMoreDiscover = fresh.isNotEmpty(),
-                            discoverError = null,
+                            discoverLoadMoreError = null,
                         )
                     }
                 }
                 .onFailure { err ->
+                    if (discoverRequestId.get() != reqId) return@launch
                     val detail = err.message ?: "加载更多推荐失败"
-                    _uiState.update { it.copy(isLoadingDiscover = false, discoverError = detail) }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingDiscover = false,
+                            discoverLoadMoreError = detail,
+                        )
+                    }
                     postError("加载更多推荐失败：$detail")
                 }
         }
@@ -2213,6 +2454,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun clearSearchQuery() {
         searchJob?.cancel()
+        searchRequestId.incrementAndGet()
         _uiState.update {
             it.copy(
                 searchQuery = "",
@@ -2246,6 +2488,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         recordSearchHistory(q)
         val request = resolveSearchRequest(_uiState.value.copy(searchQuery = q), page = 1)
         searchJob?.cancel()
+        val reqId = searchRequestId.incrementAndGet()
         searchJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -2256,7 +2499,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     searchError = null,
                 )
             }
-            runCatching {
+            runCatchingNonCancellation {
                 gateway.searchBilibili(
                     keyword = request.keyword,
                     page = request.page,
@@ -2264,6 +2507,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 )
             }
                 .onSuccess { results ->
+                    if (searchRequestId.get() != reqId) return@launch
                     _uiState.update {
                         it.copy(
                             searchResults = results,
@@ -2275,6 +2519,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 .onFailure { err ->
+                    if (searchRequestId.get() != reqId) return@launch
                     val detail = err.message ?: "网络请求失败，请检查网络后重试"
                     _uiState.update {
                         it.copy(
@@ -2304,9 +2549,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         if (q.isEmpty() || st.isSearching || !st.hasMoreSearch) return
         val request = resolveSearchRequest(st, page = st.searchPage + 1)
         searchJob?.cancel()
+        val reqId = searchRequestId.incrementAndGet()
         searchJob = viewModelScope.launch {
             _uiState.update { it.copy(isSearching = true, searchError = null) }
-            runCatching {
+            runCatchingNonCancellation {
                 gateway.searchBilibili(
                     keyword = request.keyword,
                     page = request.page,
@@ -2314,6 +2560,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 )
             }
                 .onSuccess { more ->
+                    if (searchRequestId.get() != reqId) return@launch
                     _uiState.update { current ->
                         val existingKeys = current.searchResults.map { it.identityKey() }.toHashSet()
                         val fresh = more.filter { existingKeys.add(it.identityKey()) }
@@ -2327,6 +2574,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 .onFailure { err ->
+                    if (searchRequestId.get() != reqId) return@launch
                     val detail = err.message ?: "加载更多搜索结果失败"
                     _uiState.update { it.copy(isSearching = false, searchError = detail) }
                     postError("加载更多搜索结果失败：$detail")
@@ -2347,19 +2595,24 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshFavorites(silent: Boolean = false) {
         favJob?.cancel()
+        val reqId = favRequestId.incrementAndGet()
         favJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingFav = true, favError = null) }
-            runCatching { gateway.getFavoriteFolders() }
+            runCatchingNonCancellation { gateway.getFavoriteFolders() }
                 .onSuccess { folders ->
+                    if (favRequestId.get() != reqId) return@launch
                     val targetFolderId = _uiState.value.selectedFavFolderId
                         ?.takeIf { id -> folders.any { it.id == id } }
                         ?: folders.firstOrNull()?.id
                     var itemsErr: String? = null
-                    val favItems = targetFolderId?.let {
-                        runCatching { gateway.getFavoriteItems(it, page = 1) }
+                    val favPageResult = targetFolderId?.let {
+                        runCatchingNonCancellation { gateway.getFavoriteItemsV2(it, page = 1) }
                             .onFailure { e -> itemsErr = e.message ?: "加载收藏夹内容失败" }
-                            .getOrDefault(emptyList())
-                    }.orEmpty()
+                            .getOrNull()
+                    }
+                    if (favRequestId.get() != reqId) return@launch
+                    val favItems = favPageResult?.items.orEmpty()
+                    val hasMore = favPageResult?.hasMore ?: false
                     _uiState.update {
                         it.copy(
                             favFolders = folders,
@@ -2367,7 +2620,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             favItems = favItems,
                             favPage = 1,
                             isLoadingFav = false,
-                            hasMoreFav = favItems.size >= 20,
+                            hasMoreFav = hasMore,
                             favError = itemsErr,
                             favSelectionMode = false,
                             favSelectedKeys = emptySet(),
@@ -2375,6 +2628,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 .onFailure { err ->
+                    if (favRequestId.get() != reqId) return@launch
                     val detail = err.message ?: "网络连接失败，请稍后重试"
                     _uiState.update { it.copy(isLoadingFav = false, favError = if (silent && !it.settings.hasCookie) null else detail) }
                     if (!silent) postError("加载收藏夹失败：$detail")
@@ -2384,29 +2638,34 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun selectFavFolder(folderId: Long) {
         favJob?.cancel()
+        val reqId = favRequestId.incrementAndGet()
         favJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     selectedFavFolderId = folderId,
                     isLoadingFav = true,
+                    favItems = emptyList(),
                     favPage = 1,
+                    hasMoreFav = false,
                     favError = null,
                     favSelectedKeys = emptySet(),
                 )
             }
-            runCatching { gateway.getFavoriteItems(folderId, page = 1) }
-                .onSuccess { items ->
+            runCatchingNonCancellation { gateway.getFavoriteItemsV2(folderId, page = 1) }
+                .onSuccess { pageResult ->
+                    if (favRequestId.get() != reqId) return@launch
                     _uiState.update {
                         it.copy(
-                            favItems = items,
+                            favItems = pageResult.items,
                             favPage = 1,
                             isLoadingFav = false,
-                            hasMoreFav = items.size >= 20,
+                            hasMoreFav = pageResult.hasMore,
                             favError = null,
                         )
                     }
                 }
                 .onFailure { err ->
+                    if (favRequestId.get() != reqId) return@launch
                     val detail = err.message ?: "加载收藏夹内容失败"
                     _uiState.update { it.copy(isLoadingFav = false, favItems = emptyList(), hasMoreFav = false, favError = detail) }
                     postError("加载收藏夹内容失败：$detail")
@@ -2420,23 +2679,26 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         if (st.isLoadingFav || !st.hasMoreFav) return
         val nextPage = st.favPage + 1
         favJob?.cancel()
+        val reqId = favRequestId.incrementAndGet()
         favJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingFav = true, favError = null) }
-            runCatching { gateway.getFavoriteItems(folderId, page = nextPage) }
-                .onSuccess { more ->
+            runCatchingNonCancellation { gateway.getFavoriteItemsV2(folderId, page = nextPage) }
+                .onSuccess { pageResult ->
+                    if (favRequestId.get() != reqId) return@launch
                     _uiState.update { current ->
                         val existingKeys = current.favItems.map { it.identityKey() }.toHashSet()
-                        val fresh = more.filter { existingKeys.add(it.identityKey()) }
+                        val fresh = pageResult.items.filter { existingKeys.add(it.identityKey()) }
                         current.copy(
                             favItems = current.favItems + fresh,
                             favPage = nextPage,
                             isLoadingFav = false,
-                            hasMoreFav = fresh.size >= 20,
+                            hasMoreFav = pageResult.hasMore,
                             favError = null,
                         )
                     }
                 }
                 .onFailure { err ->
+                    if (favRequestId.get() != reqId) return@launch
                     val detail = err.message ?: "加载更多收藏失败"
                     _uiState.update { it.copy(isLoadingFav = false, favError = detail) }
                     postError("加载更多收藏失败：$detail")
@@ -2515,7 +2777,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             return
         }
         viewModelScope.launch {
-            runCatching { gateway.addPriorityUp(clean) }
+            runCatchingNonCancellation { gateway.addPriorityUp(clean) }
                 .onSuccess { result ->
                     val snapshot = gateway.loadLibrary()
                     _uiState.update {
@@ -2542,7 +2804,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun deletePriorityUp(mid: Long) {
         viewModelScope.launch {
-            runCatching { gateway.deletePriorityUp(mid) }
+            runCatchingNonCancellation { gateway.deletePriorityUp(mid) }
                 .onSuccess {
                     val snapshot = gateway.loadLibrary()
                     _uiState.update { st ->
@@ -2652,14 +2914,24 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startQrLogin() {
+        qrCreateJob?.cancel()
         stopQrAutoPolling()
-        viewModelScope.launch {
-            runCatching { gateway.createQrLogin() }
+        qrPollInFlight.set(false)
+        _uiState.update { it.copy(isCreatingQr = true) }
+        qrCreateJob = viewModelScope.launch {
+            runCatchingNonCancellation { gateway.createQrLogin() }
                 .onSuccess { state ->
-                    _uiState.update { it.copy(showQrDialog = true, qrLoginState = state) }
+                    _uiState.update {
+                        it.copy(
+                            isCreatingQr = false,
+                            showQrDialog = true,
+                            qrLoginState = state,
+                        )
+                    }
                     startQrAutoPolling()
                 }
                 .onFailure { err ->
+                    _uiState.update { it.copy(isCreatingQr = false) }
                     postError("创建二维码失败：${err.message ?: "未知错误"}")
                 }
         }
@@ -2674,6 +2946,46 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         if (current.qrKey.isBlank()) return
         viewModelScope.launch {
             pollQrOnce(current.qrKey)
+        }
+    }
+
+    /**
+     * Convenience hook (`LD-01`) launching the current QR authorization URL inside the installed
+     * Bilibili app (`bilibili://browser/?url=...`), falling back to browser when unavailable.
+     */
+    fun openCurrentQrAuthInBilibiliApp(context: Context): BiliAuthDeepLinkHelper.AuthLaunchResult {
+        val qrUrl = _uiState.value.qrLoginState?.qrUrl.orEmpty()
+        val result = BiliAuthDeepLinkHelper.openAuthUrl(context, qrUrl)
+        when (result) {
+            BiliAuthDeepLinkHelper.AuthLaunchResult.OPENED_IN_BILI_APP ->
+                postMessage("已调起哔哩哔哩客户端，请在 App 中确认登录", NoticeTone.INFO)
+            BiliAuthDeepLinkHelper.AuthLaunchResult.OPENED_IN_BROWSER ->
+                postMessage("未检测到哔哩哔哩客户端，可保存二维码后在 App 扫一扫相册登录", NoticeTone.INFO)
+            BiliAuthDeepLinkHelper.AuthLaunchResult.FAILED ->
+                postError("无法打开授权链接，请保存二维码到相册后扫码")
+        }
+        return result
+    }
+
+    /**
+     * Convenience hook (`LD-01`) exporting the current login QR code as a PNG into Gallery
+     * (`Pictures/BiliWave`) via `MediaStore`.
+     */
+    fun saveCurrentQrToGallery(context: Context = app) {
+        val qrUrl = _uiState.value.qrLoginState?.qrUrl.orEmpty()
+        if (qrUrl.isBlank()) {
+            postError("二维码尚未生成，请稍候重试")
+            return
+        }
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                BiliAuthDeepLinkHelper.saveQrUrlToGallery(context, qrUrl)
+            }
+            saved.onSuccess {
+                postSuccess("二维码已保存到相册，请在哔哩哔哩「扫一扫 → 相册」确认登录")
+            }.onFailure { err ->
+                postError("保存二维码失败：${err.message ?: "未知错误"}")
+            }
         }
     }
 
@@ -2693,39 +3005,45 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     private suspend fun pollQrOnce(qrKey: String) {
-        runCatching { gateway.pollQrLogin(qrKey) }
-            .onSuccess { polled ->
-                var mergedState: QrLoginState? = null
-                _uiState.update { ui ->
-                    val current = ui.qrLoginState
-                    if (current == null || (current.qrKey.isNotBlank() && current.qrKey != qrKey)) {
-                        ui
-                    } else {
-                        val merged = current.mergePollResult(polled)
-                        mergedState = merged
-                        ui.copy(qrLoginState = merged)
+        // LD-04: Prevent manual refresh and 2s auto-poll from racing on one-time qrcode_key.
+        if (!qrPollInFlight.compareAndSet(false, true)) return
+        try {
+            runCatchingNonCancellation { gateway.pollQrLogin(qrKey) }
+                .onSuccess { polled ->
+                    var mergedState: QrLoginState? = null
+                    _uiState.update { ui ->
+                        val current = ui.qrLoginState
+                        if (current == null || (current.qrKey.isNotBlank() && current.qrKey != qrKey)) {
+                            ui
+                        } else {
+                            val merged = current.mergePollResult(polled)
+                            mergedState = merged
+                            ui.copy(qrLoginState = merged)
+                        }
+                    }
+                    val resolved = mergedState ?: return@onSuccess
+                    when (resolved.status) {
+                        QrLoginStatus.CONFIRMED -> {
+                            stopQrAutoPolling()
+                            _uiState.update { it.copy(showQrDialog = false) }
+                            refreshAll()
+                            postSuccess("B 站扫码登录成功")
+                        }
+                        QrLoginStatus.EXPIRED, QrLoginStatus.ERROR -> {
+                            stopQrAutoPolling()
+                        }
+                        else -> Unit
                     }
                 }
-                val resolved = mergedState ?: return@onSuccess
-                when (resolved.status) {
-                    QrLoginStatus.CONFIRMED -> {
-                        stopQrAutoPolling()
-                        _uiState.update { it.copy(showQrDialog = false) }
-                        refreshAll()
-                        postSuccess("B 站扫码登录成功")
+                .onFailure { err ->
+                    _uiState.update { ui ->
+                        val current = ui.qrLoginState ?: return@update ui
+                        ui.copy(qrLoginState = current.copy(message = "网络波动，将继续自动检测：${err.message ?: ""}"))
                     }
-                    QrLoginStatus.EXPIRED, QrLoginStatus.ERROR -> {
-                        stopQrAutoPolling()
-                    }
-                    else -> Unit
                 }
-            }
-            .onFailure { err ->
-                _uiState.update { ui ->
-                    val current = ui.qrLoginState ?: return@update ui
-                    ui.copy(qrLoginState = current.copy(message = "网络波动，将继续自动检测：${err.message ?: ""}"))
-                }
-            }
+        } finally {
+            qrPollInFlight.set(false)
+        }
     }
 
     private fun stopQrAutoPolling() {
@@ -2734,8 +3052,11 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun closeQrDialog() {
+        qrCreateJob?.cancel()
+        qrCreateJob = null
         stopQrAutoPolling()
-        _uiState.update { it.copy(showQrDialog = false) }
+        qrPollInFlight.set(false)
+        _uiState.update { it.copy(isCreatingQr = false, showQrDialog = false) }
     }
 
     fun openCookieDialog(open: Boolean) {
@@ -2744,14 +3065,44 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun submitCookieLogin(sessdata: String, biliJct: String, dedeUserId: String) {
         viewModelScope.launch {
-            runCatching {
+            runCatchingNonCancellation {
                 val updated = gateway.loginWithCookie(sessdata, biliJct, dedeUserId)
                 _uiState.update { it.copy(settings = updated, showCookieDialog = false) }
+                // LD-06(a): Refresh both favorites and discover after login so risk-blocked feeds recover.
                 refreshFavorites(silent = true)
+                refreshDiscover(silent = true)
                 postSuccess("登录成功")
             }.onFailure { err ->
                 postError("登录失败：${err.message ?: "Cookie 无效或已过期"}")
             }
+        }
+    }
+
+    /**
+     * Refreshes Bilibili session validity against `/x/web-interface/nav` (`LD-06(c)`),
+     * clearing stale `settings.user` when cookies expire (`-101`) or healing missing profile info.
+     */
+    fun refreshAuthStatus(refresh: Boolean = true, silent: Boolean = true) {
+        viewModelScope.launch {
+            runCatchingNonCancellation { gateway.refreshAuthStatus(refresh) }
+                .onSuccess { status ->
+                    _uiState.update { st ->
+                        val nextUid = status.user?.mid?.takeIf { it > 0L }?.toString()
+                            ?: if (status.hasCookie) st.settings.dedeUserId else ""
+                        st.copy(
+                            settings = st.settings.copy(
+                                hasCookie = status.hasCookie,
+                                user = status.user,
+                                dedeUserId = nextUid,
+                            ),
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (!silent) {
+                        postError("刷新账号状态失败：${err.message ?: "请检查网络后重试"}")
+                    }
+                }
         }
     }
 
@@ -2873,7 +3224,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             ) {
                 return@launch
             }
-            runCatching {
+            runCatchingNonCancellation {
                 gateway.checkUpdate(
                     currentVersion = BuildConfig.VERSION_NAME,
                     target = UpdateManager.TARGET_ANDROID_ARM64,
@@ -2904,7 +3255,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         if (_uiState.value.isCheckingUpdate) return
         viewModelScope.launch {
             _uiState.update { it.copy(isCheckingUpdate = true) }
-            runCatching {
+            runCatchingNonCancellation {
                 gateway.checkUpdate(
                     currentVersion = BuildConfig.VERSION_NAME,
                     target = UpdateManager.TARGET_ANDROID_ARM64,
@@ -2948,7 +3299,24 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun dismissUpdateDialog() {
-        _uiState.update { it.copy(showUpdateDialog = false) }
+        // AU-13(c): Cancel any in-flight APK download when the sheet is dismissed so it never
+        // keeps downloading silently and pops up the system installer unexpectedly later.
+        if (updateDownloadJob?.isActive == true) {
+            updateDownloadJob?.cancel()
+            updateDownloadJob = null
+        }
+        _uiState.update { st ->
+            val nextDownloadState = when (st.updateDownloadState) {
+                is UpdateDownloadState.Downloading,
+                is UpdateDownloadState.Verifying,
+                -> UpdateDownloadState.Idle
+                else -> st.updateDownloadState
+            }
+            st.copy(
+                showUpdateDialog = false,
+                updateDownloadState = nextDownloadState,
+            )
+        }
     }
 
     fun ignoreUpdateVersion(version: String) {
@@ -2968,6 +3336,14 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun downloadAndInstallUpdate(info: UpdateCheckInfo) {
+        // AU-13 / DEC-2: Enforce arm64-v8a ABI + allowlisted URL + Fail-Closed SHA-256 before downloading.
+        val eligibilityError = UpdateManager.validateInAppDownloadEligibility(info)
+        if (eligibilityError != null) {
+            _uiState.update { it.copy(updateDownloadState = UpdateDownloadState.Error(eligibilityError)) }
+            postError(eligibilityError)
+            return
+        }
+
         val currentState = _uiState.value.updateDownloadState
         if (currentState is UpdateDownloadState.ReadyToInstall && currentState.apkFile.exists()) {
             launchInstallerForApk(currentState.apkFile)
@@ -3051,6 +3427,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        qrCreateJob?.cancel()
         stopQrAutoPolling()
         discoverJob?.cancel()
         searchJob?.cancel()
@@ -3087,6 +3464,72 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_LIBRARY_SORT = "library_sort_order"
         private const val KEY_REVERSED_COLLECTIONS = "reversed_collection_keys"
         private const val MAX_SEARCH_HISTORY = 10
+
+        /**
+         * Runs [block] like `runCatching`, except [CancellationException] is ALWAYS rethrown (`LD-10`)
+         * so cancelled requests can never surface "Job was cancelled" or overwrite newer state.
+         */
+        internal inline fun <T> runCatchingNonCancellation(block: () -> T): Result<T> {
+            return try {
+                Result.success(block())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
+        }
+
+        /**
+         * Returns `true` only for formal library tracks; preview tracks (`preview_*`) must never
+         * invoke formal lyric save/search/delete APIs (`AU-09`).
+         */
+        fun canMutateLyricsForTrack(track: TrackItem?): Boolean =
+            track != null && !track.isPreview
+
+        /**
+         * Resolves collection playback track ordering (`AU-14`), respecting `reversedCollectionKeys`
+         * when starting a collection from its card play/resume button (`startTrack == null`).
+         */
+        fun resolveCollectionPlaybackOrder(
+            collection: LibraryCollectionItem,
+            startTrack: TrackItem?,
+            reversedCollectionKeys: Set<String>,
+        ): List<TrackItem> {
+            if (startTrack != null) return collection.tracks
+            val reversed = collection.key in reversedCollectionKeys
+            return LibraryCollectionGrouper.sortCollectionTracks(
+                collection.tracks,
+                collection.kind,
+                reversed = reversed,
+            )
+        }
+
+        /**
+         * Clears stale Discover list items and resets pagination on channel/UP/sort switch (`LD-12`)
+         * so old items never linger if the new channel request fails.
+         */
+        internal fun stateAfterDiscoverChannelChange(
+            current: BiliWaveUiState,
+            discoverMode: DiscoverRecommendMode = current.discoverMode,
+            selectedUpMid: String = current.selectedUpMid,
+            upSortOrder: UpSortOrder = current.upSortOrder,
+        ): BiliWaveUiState = current.copy(
+            discoverMode = discoverMode,
+            selectedUpMid = selectedUpMid,
+            upSortOrder = upSortOrder,
+            discoverItems = emptyList(),
+            discoverPage = 1,
+            hasMoreDiscover = true,
+            discoverError = null,
+            discoverLoadMoreError = null,
+        )
+
+        /**
+         * Returns `true` when navigating to the Discover tab should automatically retry a failed
+         * cold-start load (`LD-12`).
+         */
+        internal fun shouldAutoRetryDiscoverOnTabSelect(state: BiliWaveUiState): Boolean =
+            state.discoverItems.isEmpty() && state.discoverError != null && !state.isLoadingDiscover
 
         private val SONG_BRACKET_REGEX = Regex("《([^》]{1,48})》")
         private val REMOVE_TAGS_REGEX = Regex(

@@ -132,6 +132,15 @@
           <button class="pill-action primary pill-sm" id="reconnectBackendBtn">重新连接</button>
         </div>
 
+        <!-- Corrupt Library Protection Banner (CD-05 / DEC-4) -->
+        <div class="corrupt-library-banner" id="corruptLibraryBanner" style="display:none;" role="alert">
+          <div class="conn-error-main">
+            <span class="corrupt-library-dot" aria-hidden="true"></span>
+            <span id="corruptLibraryText">曲库文件损坏，已进入只读保护模式以防覆盖原数据。</span>
+          </div>
+          <button class="pill-action primary pill-sm" id="confirmResetCorruptLibraryBtn" type="button">确认新建并解锁保存</button>
+        </div>
+
         <!-- Quick Top Action Bar (Top-Left Prominent Import Entry) -->
         <div class="stage-top-actions">
           <button class="fav-cta-pill" id="topFavImportBtn" title="从 B 站收藏夹一键批量搬运歌单">
@@ -875,7 +884,7 @@
         <div class="about-hero">
           <div class="about-hero-title">
             <strong>BiliWave</strong>
-            <span class="about-ver-pill" id="aboutVersionBadge">v2.0.1</span>
+            <span class="about-ver-pill" id="aboutVersionBadge">--</span>
             <span class="about-license-pill">MIT License</span>
           </div>
           <p class="sb-desc">跨平台 B 站液态玻璃音乐播放器（共享 Rust 核心 + Windows Tauri v2 + Android 原生客户端）</p>
@@ -982,6 +991,26 @@ SOFTWARE.</pre>
             <button class="pill-action glass pill-sm" id="updateLaterBtn" type="button">稍后提醒</button>
             <button class="pill-action primary pill-sm" id="updateActionBtn" type="button">立即更新</button>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Reusable Input Prompt (WA-20) -->
+  <div class="modal-backdrop" id="promptModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="promptModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3 id="promptModalTitle">输入内容</h3>
+        <button class="tiny-icon-btn" id="closePromptModalBtn" type="button" aria-label="关闭输入窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="sb-desc" id="promptModalMsg" style="margin-bottom:10px;font-size:12.5px;line-height:1.55;color:var(--text-2);"></p>
+        <input type="text" id="promptModalInput" class="full-input" placeholder="请输入名称…" aria-label="输入内容" autocomplete="off" />
+        <div class="modal-footer" style="margin-top:16px;">
+          <button class="pill-action glass" id="cancelPromptBtn" type="button">取消</button>
+          <button class="pill-action primary" id="okPromptBtn" type="button">保存</button>
         </div>
       </div>
     </div>

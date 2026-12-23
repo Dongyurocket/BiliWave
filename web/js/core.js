@@ -26,11 +26,12 @@
   }
 
   function escapeHtml(str) {
-    return String(str || "")
+    return String(str ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function looksLikeVideoInput(text) {
@@ -121,10 +122,10 @@
 
   async function openInUserBrowser(url) {
     if (!url) return;
-    const tauriOpener = global.__TAURI__?.opener?.openUrl;
-    if (typeof tauriOpener === "function") {
+    const invoke = getTauriInvoke();
+    if (invoke) {
       try {
-        await tauriOpener(url);
+        await invoke("plugin:opener|open_url", { url });
         return;
       } catch (_) {
         // Fallback to local server external opener when plugin call fails.

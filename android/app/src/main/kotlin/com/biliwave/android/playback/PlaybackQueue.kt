@@ -2,6 +2,7 @@ package com.biliwave.android.playback
 
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.TrackItem
+import java.util.Locale
 import kotlin.random.Random
 
 /**
@@ -127,7 +128,7 @@ data class SleepTimerState(
         else -> {
             val min = remainingSec / 60
             val sec = remainingSec % 60
-            "%02d:%02d".format(min, sec)
+            String.format(Locale.US, "%02d:%02d", min, sec)
         }
     }
 }

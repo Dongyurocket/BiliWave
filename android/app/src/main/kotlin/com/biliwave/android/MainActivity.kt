@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        disableNavigationBarContrastScrim()
         requestNotificationsIfNeeded()
         // A-09: Only process launch share Intent on fresh creation (not on rotation / config change).
         if (savedInstanceState == null) {
@@ -48,7 +49,8 @@ class MainActivity : ComponentActivity() {
                 AppThemeMode.LIGHT -> false
             }
 
-            // A-12: Dynamically sync status & navigation bar icon contrast with active light/dark theme.
+            // A-12 / AU-10: Dynamically sync status & navigation bar icon contrast and prevent
+            // Android 10+ from painting a gray translucent scrim over the light navigation bar.
             DisposableEffect(darkTheme) {
                 val barStyle = if (darkTheme) {
                     SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -62,6 +64,7 @@ class MainActivity : ComponentActivity() {
                     statusBarStyle = barStyle,
                     navigationBarStyle = barStyle,
                 )
+                disableNavigationBarContrastScrim()
                 onDispose {}
             }
 
@@ -74,10 +77,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        // AU-06: Flush active playback / collection resume position immediately on backgrounding.
+        viewModel.flushPlaybackProgress()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         dispatchAndConsumeShareIntent(intent)
+    }
+
+    private fun disableNavigationBarContrastScrim() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
     }
 
     private fun dispatchAndConsumeShareIntent(intent: Intent?) {

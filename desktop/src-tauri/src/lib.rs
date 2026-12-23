@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use biliwave_core::update::{
-    download_and_verify_update, validate_release_download_url, UpdateCheckResult, UpdateClient,
-    UpdateTarget,
+    download_and_verify_update, sha256_file_hex, validate_release_download_url, UpdateCheckResult,
+    UpdateClient, UpdateTarget,
 };
 use biliwave_core::{detect_runtime_mode, AppPaths, PlatformDirs, RuntimeMode};
 use biliwave_server::{ServerConfig, SessionToken};
@@ -41,17 +41,22 @@ use crate::tray::{
 /// Event emitted to the WebView while downloading a release update package.
 pub const EVENT_UPDATE_DOWNLOAD_PROGRESS: &str = "update-download-progress";
 
-const UPDATE_DIR_NAME: &str = "BiliWave-Update";
+const UPDATE_SUBDIR_NAME: &str = "updates";
+const PORTABLE_WEBVIEW_DIR_NAME: &str = "webview2";
+const PORTABLE_WINDOW_STATE_FILE: &str = "window-state.json";
 
-/// Managed holder for the active desktop `RuntimeMode` (`Portable` vs `Installed`).
+/// Managed holder for the active desktop `RuntimeMode` (`Portable` vs `Installed`)
+/// and the per-user/portable managed update download directory (`CD-02`).
 pub struct DesktopRuntimeState {
     mode: Mutex<RuntimeMode>,
+    update_dir: Mutex<Option<PathBuf>>,
 }
 
 impl DesktopRuntimeState {
     pub fn new(mode: RuntimeMode) -> Self {
         Self {
             mode: Mutex::new(mode),
+            update_dir: Mutex::new(None),
         }
     }
 
@@ -67,6 +72,100 @@ impl DesktopRuntimeState {
             *guard = mode;
         }
     }
+
+    pub fn set_update_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.update_dir.lock() {
+            *guard = Some(dir);
+        }
+    }
+
+    pub fn update_dir(&self) -> Option<PathBuf> {
+        self.update_dir
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+}
+
+/// Verified downloaded update artifact tracked authoritatively in Rust managed state (`CD-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedUpdateRecord {
+    pub path: PathBuf,
+    pub expected_sha256: String,
+    pub is_portable: bool,
+    pub version: String,
+}
+
+/// Authoritative Rust-side update check & download state (`CD-02` / `DEC-2`).
+///
+/// Prevents JS/XSS callers from supplying arbitrary `download_url`, `expected_sha256`,
+/// or unverified executable paths to `download_app_update` / `launch_windows_update`.
+#[derive(Default)]
+pub struct UpdateSessionState {
+    last_check: Mutex<Option<UpdateCheckResult>>,
+    last_download: Mutex<Option<DownloadedUpdateRecord>>,
+}
+
+impl UpdateSessionState {
+    pub fn record_check(&self, result: UpdateCheckResult) {
+        if let Ok(mut guard) = self.last_check.lock() {
+            *guard = Some(result);
+        }
+        // Clear any stale download record when a fresh check runs.
+        if let Ok(mut guard) = self.last_download.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn last_check(&self) -> Option<UpdateCheckResult> {
+        self.last_check.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn record_download(&self, record: DownloadedUpdateRecord) {
+        if let Ok(mut guard) = self.last_download.lock() {
+            *guard = Some(record);
+        }
+    }
+
+    pub fn last_download(&self) -> Option<DownloadedUpdateRecord> {
+        self.last_download
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+}
+
+/// Returns the isolated Portable-mode WebView2 user data directory inside `data_dir` (`CD-13`).
+pub fn portable_webview_data_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(PORTABLE_WEBVIEW_DIR_NAME)
+}
+
+/// Returns the isolated Portable-mode window-state file path inside `data_dir` (`CD-13`).
+pub fn portable_window_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PORTABLE_WINDOW_STATE_FILE)
+}
+
+/// Returns the managed update download directory inside `app_paths.cache_dir` (`CD-02`).
+///
+/// - Installed mode: `%LOCALAPPDATA%\BiliWave\cache\updates` (user-scoped, NOT shared `%TEMP%`)
+/// - Portable mode: `./data/cache/updates` (strictly self-contained inside portable folder)
+pub fn managed_update_download_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join(UPDATE_SUBDIR_NAME)
+}
+
+/// Re-verifies the on-disk SHA-256 of a downloaded update package right before execution (`CD-02`).
+pub fn verify_downloaded_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), String> {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("缺少有效的官方 SHA-256 校验和，已拒绝启动更新包".to_string());
+    }
+    let actual = sha256_file_hex(path).map_err(|err| format!("启动前复检更新包 SHA-256 失败：{err}"))?;
+    if actual != expected {
+        return Err(format!(
+            "更新包启动前 SHA-256 复检失败，文件可能已被篡改（期望 {expected}，实际 {actual}）"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,24 +221,20 @@ pub fn sanitize_update_asset_name(raw_name: &str, is_portable: bool) -> Result<S
     Ok(trimmed.to_string())
 }
 
-fn resolve_update_download_dir(app: Option<&AppHandle<Wry>>, is_portable: bool) -> PathBuf {
-    if is_portable {
-        if let Some(downloads) = app.and_then(|handle| handle.path().download_dir().ok()) {
-            return downloads.join(UPDATE_DIR_NAME);
-        }
+fn resolve_update_download_dir(runtime_state: &DesktopRuntimeState) -> Result<PathBuf, String> {
+    if let Some(dir) = runtime_state.update_dir() {
+        return Ok(dir);
     }
-    std::env::temp_dir().join(UPDATE_DIR_NAME)
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(local_app_data)
+            .join("BiliWave")
+            .join(UPDATE_SUBDIR_NAME));
+    }
+    Err("无法解析受管更新下载目录".to_string())
 }
 
-fn allowed_update_dirs(app: Option<&AppHandle<Wry>>, is_portable: bool) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let primary = resolve_update_download_dir(app, is_portable);
-    dirs.push(primary.clone());
-    let temp_dir = std::env::temp_dir().join(UPDATE_DIR_NAME);
-    if temp_dir != primary {
-        dirs.push(temp_dir);
-    }
-    dirs
+fn allowed_update_dirs(runtime_state: &DesktopRuntimeState) -> Result<Vec<PathBuf>, String> {
+    Ok(vec![resolve_update_download_dir(runtime_state)?])
 }
 
 /// Strips the Windows `\\?\` extended-length prefix produced by `fs::canonicalize`
@@ -198,27 +293,57 @@ fn get_runtime_mode(runtime_state: State<'_, DesktopRuntimeState>) -> String {
 #[tauri::command]
 async fn check_app_update(
     runtime_state: State<'_, DesktopRuntimeState>,
+    update_session: State<'_, UpdateSessionState>,
 ) -> Result<UpdateCheckResult, String> {
     let target = update_target_for_runtime_mode(runtime_state.mode());
     let client = UpdateClient::new().map_err(|err| err.to_string())?;
-    client
+    let result = client
         .check_latest_release(env!("CARGO_PKG_VERSION"), target)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    update_session.record_check(result.clone());
+    Ok(result)
 }
 
 #[tauri::command]
 async fn download_app_update(
     app: AppHandle<Wry>,
     runtime_state: State<'_, DesktopRuntimeState>,
-    download_url: String,
-    asset_name: String,
-    expected_sha256: Option<String>,
+    update_session: State<'_, UpdateSessionState>,
+    // Retained for IPC signature compatibility with web/app.js; NEVER trusted as authoritative (CD-02).
+    #[allow(unused_variables)] download_url: Option<String>,
+    #[allow(unused_variables)] asset_name: Option<String>,
+    #[allow(unused_variables)] expected_sha256: Option<String>,
 ) -> Result<String, String> {
-    validate_release_download_url(&download_url).map_err(|err| err.to_string())?;
+    let authoritative = update_session
+        .last_check()
+        .ok_or_else(|| "请先检查更新后再下载安装包".to_string())?;
+    if !authoritative.has_update {
+        return Err("当前没有可下载的新版本".to_string());
+    }
+    let auth_url = authoritative
+        .download_url
+        .as_deref()
+        .ok_or_else(|| "当前发布未包含匹配平台的安装包，请前往 GitHub Releases 页面手动下载".to_string())?;
+    let auth_asset = authoritative
+        .asset_name
+        .as_deref()
+        .ok_or_else(|| "当前发布缺少安装包文件名".to_string())?;
+    // DEC-2 Fail-Closed: refuse in-app download when official SHA-256 checksum is missing.
+    let auth_sha256 = authoritative
+        .expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && authoritative.sha256_verified)
+        .ok_or_else(|| {
+            "缺少官方 SHA-256 校验和，已拒绝应用内自动下载，请前往 GitHub Releases 页面手动下载"
+                .to_string()
+        })?;
+
+    validate_release_download_url(auth_url).map_err(|err| err.to_string())?;
     let is_portable = runtime_state.mode() == RuntimeMode::Portable;
-    let safe_name = sanitize_update_asset_name(&asset_name, is_portable)?;
-    let target_dir = resolve_update_download_dir(Some(&app), is_portable);
+    let safe_name = sanitize_update_asset_name(auth_asset, is_portable)?;
+    let target_dir = resolve_update_download_dir(&runtime_state)?;
     let dest_path = target_dir.join(&safe_name);
 
     let mut last_emit_at = Instant::now() - Duration::from_secs(1);
@@ -226,10 +351,10 @@ async fn download_app_update(
     let mut final_downloaded: u64 = 0;
     let mut final_total: Option<u64> = None;
 
-    download_and_verify_update(
-        &download_url,
+    let actual_sha256 = download_and_verify_update(
+        auth_url,
         &dest_path,
-        expected_sha256.as_deref(),
+        Some(auth_sha256),
         |downloaded_bytes, total_bytes| {
             final_downloaded = downloaded_bytes;
             final_total = total_bytes;
@@ -262,15 +387,22 @@ async fn download_app_update(
         },
     );
 
-    Ok(strip_windows_verbatim_prefix(&dest_path)
-        .to_string_lossy()
-        .to_string())
+    let clean_path = strip_windows_verbatim_prefix(&dest_path);
+    update_session.record_download(DownloadedUpdateRecord {
+        path: clean_path.clone(),
+        expected_sha256: actual_sha256,
+        is_portable,
+        version: authoritative.latest_version,
+    });
+
+    Ok(clean_path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
 fn launch_windows_update(
     app: AppHandle<Wry>,
     runtime_state: State<'_, DesktopRuntimeState>,
+    update_session: State<'_, UpdateSessionState>,
     downloaded_path: String,
     is_portable: bool,
 ) -> Result<(), String> {
@@ -279,9 +411,24 @@ fn launch_windows_update(
         return Err("更新包类型与当前运行模式不匹配".to_string());
     }
 
-    let allowed_dirs = allowed_update_dirs(Some(&app), actual_portable);
+    let record = update_session
+        .last_download()
+        .ok_or_else(|| "尚未完成受信任的更新包下载与校验，请重新下载".to_string())?;
+    if record.is_portable != actual_portable {
+        return Err("已缓存更新包运行模式不匹配".to_string());
+    }
+
+    let allowed_dirs = allowed_update_dirs(&runtime_state)?;
     let verified_path =
         validate_managed_update_path(Path::new(&downloaded_path), &allowed_dirs, actual_portable)?;
+    let expected_path =
+        validate_managed_update_path(&record.path, &allowed_dirs, actual_portable)?;
+    if verified_path != expected_path {
+        return Err("更新包路径与已校验的下载记录不一致，已拒绝启动".to_string());
+    }
+
+    // CD-02：在启动安装器或资源管理器前，强制对磁盘文件再次执行 SHA-256 完整性复检。
+    verify_downloaded_file_sha256(&verified_path, &record.expected_sha256)?;
 
     if actual_portable {
         #[cfg(target_os = "windows")]
@@ -300,14 +447,17 @@ fn launch_windows_update(
     } else {
         #[cfg(target_os = "windows")]
         {
+            // CD-17(b)：先优雅刷盘并关闭内嵌服务释放文件句柄，再拉起 NSIS 安装程序并退出。
+            if let Some(tray_state) = app.try_state::<TrayBehaviorState>() {
+                tray_state.mark_quitting();
+            }
+            if let Some(server) = app.try_state::<EmbeddedServerState>() {
+                server.shutdown_sync();
+            }
             Command::new(&verified_path)
                 .spawn()
                 .map_err(|err| format!("启动安装程序失败：{err}"))?;
-            let app_for_exit = app.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(180));
-                tray::shutdown_and_exit(&app_for_exit);
-            });
+            app.exit(0);
             Ok(())
         }
         #[cfg(not(target_os = "windows"))]
@@ -469,7 +619,18 @@ fn setup_application(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn std::error
     let platform_dirs = resolve_platform_dirs(app);
     let app_paths = AppPaths::resolve(&exe_dir, &platform_dirs)?;
     app_paths.ensure_directories()?;
-    app.state::<DesktopRuntimeState>().set_mode(app_paths.mode);
+    let runtime_mode = app_paths.mode;
+    let portable_webview_dir = if runtime_mode == RuntimeMode::Portable {
+        let dir = portable_webview_data_dir(&app_paths.data_dir);
+        fs::create_dir_all(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
+    let update_dir = managed_update_download_dir(&app_paths.cache_dir);
+    let runtime_state = app.state::<DesktopRuntimeState>();
+    runtime_state.set_mode(runtime_mode);
+    runtime_state.set_update_dir(update_dir);
 
     // Load persisted desktop preferences before starting the embedded server (D-01 / D-03 / D-04).
     let desktop_prefs = load_desktop_prefs(&app_paths.library_file);
@@ -483,10 +644,12 @@ fn setup_application(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn std::error
         .with_app_paths(app_paths)
         .with_credential_store(credential_store);
 
-    // Only attach an external `web/` directory when it actually exists alongside the executable (D-02).
+    // CD-13：内嵌 Tauri 模式禁用 CWD `./web` 回退；仅当可执行文件旁存在 `web/` 时挂载，否则置空禁托管静态文件。
     let candidate_web_dir = exe_dir.join("web");
     if candidate_web_dir.is_dir() {
         server_config = server_config.with_web_dir(candidate_web_dir);
+    } else {
+        server_config = server_config.with_web_dir(PathBuf::new());
     }
 
     let server_handle =
@@ -519,6 +682,11 @@ fn setup_application(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn std::error
     .background_color(Color(8, 8, 11, 255))
     .initialization_script(&init_script);
 
+    // CD-13：便携模式下将 WebView2 用户数据目录隔离至 `data_dir/webview2`，避免泄漏至 `%LOCALAPPDATA%`。
+    if let Some(webview_dir) = portable_webview_dir {
+        win_builder = win_builder.data_directory(webview_dir);
+    }
+
     if let Some(icon) = app.default_window_icon() {
         win_builder = win_builder.icon(icon.clone())?;
     }
@@ -536,18 +704,30 @@ pub fn run() {
     let error_dialog_shown = Arc::new(AtomicBool::new(false));
     let setup_dialog_flag = Arc::clone(&error_dialog_shown);
 
+    let exe_dir = resolve_executable_dir();
+    let initial_mode = detect_runtime_mode(&exe_dir);
+    let window_state_plugin = if initial_mode == RuntimeMode::Portable {
+        let portable_data = exe_dir.join("data");
+        let _ = fs::create_dir_all(&portable_data);
+        let state_file = portable_window_state_path(&portable_data);
+        tauri_plugin_window_state::Builder::default()
+            .with_filename(state_file.to_string_lossy().into_owned())
+            .build()
+    } else {
+        tauri_plugin_window_state::Builder::default().build()
+    };
+
     let app_result = tauri::Builder::default()
         // Register single-instance first so duplicate launches wake the existing window.
         .plugin(single_instance::plugin())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(window_state_plugin)
         .plugin(tauri_plugin_opener::init())
         .plugin(shortcuts::plugin())
         .manage(TrayBehaviorState::default())
         .manage(TrayMenuState::default())
         .manage(GlobalShortcutsState::default())
-        .manage(DesktopRuntimeState::new(detect_runtime_mode(
-            &resolve_executable_dir(),
-        )))
+        .manage(DesktopRuntimeState::new(initial_mode))
+        .manage(UpdateSessionState::default())
         .manage(ServerBridgeState::placeholder())
         .manage(EmbeddedServerState::new())
         .invoke_handler(tauri::generate_handler![
@@ -667,7 +847,7 @@ mod tests {
     #[test]
     fn validate_managed_update_path_enforces_directory_boundary_and_extension() {
         let root = unique_test_dir("boundary");
-        let managed_dir = root.join(UPDATE_DIR_NAME);
+        let managed_dir = managed_update_download_dir(&root.join("cache"));
         let outside_dir = root.join("outside");
         fs::create_dir_all(&managed_dir).unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
@@ -699,6 +879,71 @@ mod tests {
         assert!(validate_managed_update_path(&valid_exe, &allowed, true).is_err());
         // Missing file must be rejected
         assert!(validate_managed_update_path(&managed_dir.join("missing.exe"), &allowed, false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cd02_and_cd13_update_session_reverify_sha256_and_portable_isolation_paths() {
+        let root = unique_test_dir("cd02-cd13");
+
+        // CD-13: Portable paths live strictly inside data_dir.
+        let data_dir = root.join("data");
+        assert_eq!(
+            portable_webview_data_dir(&data_dir),
+            data_dir.join("webview2")
+        );
+        assert_eq!(
+            portable_window_state_path(&data_dir),
+            data_dir.join("window-state.json")
+        );
+
+        // CD-02: Managed update download directory lives inside cache_dir/updates, not %TEMP%.
+        let cache_dir = root.join("cache");
+        let upd_dir = managed_update_download_dir(&cache_dir);
+        assert_eq!(upd_dir, cache_dir.join("updates"));
+        fs::create_dir_all(&upd_dir).unwrap();
+
+        // CD-02: Pre-launch SHA-256 re-verification passes valid file and rejects tampered file.
+        let installer = upd_dir.join("BiliWave_2.6.0_x64-setup.exe");
+        let payload = b"authoritative-nsis-installer-bytes";
+        fs::write(&installer, payload).unwrap();
+        let valid_sha = biliwave_core::update::sha256_hex(payload);
+
+        assert!(verify_downloaded_file_sha256(&installer, &valid_sha).is_ok());
+        assert!(verify_downloaded_file_sha256(&installer, "").is_err());
+        assert!(verify_downloaded_file_sha256(&installer, &"0".repeat(64)).is_err());
+
+        // Tamper on disk after download -> pre-launch re-verify MUST reject.
+        fs::write(&installer, b"tampered-installer-bytes").unwrap();
+        let err = verify_downloaded_file_sha256(&installer, &valid_sha).unwrap_err();
+        assert!(err.contains("SHA-256"));
+
+        // Authoritative UpdateSessionState clears stale download when a fresh check is recorded.
+        let session = UpdateSessionState::default();
+        session.record_download(DownloadedUpdateRecord {
+            path: installer.clone(),
+            expected_sha256: valid_sha.clone(),
+            is_portable: false,
+            version: "2.6.0".to_string(),
+        });
+        assert!(session.last_download().is_some());
+        session.record_check(UpdateCheckResult {
+            current_version: "2.5.0".to_string(),
+            latest_version: "2.6.0".to_string(),
+            tag_name: "v2.6.0".to_string(),
+            has_update: true,
+            published_at: String::new(),
+            release_notes: String::new(),
+            release_url: "https://github.com/Dongyurocket/BiliWave/releases/tag/v2.6.0".to_string(),
+            asset_name: Some("BiliWave_2.6.0_x64-setup.exe".to_string()),
+            download_url: Some("https://github.com/Dongyurocket/BiliWave/releases/download/v2.6.0/BiliWave_2.6.0_x64-setup.exe".to_string()),
+            asset_size_bytes: Some(payload.len() as u64),
+            expected_sha256: Some(valid_sha),
+            sha256_verified: true,
+        });
+        assert!(session.last_download().is_none());
+        assert!(session.last_check().unwrap().sha256_verified);
 
         let _ = fs::remove_dir_all(&root);
     }

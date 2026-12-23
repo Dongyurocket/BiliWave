@@ -8,6 +8,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSink
@@ -15,8 +16,18 @@ import androidx.media3.datasource.cache.CacheDataSource
 import com.biliwave.android.core.BiliWaveCoreGateway
 import com.biliwave.android.core.ResolvedStream
 import com.biliwave.android.core.previewTrackId
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.URI
 import java.util.concurrent.CopyOnWriteArraySet
 
@@ -199,8 +210,17 @@ object StreamResolutionRegistry {
         }
         if (stream.headers.isNotEmpty()) {
             StreamHeaderRegistry.register(stream.url, stream.headers, trackId = trackId)
+            stream.backupUrls.forEach { backup ->
+                if (backup.isNotBlank()) {
+                    StreamHeaderRegistry.register(backup, stream.headers, trackId = trackId)
+                }
+            }
         }
         listeners.forEach { it.onStreamResolved(trackId, stream) }
+    }
+
+    fun getBackupUrls(trackId: String): List<String> = synchronized(lock) {
+        resolvedByTrack[trackId]?.backupUrls.orEmpty()
     }
 
     fun getValid(trackId: String, nowEpochSec: Long = System.currentTimeMillis() / 1000L): ResolvedStream? {
@@ -260,6 +280,22 @@ class BiliHttpDataSourceFactory(
 ) : DataSource.Factory {
 
     private val appContext = context.applicationContext
+    private val statsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val statsRefreshLock = Any()
+    private var pendingStatsRefreshJob: Job? = null
+
+    private fun scheduleCacheStatsRefresh() {
+        synchronized(statsRefreshLock) {
+            pendingStatsRefreshJob?.cancel()
+            pendingStatsRefreshJob = statsScope.launch {
+                delay(CACHE_STATS_DEBOUNCE_MS)
+                runCatching {
+                    cacheManager.refreshStats()
+                    onCacheUpdated?.invoke()
+                }
+            }
+        }
+    }
 
     private val httpFactory: DefaultHttpDataSource.Factory = DefaultHttpDataSource.Factory()
         .setUserAgent(BiliHeaderConstants.DEFAULT_USER_AGENT)
@@ -287,14 +323,10 @@ class BiliHttpDataSourceFactory(
                     null
                 }
 
-                val resolved = cached ?: try {
-                    runBlocking {
-                        gatewayProvider().resolveAudioStream(trackId, forceRefresh = shouldForceRefresh)
-                    }.also { fresh ->
-                        StreamResolutionRegistry.put(trackId, fresh)
-                    }
-                } catch (err: Throwable) {
-                    throw IOException(err.message ?: "音频流解析失败", err)
+                val resolved = cached ?: runBlockingWithResolveTimeout(STREAM_RESOLVE_TIMEOUT_MS) {
+                    gatewayProvider().resolveAudioStream(trackId, forceRefresh = shouldForceRefresh)
+                }.also { fresh ->
+                    StreamResolutionRegistry.put(trackId, fresh)
                 }
 
                 if (resolved.url.isBlank()) {
@@ -328,18 +360,14 @@ class BiliHttpDataSourceFactory(
                 } else {
                     null
                 }
-                val resolved = cached ?: try {
-                    runBlocking {
-                        gatewayProvider().resolvePreviewAudioStream(
-                            bvid = ref.bvid,
-                            cid = ref.cid,
-                            forceRefresh = shouldForceRefresh,
-                        )
-                    }.also { fresh ->
-                        StreamResolutionRegistry.put(previewId, fresh)
-                    }
-                } catch (err: Throwable) {
-                    throw IOException(err.message ?: "试听音频流解析失败", err)
+                val resolved = cached ?: runBlockingWithResolveTimeout(STREAM_RESOLVE_TIMEOUT_MS) {
+                    gatewayProvider().resolvePreviewAudioStream(
+                        bvid = ref.bvid,
+                        cid = ref.cid,
+                        forceRefresh = shouldForceRefresh,
+                    )
+                }.also { fresh ->
+                    StreamResolutionRegistry.put(previewId, fresh)
                 }
                 if (resolved.url.isBlank()) {
                     throw IOException("解析到空音频流地址")
@@ -360,10 +388,8 @@ class BiliHttpDataSourceFactory(
             localSource = localSource,
             cachedOnlineSource = cacheSource,
             previewOnlineSource = previewSource,
-            onClosedAfterOnlineRead = {
-                cacheManager.refreshStats()
-                onCacheUpdated?.invoke()
-            },
+            isAutoCacheEnabled = { cacheManager.isAutoCacheEnabled() },
+            onClosedAfterOnlineRead = { scheduleCacheStatsRefresh() },
         )
     }
 
@@ -394,6 +420,7 @@ class BiliHttpDataSourceFactory(
         private val localSource: DataSource,
         private val cachedOnlineSource: DataSource,
         private val previewOnlineSource: DataSource,
+        private val isAutoCacheEnabled: () -> Boolean,
         private val onClosedAfterOnlineRead: () -> Unit,
     ) : DataSource {
 
@@ -417,7 +444,8 @@ class BiliHttpDataSourceFactory(
                 isPreview -> previewOnlineSource
                 else -> cachedOnlineSource
             }
-            openedOnline = !isDirectLocal
+            // AU-08: Only trigger debounced cache stats refresh when a cacheable online track opened.
+            openedOnline = !isDirectLocal && !isPreview && isAutoCacheEnabled()
             return activeSource.open(dataSpec)
         }
 
@@ -455,14 +483,29 @@ class BiliHttpDataSourceFactory(
 
         override fun open(dataSpec: DataSpec): Long {
             val trackId = dataSpec.key?.removePrefix(MediaCacheManager.CACHE_KEY_PREFIX)
-            val headers = StreamHeaderRegistry.resolveFor(dataSpec.uri, trackId = trackId)
-            val source = delegateFactory.createDataSource()
-            headers.forEach { (key, value) ->
-                source.setRequestProperty(key, value)
+            val primaryUrl = dataSpec.uri.toString()
+            val backupUrls = trackId?.let { StreamResolutionRegistry.getBackupUrls(it) }.orEmpty()
+            return openWithBackupFallback(primaryUrl, backupUrls) { candidateUrl ->
+                val candidateSpec = if (candidateUrl == primaryUrl) {
+                    dataSpec
+                } else {
+                    dataSpec.buildUpon().setUri(Uri.parse(candidateUrl)).build()
+                }
+                val headers = StreamHeaderRegistry.resolveForUrl(candidateUrl, trackId = trackId)
+                val source = delegateFactory.createDataSource()
+                headers.forEach { (key, value) ->
+                    source.setRequestProperty(key, value)
+                }
+                transferListeners.forEach { source.addTransferListener(it) }
+                try {
+                    val bytes = source.open(candidateSpec)
+                    activeSource = source
+                    bytes
+                } catch (err: Throwable) {
+                    runCatching { source.close() }
+                    throw err
+                }
             }
-            transferListeners.forEach { source.addTransferListener(it) }
-            activeSource = source
-            return activeSource.open(dataSpec)
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
@@ -474,6 +517,94 @@ class BiliHttpDataSourceFactory(
 
         override fun close() {
             activeSource.close()
+        }
+    }
+
+    companion object {
+        const val STREAM_RESOLVE_TIMEOUT_MS = 15_000L
+        private const val CACHE_STATS_DEBOUNCE_MS = 350L
+        private val BACKUP_FALLBACK_HTTP_CODES = setOf(403, 404, 410)
+
+        /**
+         * Bounded blocking stream resolution (`AU-08`) mapping timeout/cancellation to
+         * [InterruptedIOException] so ExoPlayer loader threads never hang indefinitely.
+         */
+        internal fun <T> runBlockingWithResolveTimeout(
+            timeoutMs: Long = STREAM_RESOLVE_TIMEOUT_MS,
+            block: suspend () -> T,
+        ): T {
+            return try {
+                runBlocking {
+                    withTimeout(timeoutMs) {
+                        block()
+                    }
+                }
+            } catch (err: TimeoutCancellationException) {
+                throw InterruptedIOException("音频流解析超时（>${timeoutMs / 1000L}s）").apply {
+                    initCause(err)
+                }
+            } catch (err: CancellationException) {
+                throw InterruptedIOException("音频流解析已取消").apply {
+                    initCause(err)
+                }
+            } catch (err: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("音频流解析被中断").apply {
+                    initCause(err)
+                }
+            } catch (err: IOException) {
+                throw err
+            } catch (err: Throwable) {
+                throw IOException(err.message ?: "音频流解析失败", err)
+            }
+        }
+
+        /**
+         * Iterates `[primaryUrl] + backupUrls` on HTTP 403/404/410 CDN failures before surfacing
+         * an error (`AU-05`).
+         */
+        internal fun <R> openWithBackupFallback(
+            primaryUrl: String,
+            backupUrls: List<String>,
+            statusCodeExtractor: (Throwable) -> Int? = ::extractHttpStatusCode,
+            opener: (String) -> R,
+        ): R {
+            val candidates = buildList {
+                if (primaryUrl.isNotBlank()) add(primaryUrl)
+                backupUrls.forEach { backup ->
+                    val trimmed = backup.trim()
+                    if (trimmed.isNotEmpty() && trimmed !in this) add(trimmed)
+                }
+            }
+            if (candidates.isEmpty()) {
+                throw IOException("解析到空音频流地址")
+            }
+            var lastError: Throwable? = null
+            for (index in candidates.indices) {
+                val url = candidates[index]
+                try {
+                    return opener(url)
+                } catch (err: Throwable) {
+                    lastError = err
+                    val hasMore = index + 1 < candidates.size
+                    val statusCode = statusCodeExtractor(err)
+                    if (!hasMore || statusCode !in BACKUP_FALLBACK_HTTP_CODES) {
+                        throw err
+                    }
+                }
+            }
+            throw lastError ?: IOException("音频流打开失败")
+        }
+
+        private fun extractHttpStatusCode(err: Throwable): Int? {
+            var cur: Throwable? = err
+            while (cur != null) {
+                if (cur is HttpDataSource.InvalidResponseCodeException) {
+                    return cur.responseCode
+                }
+                cur = cur.cause
+            }
+            return null
         }
     }
 }

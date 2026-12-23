@@ -62,12 +62,8 @@ impl RuntimeCredentials {
 
     fn apply_to_settings(&self, settings: &Settings) -> Settings {
         let mut effective = settings.clone();
-        if !self.sessdata.trim().is_empty() {
-            effective.sessdata = self.sessdata.clone();
-        }
-        if !self.bili_jct.trim().is_empty() {
-            effective.bili_jct = self.bili_jct.clone();
-        }
+        effective.sessdata = self.sessdata.clone();
+        effective.bili_jct = self.bili_jct.clone();
         if !self.dede_user_id.trim().is_empty() {
             effective.dede_user_id = self.dede_user_id.clone();
         }
@@ -832,15 +828,9 @@ impl BiliWaveFfiCore {
         if poll.is_success() {
             {
                 let mut creds = self.lock_creds()?;
-                if let Some(s) = &poll.sessdata {
-                    creds.sessdata = s.clone();
-                }
-                if let Some(j) = &poll.bili_jct {
-                    creds.bili_jct = j.clone();
-                }
-                if let Some(u) = &final_uid {
-                    creds.dede_user_id = u.clone();
-                }
+                creds.sessdata = poll.sessdata.clone().unwrap_or_default();
+                creds.bili_jct = poll.bili_jct.clone().unwrap_or_default();
+                creds.dede_user_id = final_uid.clone().unwrap_or_default();
             }
             self.bili.clear_auth_caches();
             let effective = self.effective_settings()?;
@@ -859,16 +849,10 @@ impl BiliWaveFfiCore {
             if let Some(profile) = profile {
                 user_val = Some(profile.to_value());
             }
-            if final_uid.is_some() || user_val.is_some() {
-                let mut store = self.lock_store()?;
-                if let Some(uid) = &final_uid {
-                    store.document_mut().settings.dede_user_id = uid.clone();
-                }
-                if let Some(v) = &user_val {
-                    store.document_mut().settings.user = Some(v.clone());
-                }
-                self.save_sanitized_locked(&mut store)?;
-            }
+            let mut store = self.lock_store()?;
+            store.document_mut().settings.dede_user_id = final_uid.clone().unwrap_or_default();
+            store.document_mut().settings.user = user_val.clone();
+            self.save_sanitized_locked(&mut store)?;
         }
         to_json_string(&json!({
             "status": mapped_status,
@@ -883,6 +867,9 @@ impl BiliWaveFfiCore {
 
     /// Logs in with raw Cookie string or `SESSDATA`. When `verify_remote` is true, validates against
     /// Bilibili nav API; otherwise parses fields locally and stores in memory.
+    ///
+    /// Returns the updated `SettingsView` JSON enriched with normalized parsed credentials
+    /// (`sessdata`, `biliJct`, `dedeUserId`) once so Android can persist exact parsed values in Keystore.
     pub fn login_with_cookie_json(
         &self,
         raw_cookie_input: String,
@@ -898,48 +885,122 @@ impl BiliWaveFfiCore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or_else(|| profile_mid_string(&login.profile));
+                .or_else(|| profile_mid_string(&login.profile))
+                .unwrap_or_default();
+            let final_jct = login
+                .bili_jct
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let final_sess = login.sessdata.trim().to_string();
             {
                 let mut creds = self.lock_creds()?;
-                creds.sessdata = login.sessdata.clone();
-                creds.bili_jct = login.bili_jct.clone().unwrap_or_default();
-                creds.dede_user_id = final_uid.clone().unwrap_or_default();
+                creds.sessdata = final_sess.clone();
+                creds.bili_jct = final_jct.clone();
+                creds.dede_user_id = final_uid.clone();
             }
             self.bili.clear_auth_caches();
             let mut store = self.lock_store()?;
             store.document_mut().settings.user = Some(login.profile.to_value());
-            if let Some(uid) = &final_uid {
-                store.document_mut().settings.dede_user_id = uid.clone();
-            }
+            store.document_mut().settings.dede_user_id = final_uid.clone();
             self.save_sanitized_locked(&mut store)?;
             let effective = self.effective_settings_locked(&store)?;
-            return to_json_string(&effective.view());
+            let mut value = serde_json::to_value(effective.view())?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("sessdata".to_string(), Value::String(final_sess));
+                obj.insert("biliJct".to_string(), Value::String(final_jct));
+                obj.insert("dedeUserId".to_string(), Value::String(final_uid));
+            }
+            return to_json_string(&value);
         }
 
         let fields = extract_bili_cookie_fields(&raw_cookie_input);
         let sessdata = fields
             .get("SESSDATA")
-            .cloned()
-            .unwrap_or_else(|| raw_cookie_input.trim().to_string());
-        if sessdata.trim().is_empty() {
-            return Err(FfiError::Core {
-                detail: "SESSDATA 不能为空".to_string(),
-            });
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if sessdata.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "未识别到有效的 SESSDATA，请检查粘贴内容".to_string(),
+            )
+            .into());
         }
-        let bili_jct = fields.get("bili_jct").cloned().unwrap_or_default();
-        let dede_user_id = fields.get("DedeUserID").cloned().unwrap_or_default();
+        let bili_jct = fields
+            .get("bili_jct")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let dede_user_id = fields
+            .get("DedeUserID")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         {
             let mut creds = self.lock_creds()?;
-            creds.sessdata = sessdata;
-            creds.bili_jct = bili_jct;
+            creds.sessdata = sessdata.clone();
+            creds.bili_jct = bili_jct.clone();
             creds.dede_user_id = dede_user_id.clone();
         }
         self.bili.clear_auth_caches();
         let mut store = self.lock_store()?;
-        store.document_mut().settings.dede_user_id = dede_user_id;
+        store.document_mut().settings.dede_user_id = dede_user_id.clone();
+        store.document_mut().settings.user = None;
         self.save_sanitized_locked(&mut store)?;
         let effective = self.effective_settings_locked(&store)?;
-        to_json_string(&effective.view())
+        let mut value = serde_json::to_value(effective.view())?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("sessdata".to_string(), Value::String(sessdata));
+            obj.insert("biliJct".to_string(), Value::String(bili_jct));
+            obj.insert("dedeUserId".to_string(), Value::String(dede_user_id));
+        }
+        to_json_string(&value)
+    }
+
+    /// Refreshes and returns current Bilibili auth status (`{ loggedIn, hasCookie, user }`),
+    /// persisting updated profile metadata or clearing expired cached `settings.user`.
+    pub fn refresh_auth_status_json(&self, refresh: bool) -> Result<String, FfiError> {
+        let mut effective = self.effective_settings()?;
+        let has_cookie = !effective.sessdata.trim().is_empty();
+        if !has_cookie {
+            effective.user = None;
+        }
+        let status_value = self
+            .runtime
+            .block_on(self.bili.auth_status(refresh, &mut effective));
+        let new_user = if has_cookie {
+            effective.user.clone()
+        } else {
+            None
+        };
+        let new_uid = new_user
+            .as_ref()
+            .and_then(|u| u.get("mid"))
+            .and_then(|mid| match mid {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+        {
+            let mut store = self.lock_store()?;
+            let mut changed = false;
+            if store.document().settings.user != new_user {
+                store.document_mut().settings.user = new_user;
+                changed = true;
+            }
+            if let Some(uid) = new_uid {
+                if store.document().settings.dede_user_id != uid {
+                    store.document_mut().settings.dede_user_id = uid.clone();
+                    changed = true;
+                }
+                let mut creds = self.lock_creds()?;
+                if creds.dede_user_id.trim().is_empty() {
+                    creds.dede_user_id = uid;
+                }
+            }
+            if changed {
+                self.save_sanitized_locked(&mut store)?;
+            }
+        }
+        to_json_string(&status_value)
     }
 
     /// Clears in-memory credentials, stream URL cache, WBI cache, and user profile metadata.
@@ -1115,6 +1176,22 @@ impl BiliWaveFfiCore {
             .runtime
             .block_on(self.bili.fetch_fav_items(&media_id, page, &settings))?;
         to_json_string(&res.items)
+    }
+
+    /// Lists items inside a Bilibili favorite folder with pagination metadata (`{ items, hasMore }`).
+    pub fn get_favorite_items_v2_json(
+        &self,
+        media_id: String,
+        page: u32,
+    ) -> Result<String, FfiError> {
+        let settings = self.effective_settings()?;
+        let trimmed_id = media_id.trim();
+        let res = self.runtime.block_on(self.bili.fetch_fav_items(
+            trimmed_id,
+            i64::from(page.max(1)),
+            &settings,
+        ))?;
+        to_json_string(&res)
     }
 
     /// Exports sanitized `library.json` v1 string with ZERO credentials (`sessdata`/`biliJct`/`dedeUserId`/`user`).
@@ -3418,6 +3495,167 @@ mod tests {
         assert_eq!(
             patched["album"],
             Value::String("三体（修订合集）".to_string())
+        );
+    }
+
+    #[test]
+    fn ffi_refresh_auth_status_and_favorite_items_v2_and_cookie_normalization_offline() {
+        use std::sync::atomic::AtomicU8;
+        // nav_mode: 0 = valid, 1 = expired (-101), 2 = transient 502
+        let nav_mode = Arc::new(AtomicU8::new(0));
+        let nav_mode_mock = Arc::clone(&nav_mode);
+        let mock = MiniMockServer::start(move |req| match req.path.as_str() {
+            "/x/web-interface/nav" => match nav_mode_mock.load(Ordering::SeqCst) {
+                0 => (
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "isLogin": true,
+                            "mid": 556677,
+                            "uname": "FFI测试用户",
+                            "face": "https://i0.hdslb.com/ffi.jpg",
+                            "vipStatus": 1,
+                            "vip_label": {"text": "大会员"},
+                            "level_info": {"current_level": 5}
+                        }
+                    })
+                    .to_string(),
+                ),
+                1 => (
+                    200,
+                    json!({"code": -101, "message": "账号未登录", "data": {"isLogin": false}})
+                        .to_string(),
+                ),
+                _ => (502, "bad gateway".to_string()),
+            },
+            "/x/v3/fav/resource/list" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "has_more": true,
+                        "medias": [
+                            {"attr": 0, "bvid": "BV1favV200001", "title": "收藏曲1", "cover": "http://i0.hdslb.com/1.jpg", "upper": {"name": "UP1"}, "duration": 210},
+                            {"attr": 9, "bvid": "BV1favV200002", "title": "已失效视频"}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            _ => (404, json!({"code": -404}).to_string()),
+        });
+
+        let dirs = TestDirs::new("batch1-ffi-auth-fav");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // 1. 远程校验 Cookie 登录返回规范化解析字段（sessdata/biliJct/dedeUserId）且不落盘明文凭据。
+        let remote_login: Value = serde_json::from_str(
+            &core
+                .login_with_cookie_json(
+                    "Cookie: SESSDATA=placeholder-a%2Cb; bili_jct=placeholder-jct-a; DedeUserID=556677; buvid3=ignored"
+                        .to_string(),
+                    true,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(remote_login["hasCookie"], Value::Bool(true));
+        assert_eq!(
+            remote_login["sessdata"],
+            Value::String("placeholder-a%2Cb".to_string())
+        );
+        assert_eq!(
+            remote_login["biliJct"],
+            Value::String("placeholder-jct-a".to_string())
+        );
+        assert_eq!(
+            remote_login["dedeUserId"],
+            Value::String("556677".to_string())
+        );
+        assert_eq!(
+            remote_login["user"]["uname"],
+            Value::String("FFI测试用户".to_string())
+        );
+        let disk_text = fs::read_to_string(dirs.data.join("library.json")).unwrap();
+        assert!(!disk_text.contains("placeholder-a%2Cb"));
+        assert!(!disk_text.contains("placeholder-jct-a"));
+
+        // 2. get_favorite_items_v2_json 返回 { items, hasMore }，保留失效过滤后的真实 hasMore=true。
+        let fav_v2: Value = serde_json::from_str(
+            &core
+                .get_favorite_items_v2_json("10086".to_string(), 1)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fav_v2["hasMore"], Value::Bool(true));
+        let fav_items = fav_v2["items"].as_array().unwrap();
+        assert_eq!(fav_items.len(), 1);
+        assert_eq!(fav_items[0]["bvid"], Value::String("BV1favV200001".to_string()));
+
+        // 3. refresh_auth_status_json(true) 遇瞬态 502 保留缓存 user。
+        nav_mode.store(2, Ordering::SeqCst);
+        let transient: Value =
+            serde_json::from_str(&core.refresh_auth_status_json(true).unwrap()).unwrap();
+        assert_eq!(transient["loggedIn"], Value::Bool(true));
+        assert_eq!(
+            transient["user"]["uname"],
+            Value::String("FFI测试用户".to_string())
+        );
+
+        // 4. refresh_auth_status_json(true) 遇过期 -101 清空持久化 settings.user 且仅发 1 次 /nav。
+        let nav_before = mock
+            .requests()
+            .iter()
+            .filter(|(p, _)| p == "/x/web-interface/nav")
+            .count();
+        nav_mode.store(1, Ordering::SeqCst);
+        let expired: Value =
+            serde_json::from_str(&core.refresh_auth_status_json(true).unwrap()).unwrap();
+        let nav_after = mock
+            .requests()
+            .iter()
+            .filter(|(p, _)| p == "/x/web-interface/nav")
+            .count();
+        assert_eq!(nav_after - nav_before, 1);
+        assert_eq!(expired["loggedIn"], Value::Bool(false));
+        assert_eq!(expired["hasCookie"], Value::Bool(true));
+        assert_eq!(expired["user"], Value::Null);
+        let disk_after_expire: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert!(disk_after_expire["settings"]["user"].is_null());
+
+        // 5. 切号离线保存裸 SESSDATA：清除旧 bili_jct / dedeUserId 与旧 user。
+        nav_mode.store(0, Ordering::SeqCst);
+        let _ = core.refresh_auth_status_json(true).unwrap();
+        let offline_switch: Value = serde_json::from_str(
+            &core
+                .login_with_cookie_json("placeholder-offline-only".to_string(), false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(offline_switch["hasCookie"], Value::Bool(true));
+        assert_eq!(
+            offline_switch["sessdata"],
+            Value::String("placeholder-offline-only".to_string())
+        );
+        assert_eq!(offline_switch["biliJct"], Value::String(String::new()));
+        assert_eq!(offline_switch["dedeUserId"], Value::String(String::new()));
+        assert!(offline_switch["user"].is_null());
+        let disk_after_offline: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert!(disk_after_offline["settings"]["user"].is_null());
+        assert_eq!(
+            disk_after_offline["settings"]["dedeUserId"],
+            Value::String(String::new())
         );
     }
 }

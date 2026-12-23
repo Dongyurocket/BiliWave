@@ -3,12 +3,15 @@ package com.biliwave.android.update
 import com.biliwave.android.core.UpdateCheckInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 class UpdateManagerTest {
 
@@ -145,5 +148,52 @@ class UpdateManagerTest {
             "custom_build.apk",
             UpdateManager.sanitizeApkFileName("custom build", "2.2.0"),
         )
+    }
+
+    @Test
+    fun inAppDownloadRequiresArm64AbiAndFailClosedSha256PerDec2() {
+        val validSha = "a".repeat(64)
+        val baseInfo = UpdateCheckInfo(
+            currentVersion = "2.5.0",
+            latestVersion = "2.6.0",
+            tagName = "v2.6.0",
+            hasUpdate = true,
+            downloadUrl = "https://github.com/Dongyurocket/BiliWave/releases/download/v2.6.0/BiliWave_2.6.0_android-arm64.apk",
+            expectedSha256 = validSha,
+        )
+
+        // 1. Valid arm64 device + valid allowlisted URL + valid SHA-256 -> eligible
+        assertTrue(UpdateManager.isArm64Supported(arrayOf("arm64-v8a", "armeabi-v7a")))
+        assertNull(UpdateManager.validateInAppDownloadEligibility(baseInfo, arrayOf("arm64-v8a")))
+        assertTrue(UpdateManager.canDownloadInApp(baseInfo, arrayOf("arm64-v8a")))
+
+        // 2. Non-arm64 device (x86_64 / 32-bit) -> blocked, guides user to GitHub Release page
+        assertFalse(UpdateManager.isArm64Supported(arrayOf("x86_64", "x86")))
+        val abiErr = UpdateManager.validateInAppDownloadEligibility(baseInfo, arrayOf("x86_64", "x86"))
+        assertNotNull(abiErr)
+        assertTrue(abiErr!!.contains("arm64-v8a"))
+
+        // 3. DEC-2 Fail-Closed: missing / blank / malformed SHA-256 MUST refuse automatic download/install
+        listOf(null, "", "   ", "deadbeef", "g".repeat(64)).forEach { badSha ->
+            val err = UpdateManager.validateInAppDownloadEligibility(
+                baseInfo.copy(expectedSha256 = badSha),
+                arrayOf("arm64-v8a"),
+            )
+            assertNotNull("Expected Fail-Closed block for sha='$badSha'", err)
+            assertTrue(err!!.contains("SHA-256"))
+            assertFalse(UpdateManager.canDownloadInApp(baseInfo.copy(expectedSha256 = badSha), arrayOf("arm64-v8a")))
+        }
+    }
+
+    @Test
+    fun formatFileSizeUsesUsDecimalDotRegardlessOfDefaultLocale() {
+        val original = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("2.5 MB", UpdateManager.formatFileSize((2.5 * 1024 * 1024).toLong()))
+            assertEquals("512 KB", UpdateManager.formatFileSize(512L * 1024L))
+        } finally {
+            Locale.setDefault(original)
+        }
     }
 }

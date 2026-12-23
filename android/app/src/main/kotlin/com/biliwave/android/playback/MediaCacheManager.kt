@@ -163,11 +163,7 @@ class MediaCacheManager(
             if (spans.isEmpty()) return false
             val cachedBytes = spans.sumOf { it.length }
             val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(cacheKey))
-            if (contentLength > 0L) {
-                cachedBytes >= contentLength
-            } else {
-                cachedBytes > 0L
-            }
+            isFullyCached(cachedBytes = cachedBytes, contentLength = contentLength)
         }.getOrDefault(false)
     }
 
@@ -199,36 +195,34 @@ class MediaCacheManager(
     }
 
     fun computeStats(): CacheStatsData {
-        var count = 0
-        var bytes = 0L
-        val keys = linkedSetOf<String>()
+        val cacheEntries = mutableListOf<CacheEntryInspection>()
         runCatching {
             val allKeys = cache.keys.toList()
             for (key in allKeys) {
                 val spans = cache.getCachedSpans(key)
                 val keyBytes = spans.sumOf { it.length }
-                if (keyBytes > 0L) {
-                    count++
-                    bytes += keyBytes
-                    keys += key
-                }
+                val contentLength = ContentMetadata.getContentLength(cache.getContentMetadata(key))
+                cacheEntries += CacheEntryInspection(
+                    key = key,
+                    cachedBytes = keyBytes,
+                    contentLength = contentLength,
+                )
             }
         }
         // Include any legacy Rust `cache/audio` files if present so reported usage is honest.
+        val legacyFiles = mutableListOf<Pair<String, Long>>()
         runCatching {
-            val legacyFiles = legacyAudioCacheDir.listFiles()
+            legacyAudioCacheDir.listFiles()
                 ?.filter { it.isFile && !it.name.endsWith(".part") }
                 .orEmpty()
-            for (file in legacyFiles) {
-                count++
-                bytes += file.length()
-                keys += CACHE_KEY_PREFIX + file.nameWithoutExtension
-            }
+                .forEach { file ->
+                    legacyFiles += (file.nameWithoutExtension to file.length())
+                }
         }
-        _cachedKeys.value = keys
-        val result = CacheStatsData(cachedCount = count, cachedBytes = bytes)
-        _stats.value = result
-        return result
+        val inventory = aggregateCacheEntries(cacheEntries = cacheEntries, legacyFiles = legacyFiles)
+        _cachedKeys.value = inventory.fullyCachedKeys
+        _stats.value = inventory.stats
+        return inventory.stats
     }
 
     fun clearAll(): CacheStatsData {
@@ -249,11 +243,62 @@ class MediaCacheManager(
         return empty
     }
 
+    internal data class CacheEntryInspection(
+        val key: String,
+        val cachedBytes: Long,
+        val contentLength: Long,
+    )
+
+    internal data class ComputedCacheInventory(
+        val stats: CacheStatsData,
+        val fullyCachedKeys: Set<String>,
+    )
+
     companion object {
         const val CACHE_DIR_NAME = "media3_audio_cache"
         const val CACHE_KEY_PREFIX = "bw_track_"
         const val DEFAULT_MAX_CACHE_MB = 500L
         const val UNLIMITED_CACHE_MB = -1L
+
+        /**
+         * Returns true ONLY when the total content length is known and every byte is on disk (`AU-02`).
+         * Prevents partial 2-second playback spans from lighting up the offline-cached checkmark.
+         */
+        internal fun isFullyCached(cachedBytes: Long, contentLength: Long): Boolean =
+            contentLength > 0L && cachedBytes >= contentLength
+
+        /**
+         * Aggregates disk usage (`cachedCount`/`cachedBytes` includes partial spans for honest
+         * storage accounting) separately from `fullyCachedKeys` (strictly complete tracks, `AU-02`).
+         */
+        internal fun aggregateCacheEntries(
+            cacheEntries: List<CacheEntryInspection>,
+            legacyFiles: List<Pair<String, Long>> = emptyList(),
+        ): ComputedCacheInventory {
+            var count = 0
+            var bytes = 0L
+            val fullyCached = linkedSetOf<String>()
+            for (entry in cacheEntries) {
+                if (entry.cachedBytes > 0L) {
+                    count++
+                    bytes += entry.cachedBytes
+                    if (isFullyCached(entry.cachedBytes, entry.contentLength)) {
+                        fullyCached += entry.key
+                    }
+                }
+            }
+            for ((fileBaseName, fileLen) in legacyFiles) {
+                if (fileLen > 0L) {
+                    count++
+                    bytes += fileLen
+                    fullyCached += CACHE_KEY_PREFIX + fileBaseName
+                }
+            }
+            return ComputedCacheInventory(
+                stats = CacheStatsData(cachedCount = count, cachedBytes = bytes),
+                fullyCachedKeys = fullyCached,
+            )
+        }
 
         /**
          * Active cache limit presets shown when auto-cache is enabled.

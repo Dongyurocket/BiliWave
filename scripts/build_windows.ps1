@@ -78,10 +78,19 @@ if (-not $SkipBuild) {
     Push-Location $DesktopDir
     try {
         if (-not (Test-Path -LiteralPath $NodeModulesCli)) {
-            Write-Host "[build] Installing local @tauri-apps/cli in desktop/..."
-            & npm install
-            if ($LASTEXITCODE -ne 0) {
-                throw "npm install failed with exit code $LASTEXITCODE"
+            $PackageLockPath = Join-Path $DesktopDir "package-lock.json"
+            if (Test-Path -LiteralPath $PackageLockPath) {
+                Write-Host "[build] Installing local @tauri-apps/cli in desktop/ via npm ci..."
+                & npm ci
+                if ($LASTEXITCODE -ne 0) {
+                    throw "npm ci failed with exit code $LASTEXITCODE"
+                }
+            } else {
+                Write-Host "[build] package-lock.json absent; installing local @tauri-apps/cli in desktop/ via npm install..."
+                & npm install
+                if ($LASTEXITCODE -ne 0) {
+                    throw "npm install failed with exit code $LASTEXITCODE"
+                }
             }
         }
 
@@ -101,23 +110,42 @@ if (-not $SkipBuild) {
     }
 }
 
-$BinaryPath = Find-FirstExistingPath @(
-    (Join-Path $DesktopDir "src-tauri\target\release\BiliWave.exe"),
-    (Join-Path $DesktopDir "src-tauri\target\release\biliwave-desktop.exe"),
-    (Join-Path $RepoRoot "target\release\BiliWave.exe"),
-    (Join-Path $RepoRoot "target\release\biliwave-desktop.exe")
-)
+$CargoTargetDir = $env:CARGO_TARGET_DIR
+$ResolvedCargoTargetDirs = New-Object System.Collections.Generic.List[string]
+if (-not [string]::IsNullOrWhiteSpace($CargoTargetDir)) {
+    if ([System.IO.Path]::IsPathRooted($CargoTargetDir)) {
+        $ResolvedCargoTargetDirs.Add($CargoTargetDir) | Out-Null
+    } else {
+        $ResolvedCargoTargetDirs.Add((Join-Path (Join-Path $DesktopDir "src-tauri") $CargoTargetDir)) | Out-Null
+        $ResolvedCargoTargetDirs.Add((Join-Path $RepoRoot $CargoTargetDir)) | Out-Null
+    }
+}
+
+$BinaryCandidates = New-Object System.Collections.Generic.List[string]
+foreach ($td in $ResolvedCargoTargetDirs) {
+    $BinaryCandidates.Add((Join-Path $td "release\BiliWave.exe")) | Out-Null
+    $BinaryCandidates.Add((Join-Path $td "release\biliwave-desktop.exe")) | Out-Null
+}
+$BinaryCandidates.Add((Join-Path $DesktopDir "src-tauri\target\release\BiliWave.exe")) | Out-Null
+$BinaryCandidates.Add((Join-Path $DesktopDir "src-tauri\target\release\biliwave-desktop.exe")) | Out-Null
+$BinaryCandidates.Add((Join-Path $RepoRoot "target\release\BiliWave.exe")) | Out-Null
+$BinaryCandidates.Add((Join-Path $RepoRoot "target\release\biliwave-desktop.exe")) | Out-Null
+
+$BinaryPath = Find-FirstExistingPath $BinaryCandidates.ToArray()
 
 if (-not $BinaryPath) {
-    throw "Built Windows executable not found under desktop/src-tauri/target/release or target/release."
+    throw "Built Windows executable not found under CARGO_TARGET_DIR\release, desktop/src-tauri/target/release, or target/release."
 }
 
 $NsisInstallerSource = $null
 if (-not $SkipNsis) {
-    $nsisSearchDirs = @(
-        (Join-Path $DesktopDir "src-tauri\target\release\bundle\nsis"),
-        (Join-Path $RepoRoot "target\release\bundle\nsis")
-    )
+    $nsisSearchDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($td in $ResolvedCargoTargetDirs) {
+        $nsisSearchDirs.Add((Join-Path $td "release\bundle\nsis")) | Out-Null
+    }
+    $nsisSearchDirs.Add((Join-Path $DesktopDir "src-tauri\target\release\bundle\nsis")) | Out-Null
+    $nsisSearchDirs.Add((Join-Path $RepoRoot "target\release\bundle\nsis")) | Out-Null
+
     foreach ($dir in $nsisSearchDirs) {
         if (Test-Path -LiteralPath $dir) {
             $match = Get-ChildItem -LiteralPath $dir -Filter "*-setup.exe" -File |
@@ -130,7 +158,7 @@ if (-not $SkipNsis) {
         }
     }
     if (-not $NsisInstallerSource) {
-        throw "NSIS installer (*-setup.exe) not found in bundle/nsis output directory."
+        throw "NSIS installer (*-setup.exe) not found in CARGO_TARGET_DIR\release\bundle\nsis or bundle/nsis output directory."
     }
 }
 

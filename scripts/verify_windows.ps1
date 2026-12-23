@@ -390,10 +390,40 @@ if ([System.IO.Path]::IsPathRooted($DistDir)) {
     $ResolvedDistDir = Join-Path $RepoRoot $DistDir
 }
 
+$CargoTargetDir = $env:CARGO_TARGET_DIR
+$ResolvedCargoTargetDirs = New-Object System.Collections.Generic.List[string]
+if (-not [string]::IsNullOrWhiteSpace($CargoTargetDir)) {
+    if ([System.IO.Path]::IsPathRooted($CargoTargetDir)) {
+        $ResolvedCargoTargetDirs.Add($CargoTargetDir) | Out-Null
+    } else {
+        $ResolvedCargoTargetDirs.Add((Join-Path (Join-Path $DesktopDir "src-tauri") $CargoTargetDir)) | Out-Null
+        $ResolvedCargoTargetDirs.Add((Join-Path $RepoRoot $CargoTargetDir)) | Out-Null
+    }
+}
+
 $InstallerPath = Join-Path $ResolvedDistDir ("BiliWave_{0}_x64-setup.exe" -f $Version)
 $PortableZipPath = Join-Path $ResolvedDistDir ("BiliWave_{0}_x64-portable.zip" -f $Version)
 
 $InstallerInfo = if (Test-Path -LiteralPath $InstallerPath) { Get-Item -LiteralPath $InstallerPath } else { $null }
+if ($null -eq $InstallerInfo) {
+    $nsisFallbackDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($td in $ResolvedCargoTargetDirs) {
+        $nsisFallbackDirs.Add((Join-Path $td "release\bundle\nsis")) | Out-Null
+    }
+    $nsisFallbackDirs.Add((Join-Path $DesktopDir "src-tauri\target\release\bundle\nsis")) | Out-Null
+    $nsisFallbackDirs.Add((Join-Path $RepoRoot "target\release\bundle\nsis")) | Out-Null
+    foreach ($dir in $nsisFallbackDirs) {
+        if (Test-Path -LiteralPath $dir) {
+            $match = Get-ChildItem -LiteralPath $dir -Filter ("*{0}*-setup.exe" -f $Version) -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1
+            if ($match) {
+                $InstallerInfo = $match
+                break
+            }
+        }
+    }
+}
 $PortableZipInfo = if (Test-Path -LiteralPath $PortableZipPath) { Get-Item -LiteralPath $PortableZipPath } else { $null }
 
 $InstallerSha = if ($InstallerInfo) { (Get-FileHash -LiteralPath $InstallerInfo.FullName -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
@@ -467,12 +497,17 @@ try {
         Expand-Archive -LiteralPath $PortableZipInfo.FullName -DestinationPath $PortableDir -Force
         $UsedPortableZip = $true
     } else {
-        $FallbackExe = Find-FirstExistingPath @(
-            (Join-Path $DesktopDir "src-tauri\target\release\BiliWave.exe"),
-            (Join-Path $DesktopDir "src-tauri\target\release\biliwave-desktop.exe"),
-            (Join-Path $RepoRoot "target\release\BiliWave.exe"),
-            (Join-Path $RepoRoot "target\release\biliwave-desktop.exe")
-        )
+        $FallbackCandidates = New-Object System.Collections.Generic.List[string]
+        foreach ($td in $ResolvedCargoTargetDirs) {
+            $FallbackCandidates.Add((Join-Path $td "release\BiliWave.exe")) | Out-Null
+            $FallbackCandidates.Add((Join-Path $td "release\biliwave-desktop.exe")) | Out-Null
+        }
+        $FallbackCandidates.Add((Join-Path $DesktopDir "src-tauri\target\release\BiliWave.exe")) | Out-Null
+        $FallbackCandidates.Add((Join-Path $DesktopDir "src-tauri\target\release\biliwave-desktop.exe")) | Out-Null
+        $FallbackCandidates.Add((Join-Path $RepoRoot "target\release\BiliWave.exe")) | Out-Null
+        $FallbackCandidates.Add((Join-Path $RepoRoot "target\release\biliwave-desktop.exe")) | Out-Null
+
+        $FallbackExe = Find-FirstExistingPath $FallbackCandidates.ToArray()
         if (-not $FallbackExe) {
             throw "No portable ZIP or release BiliWave.exe found. Run scripts/build_windows.ps1 first or pass -ExePath."
         }

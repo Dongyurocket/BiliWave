@@ -151,29 +151,38 @@ impl LyricsEndpoints {
 fn re_lrc_timestamp() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]").expect("LRC 时间戳正则合法")
+        Regex::new(r"\[(\d{1,3}):(\d{2})(?:[.:](\d+))?\]").expect("LRC 时间戳正则合法")
     })
 }
 
 fn re_srt_timestamp() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->").expect("SRT 时间戳正则合法")
+        Regex::new(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d+)\s*-->").expect("SRT 时间戳正则合法")
     })
 }
 
 fn re_lrc_detect() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]").expect("LRC 检测正则合法")
+        Regex::new(r"\[\d{1,3}:\d{2}(?:[.:]\d+)?\]").expect("LRC 检测正则合法")
     })
 }
 
 fn re_srt_detect() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->").expect("SRT 检测正则合法")
+        Regex::new(r"\d{1,2}:\d{2}:\d{2}[,.]\d+\s*-->").expect("SRT 检测正则合法")
     })
+}
+
+fn parse_fractional_seconds(raw: Option<&str>) -> f64 {
+    let Some(digits) = raw.filter(|value| !value.is_empty()) else {
+        return 0.0;
+    };
+    let capped = &digits[..digits.len().min(9)];
+    let value = capped.parse::<u64>().unwrap_or(0) as f64;
+    value / 10f64.powi(capped.len() as i32)
 }
 
 fn parse_lrc_map(text: &str) -> Vec<(f64, String)> {
@@ -192,22 +201,7 @@ fn parse_lrc_map(text: &str) -> Vec<(f64, String)> {
                 .get(2)
                 .and_then(|m| m.as_str().parse::<i64>().ok())
                 .unwrap_or(0);
-            let ms_raw = captures
-                .get(3)
-                .map(|m| m.as_str())
-                .filter(|value| !value.is_empty())
-                .unwrap_or("0");
-            let frac = match ms_raw.len() {
-                3 => {
-                    ms_raw.parse::<i64>().unwrap_or(0) as f64 / 1000.0
-                }
-                2 => {
-                    ms_raw.parse::<i64>().unwrap_or(0) as f64 / 100.0
-                }
-                _ => {
-                    ms_raw.parse::<i64>().unwrap_or(0) as f64 / 10.0
-                }
-            };
+            let frac = parse_fractional_seconds(captures.get(3).map(|m| m.as_str()));
             let time = python_round_to(mm as f64 * 60.0 + ss as f64 + frac, 3);
             times.push(time);
         }
@@ -269,10 +263,10 @@ pub fn parse_lrc_lines(lrc_text: &str, trans_text: &str) -> Vec<LyricLine> {
 
 fn re_srt_block_split() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\r?\n\r?\n+").expect("SRT 分块正则合法"))
+    RE.get_or_init(|| Regex::new(r"\r?\n[ \t]*\r?\n+").expect("SRT 分块正则合法"))
 }
 
-/// 解析 SRT 字幕块，多行正文首行原文、其余以空格连接为译文。
+/// 解析 SRT 字幕块，多行正文首行原文、其余以空格连接为译文，并按时间戳排序（`CD-14`）。
 pub fn parse_srt_lines(srt_text: &str) -> Vec<LyricLine> {
     let trimmed = srt_text.trim();
     if trimmed.is_empty() {
@@ -305,12 +299,7 @@ pub fn parse_srt_lines(srt_text: &str) -> Vec<LyricLine> {
                     .get(3)
                     .and_then(|m| m.as_str().parse::<i64>().ok())
                     .unwrap_or(0);
-                let ms = captures.get(4).map(|m| m.as_str()).unwrap_or("0");
-                let frac = match ms.len() {
-                    3 => ms.parse::<i64>().unwrap_or(0) as f64 / 1000.0,
-                    2 => ms.parse::<i64>().unwrap_or(0) as f64 / 100.0,
-                    _ => ms.parse::<i64>().unwrap_or(0) as f64 / 10.0,
-                };
+                let frac = parse_fractional_seconds(captures.get(4).map(|m| m.as_str()));
                 time = Some(python_round_to(
                     hh as f64 * 3600.0 + mm as f64 * 60.0 + ss as f64 + frac,
                     3,
@@ -337,6 +326,7 @@ pub fn parse_srt_lines(srt_text: &str) -> Vec<LyricLine> {
             trans,
         });
     }
+    out.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal));
     out
 }
 
@@ -1456,7 +1446,8 @@ impl LyricsService {
     ) -> Result<LyricPayload, CoreError> {
         ensure_safe_track_id(&track.id)?;
         let custom_q = custom_query.map(str::trim).unwrap_or("");
-        if custom_q.is_empty() && !refresh {
+        let is_preview = track.id.starts_with("preview_");
+        if custom_q.is_empty() && !refresh && !is_preview {
             if let Some(mut cached) = self.cache.read_cached(&track.id) {
                 cached.offset = cached_offset(track, cached.offset);
                 return Ok(cached);
@@ -1543,7 +1534,8 @@ impl LyricsService {
             source: source_label,
             offset: track.lyric_offset.unwrap_or(0.0),
         };
-        if !payload.lines.is_empty() {
+        // 试听曲目与自定义关键词查询不写入磁盘缓存，避免产生孤儿 `preview_*.json` 或污染主缓存（CD-14）。
+        if !payload.lines.is_empty() && custom_q.is_empty() && !is_preview {
             let _ = self.cache.write(&track.id, &payload);
         }
         Ok(payload)
@@ -1652,9 +1644,7 @@ impl LyricsService {
 
 fn cached_offset(track: &Track, cached_offset_value: f64) -> f64 {
     if let Some(offset) = track.lyric_offset {
-        if offset != 0.0 {
-            return offset;
-        }
+        return offset;
     }
     if cached_offset_value != 0.0 {
         cached_offset_value
@@ -2318,5 +2308,85 @@ mod tests {
             )
             .await;
         assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cd14_zero_offset_four_digit_lrc_srt_whitespace_sort_and_skip_preview_custom_cache() {
+        // 1. 4 位小数 LRC 时间戳正确解析，不再丢行。
+        let lrc = "[00:01.1234]四位小数\n[00:02.50000]五位小数";
+        let lines = parse_lrc_lines(lrc, "");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].time, 1.123);
+        assert_eq!(lines[1].time, 2.5);
+
+        // 2. SRT 含空格/Tab 空行正确切分，且乱序字幕按时间排序。
+        let srt = "2\n00:00:05,000 --> 00:00:06,000\n第二句\n   \t \n1\n00:00:01,250 --> 00:00:02,000\n第一句\n译文";
+        let srt_lines = parse_srt_lines(srt);
+        assert_eq!(srt_lines.len(), 2);
+        assert_eq!(srt_lines[0].time, 1.25);
+        assert_eq!(srt_lines[0].text, "第一句");
+        assert_eq!(srt_lines[0].trans, "译文");
+        assert_eq!(srt_lines[1].time, 5.0);
+        assert_eq!(srt_lines[1].text, "第二句");
+
+        // 3. cached_offset 尊重显式 Some(0.0)，不再被旧缓存非零偏移覆盖。
+        let mut t = Track::default();
+        t.id = "tr_zero_offset".to_string();
+        t.lyric_offset = Some(0.0);
+        assert_eq!(cached_offset(&t, 1.5), 0.0);
+        t.lyric_offset = None;
+        assert_eq!(cached_offset(&t, 1.5), 1.5);
+
+        // 4. preview_* 试听与自定义 q 查询不写磁盘歌词缓存。
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/ne/api/search/get/web" => MockResponse::json(json!({
+                "result": {"songs": [{
+                    "id": 999,
+                    "name": "晴天",
+                    "artists": [{"name": "周杰伦"}],
+                    "duration": 240000
+                }]}
+            })),
+            "/ne/api/song/lyric" => MockResponse::json(json!({
+                "lrc": {"lyric": lrc_body("歌词行", 5)},
+                "tlyric": {"lyric": ""}
+            })),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let tmp = TempDir::new("lyrics-cd14-no-cache");
+        let lyric_dir = tmp.path().join("lyrics");
+        let service = LyricsService::with_endpoints(
+            &lyric_dir,
+            LyricsEndpoints::new(
+                server.base_url("/bili"),
+                server.base_url("/ne"),
+                server.base_url("/lrc"),
+            ),
+        )
+        .unwrap();
+        let settings = Settings::default();
+
+        let mut preview_track = Track::default();
+        preview_track.id = "preview_BV1xx411c7mD_123".to_string();
+        preview_track.title = "晴天".to_string();
+        preview_track.artist = "周杰伦".to_string();
+        let prev_res = service
+            .resolve_lyrics(&preview_track, &settings, None, false)
+            .await
+            .unwrap();
+        assert_eq!(prev_res.lines.len(), 5);
+        assert!(!lyric_dir.join("preview_BV1xx411c7mD_123.json").exists());
+
+        let mut normal_track = Track::default();
+        normal_track.id = "tr_custom_q".to_string();
+        normal_track.title = "晴天".to_string();
+        normal_track.artist = "周杰伦".to_string();
+        let custom_res = service
+            .resolve_lyrics(&normal_track, &settings, Some("晴天 周杰伦"), false)
+            .await
+            .unwrap();
+        assert_eq!(custom_res.lines.len(), 5);
+        assert!(!lyric_dir.join("tr_custom_q.json").exists());
     }
 }

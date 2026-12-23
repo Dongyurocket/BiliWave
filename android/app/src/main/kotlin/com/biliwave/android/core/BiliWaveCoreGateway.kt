@@ -69,6 +69,14 @@ interface BiliWaveCoreGateway {
         biliJct: String,
         dedeUserId: String,
     ): SettingsViewData
+    suspend fun refreshAuthStatus(refresh: Boolean = true): AuthStatusData {
+        val settings = loadLibrary().settings
+        return AuthStatusData(
+            loggedIn = settings.hasCookie && settings.user != null,
+            hasCookie = settings.hasCookie,
+            user = settings.user,
+        )
+    }
     suspend fun logout(): SettingsViewData
 
     // Discover, Search & Favorites (with pagination)
@@ -85,6 +93,10 @@ interface BiliWaveCoreGateway {
     ): List<DiscoverItem>
     suspend fun getFavoriteFolders(): List<FavFolderItem>
     suspend fun getFavoriteItems(folderId: Long, page: Int = 1): List<DiscoverItem>
+    suspend fun getFavoriteItemsV2(folderId: Long, page: Int = 1): FavItemsPage {
+        val items = getFavoriteItems(folderId, page)
+        return FavItemsPage(items = items, hasMore = items.size >= 20)
+    }
     suspend fun addPriorityUp(input: String): PriorityUpMutationResult
     suspend fun deletePriorityUp(mid: Long): List<PriorityUpItem>
 

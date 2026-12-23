@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveTheme
 
 /**
@@ -155,12 +156,10 @@ object ToastNoticePolicy {
 }
 
 /**
- * Theme-adaptive liquid-glass floating toast pill replacing the harsh default dark Material 3 Snackbar.
+ * High-contrast, near-opaque floating toast pill (`AU-12` / Tactile Depth 3.1).
  *
- * - Light theme: frosted translucent white glass pill + fine border + dark text.
- * - Dark theme: obsidian translucent glass pill + subtle light border + crisp light text.
- * - Semantic accent sits strictly in the leading micro-icon (and soft error border for [NoticeTone.ERROR]).
- * - Tapping the pill dismisses it immediately.
+ * Uses [com.biliwave.android.ui.theme.BiliWaveExtendedColors.surfaceFloating] + elevation
+ * so scrolling list text never bleeds through in dark or light theme.
  */
 @Composable
 fun BiliWaveToastBanner(
@@ -170,7 +169,6 @@ fun BiliWaveToastBanner(
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
-    val colorScheme = MaterialTheme.colorScheme
     var lastRendered by remember { mutableStateOf(notice) }
     if (notice != null) {
         lastRendered = notice
@@ -187,9 +185,9 @@ fun BiliWaveToastBanner(
         val rendered = lastRendered ?: return@AnimatedVisibility
         val isError = rendered.tone == NoticeTone.ERROR
         val borderColor = if (isError) {
-            colorScheme.error.copy(alpha = 0.45f)
+            palette.accentError.copy(alpha = 0.50f)
         } else {
-            palette.glassBorder
+            palette.borderHairline
         }
         val iconVector = when (rendered.tone) {
             NoticeTone.INFO -> Icons.Rounded.Info
@@ -197,22 +195,22 @@ fun BiliWaveToastBanner(
             NoticeTone.ERROR -> Icons.Rounded.ErrorOutline
         }
         val iconTint = when (rendered.tone) {
-            NoticeTone.INFO -> palette.accentCyan
+            NoticeTone.INFO -> palette.accentInfo
             NoticeTone.SUCCESS -> palette.accentSuccess
-            NoticeTone.ERROR -> colorScheme.error
+            NoticeTone.ERROR -> palette.accentError
         }
 
         Surface(
             onClick = onDismiss,
-            shape = RoundedCornerShape(999.dp),
-            color = palette.glassFillStrong,
-            contentColor = colorScheme.onSurface,
-            border = BorderStroke(1.dp, borderColor),
-            shadowElevation = if (palette.isDark) 8.dp else 6.dp,
+            shape = RoundedCornerShape(BiliWaveRadius.Full),
+            color = palette.surfaceFloating,
+            contentColor = palette.textPrimary,
+            border = BorderStroke(0.75.dp, borderColor),
+            shadowElevation = 8.dp,
             modifier = Modifier.widthIn(max = 360.dp),
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -225,7 +223,7 @@ fun BiliWaveToastBanner(
                 Text(
                     text = rendered.message,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = colorScheme.onSurface,
+                    color = palette.textPrimary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -238,7 +236,7 @@ fun BiliWaveToastBanner(
                         Text(
                             text = rendered.actionLabel,
                             style = MaterialTheme.typography.labelLarge,
-                            color = palette.accentCyan,
+                            color = palette.accentInfo,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                         )

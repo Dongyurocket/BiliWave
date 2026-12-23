@@ -7,14 +7,15 @@
 //! - 后台缓存任务全部受 [`CancellationToken`] 管理，取消时清理 `.part` 临时文件。
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use biliwave_core::bilibili::{BiliHeaders, BILI_ORIGIN, BILI_REFERER, BILI_USER_AGENT};
 use biliwave_core::{
-    build_default_http_client, build_request_headers, is_safe_cache_key, BiliClient, CacheManager,
-    CoreError, CredentialStore, EnrichedTrack, LibraryStore, LyricsService, Settings, Track,
-    WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
+    build_default_http_client, build_request_headers, is_safe_cache_key, replace_file_atomic,
+    BiliClient, CacheManager, CoreError, CredentialStore, EnrichedTrack, LibraryStore,
+    LyricsService, Settings, Track, WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
 };
 use futures_util::StreamExt;
 use tokio::io::{AsyncWriteExt, BufWriter};
@@ -23,6 +24,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{ExternalOpener, ServerConfig};
+use crate::handlers::extras::SafeDnsResolver;
 use crate::token::SessionToken;
 
 /// 凭据存储中 SESSDATA 的键名。
@@ -45,18 +47,36 @@ pub(crate) struct CacheTasks {
     handles: Mutex<Vec<JoinHandle<()>>>,
     /// 限制并发后台下载数量，避免多首切歌/拆章打满带宽与磁盘。
     download_semaphore: Arc<Semaphore>,
-    /// 串行化后台缓存容量淘汰，避免并发扫盘竞态。
-    enforce_lock: Arc<AsyncMutex<()>>,
+    /// 串行化后台缓存容量淘汰、清理与删曲清理，避免并发扫盘竞态（`CD-10`）。
+    pub(crate) enforce_lock: Arc<AsyncMutex<()>>,
+    /// 后台缓存代际令牌：清缓存或删曲时递增并取消旧代际下载（`CD-10`）。
+    generation: AtomicU64,
+    /// 当前代际取消令牌（挂在根 `cancel` 下）。
+    generation_cancel: Mutex<CancellationToken>,
 }
 
-impl Default for CacheTasks {
-    fn default() -> Self {
+impl CacheTasks {
+    fn new(root_cancel: &CancellationToken) -> Self {
         Self {
             active: Mutex::new(HashSet::new()),
             handles: Mutex::new(Vec::new()),
             download_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CACHE_DOWNLOADS)),
             enforce_lock: Arc::new(AsyncMutex::new(())),
+            generation: AtomicU64::new(0),
+            generation_cancel: Mutex::new(root_cancel.child_token()),
         }
+    }
+}
+
+/// RAII 守卫：无论下载任务正常结束、取消还是 panic，都保证从 `cache_tasks.active` 移除键（`CD-10`）。
+struct ActiveCacheGuard {
+    state: Arc<AppState>,
+    key: String,
+}
+
+impl Drop for ActiveCacheGuard {
+    fn drop(&mut self) {
+        lock_unpoison(&self.state.cache_tasks.active).remove(&self.key);
     }
 }
 
@@ -73,8 +93,10 @@ pub(crate) struct AppState {
     pub(crate) lyrics: LyricsService,
     /// 用于流代理与后台缓存的 HTTP 客户端（无总时长超时，避免中断长音频流）。
     pub(crate) http: reqwest::Client,
-    /// 用于图片代理与封面抓取的受限 HTTP 客户端（15s 超时 + 禁用重定向，防 SSRF/挂起）。
+    /// 用于图片代理与封面抓取的受限 HTTP 客户端（15s 超时 + 禁用重定向 + 连接期防 SSRF DNS 解析器，`CD-03`）。
     pub(crate) image_http: reqwest::Client,
+    /// 用于 `ytdlp` 外部直链流代理的受限 HTTP 客户端（禁自动重定向 + 连接期防 SSRF DNS 解析器，`CD-03`）。
+    pub(crate) external_media_http: reqwest::Client,
     pub(crate) img_proxy_allowed_hosts: Vec<String>,
     pub(crate) img_proxy_allow_insecure_for_tests: bool,
     pub(crate) web_dir: std::path::PathBuf,
@@ -106,10 +128,12 @@ impl AppState {
     pub(crate) fn initialize(config: ServerConfig, port: u16) -> Result<Self, CoreError> {
         config.app_paths.ensure_directories()?;
         let mut store = LibraryStore::load_or_init(config.app_paths.library_file.clone())?;
+        // 由外部 CredentialStore 管理凭据时，落盘序列化强制剥离明文 sessdata/biliJct（CD-12）。
+        store.set_strip_plaintext_credentials(true);
         let credentials = config.credential_store.clone();
         let migrated = migrate_legacy_credentials(&mut store, credentials.as_ref())?;
-        if migrated {
-            // 仅当旧版明文凭据被搬移或 dedeUserId 同步发生变化时重写，保持 v1 Schema。
+        if migrated && !store.is_degraded_from_corrupt() {
+            // 仅当旧版明文凭据被搬移或 dedeUserId 同步发生变化且曲库未损坏时重写，保持 v1 Schema。
             store.save()?;
         }
         let cache = CacheManager::from_paths(&config.app_paths);
@@ -136,13 +160,29 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(|err| CoreError::upstream(format!("创建本地代理 HTTP 客户端失败：{err}")))?;
+        let safe_dns = Arc::new(SafeDnsResolver::new(
+            config.img_proxy_allowed_hosts.clone(),
+            config.img_proxy_allow_insecure_for_tests,
+        ));
         let image_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::clone(&safe_dns))
             .build()
             .map_err(|err| CoreError::upstream(format!("创建图片代理 HTTP 客户端失败：{err}")))?;
+        let external_media_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(safe_dns)
+            .build()
+            .map_err(|err| {
+                CoreError::upstream(format!("创建外部媒体代理 HTTP 客户端失败：{err}"))
+            })?;
         let allowed_origins = origin_whitelist(port);
+        let cancel = CancellationToken::new();
+        let cache_tasks = CacheTasks::new(&cancel);
         Ok(Self {
             session_token: config.session_token,
             auth_required: config.auth_required,
@@ -154,6 +194,7 @@ impl AppState {
             lyrics,
             http,
             image_http,
+            external_media_http,
             img_proxy_allowed_hosts: config.img_proxy_allowed_hosts,
             img_proxy_allow_insecure_for_tests: config.img_proxy_allow_insecure_for_tests,
             web_dir: config.web_dir,
@@ -161,8 +202,8 @@ impl AppState {
             yt_dlp_path: config.yt_dlp_path,
             yt_dlp_timeout: config.yt_dlp_timeout,
             external_opener: config.external_opener,
-            cancel: CancellationToken::new(),
-            cache_tasks: CacheTasks::default(),
+            cancel,
+            cache_tasks,
         })
     }
 
@@ -211,7 +252,8 @@ impl AppState {
         store.save_if_dirty()
     }
 
-    /// 保存登录凭据到凭据接缝（仅保存非空字段；未提供的字段保持原值）。
+    /// 原子替换登录凭据到凭据接缝（`CD-07`）：新会话缺席的 `bili_jct` / `DedeUserID` 显式删除，
+    /// 防止切号时残留上一账号旧凭据。
     pub(crate) fn save_login_credentials(
         &self,
         sessdata: &str,
@@ -221,18 +263,25 @@ impl AppState {
         let sessdata = sessdata.trim();
         if !sessdata.is_empty() {
             self.credentials.save(KEY_SESSDATA, sessdata)?;
+        } else {
+            self.credentials.delete(KEY_SESSDATA)?;
         }
-        if let Some(value) = bili_jct {
-            let value = value.trim();
-            if !value.is_empty() {
-                self.credentials.save(KEY_BILI_JCT, value)?;
-            }
+        match bili_jct.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => self.credentials.save(KEY_BILI_JCT, value)?,
+            None => self.credentials.delete(KEY_BILI_JCT)?,
         }
-        if let Some(value) = dede_user_id {
-            let value = value.trim();
-            if !value.is_empty() {
-                self.credentials.save(KEY_DEDE_USER_ID, value)?;
-            }
+        match dede_user_id.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => self.credentials.save(KEY_DEDE_USER_ID, value)?,
+            None => self.credentials.delete(KEY_DEDE_USER_ID)?,
+        }
+        Ok(())
+    }
+
+    /// 单独补充或更新 `DedeUserID`（不触碰已保存的 `SESSDATA` / `bili_jct`）。
+    pub(crate) fn save_dede_user_id(&self, dede_user_id: &str) -> Result<(), CoreError> {
+        let trimmed = dede_user_id.trim();
+        if !trimmed.is_empty() {
+            self.credentials.save(KEY_DEDE_USER_ID, trimmed)?;
         }
         Ok(())
     }
@@ -257,7 +306,17 @@ impl AppState {
         lock_unpoison(&self.cache_tasks.active).contains(cache_key)
     }
 
-    /// 在曲目尚未有缓存且同一 `effective_cache_key` 未在缓存中时启动后台静默缓存任务。
+    /// 递增后台缓存代际并取消所有当前在途后台下载（清缓存/删曲时调用，`CD-10`）。
+    pub(crate) fn invalidate_cache_downloads(&self) {
+        self.cache_tasks.generation.fetch_add(1, Ordering::AcqRel);
+        let mut guard = lock_unpoison(&self.cache_tasks.generation_cancel);
+        let old = std::mem::replace(&mut *guard, self.cancel.child_token());
+        old.cancel();
+    }
+
+    /// 在目标缓存文件尚未存在且同一 `effective_cache_key` 未在缓存中时启动后台静默缓存任务。
+    ///
+    /// 注意：支持 VIP 从 `.m4a` 升级到 `.hires.m4a`（检查精确目标扩展名，不提前删除旧 `.m4a`，`CD-11`）。
     pub(crate) fn spawn_background_cache(
         self: &Arc<Self>,
         track: Track,
@@ -269,10 +328,19 @@ impl AppState {
         if !is_safe_cache_key(&cache_key) {
             return;
         }
-        if self
-            .cache
-            .get_cached_audio_path(&track.id, track.cache_key.as_deref())
-            .is_some()
+        let safe_ext = sanitize_cache_ext(&ext);
+        let target_path = self.cache.audio_dir().join(format!("{cache_key}{safe_ext}"));
+        if std::fs::metadata(&target_path)
+            .map(|meta| meta.is_file() && meta.len() > 4096)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if safe_ext != ".hires.m4a"
+            && self
+                .cache
+                .get_cached_audio_path(&track.id, track.cache_key.as_deref())
+                .is_some()
         {
             return;
         }
@@ -283,20 +351,27 @@ impl AppState {
             }
             active.insert(cache_key.clone());
         }
+        let start_generation = self.cache_tasks.generation.load(Ordering::Acquire);
+        let gen_cancel = lock_unpoison(&self.cache_tasks.generation_cancel).clone();
         let state = Arc::clone(self);
         let cancel = self.cancel.child_token();
         let handle = tokio::spawn(async move {
+            let _active_guard = ActiveCacheGuard {
+                state: Arc::clone(&state),
+                key: cache_key.clone(),
+            };
             download_audio_to_cache(
                 Arc::clone(&state),
                 track,
-                cache_key.clone(),
+                cache_key,
                 audio_url,
-                ext,
+                safe_ext,
                 settings,
                 cancel,
+                gen_cancel,
+                start_generation,
             )
             .await;
-            lock_unpoison(&state.cache_tasks.active).remove(&cache_key);
         });
         let mut handles = lock_unpoison(&self.cache_tasks.handles);
         handles.retain(|handle| !handle.is_finished());
@@ -309,21 +384,37 @@ impl AppState {
     }
 }
 
+fn load_credential_or_recover(
+    credentials: &(dyn CredentialStore + Send + Sync),
+    key: &str,
+    recovered_corrupt: &mut bool,
+) -> Result<String, CoreError> {
+    match credentials.load(key) {
+        Ok(value) => Ok(value.unwrap_or_default().trim().to_string()),
+        Err(CoreError::Credential(_)) => {
+            *recovered_corrupt = true;
+            let _ = credentials.delete(key);
+            Ok(String::new())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// 将旧版 `library.json` 中的明文凭据迁移到凭据接缝，并同步已有凭据。
+///
+/// 若凭据解密失败（`CoreError::Credential`，如便携版跨机/换用户触发 DPAPI `NTE_BAD_KEY_STATE`），
+/// 清空不可读凭据与 `settings.user` 并以未登录态正常启动，绝不崩溃（`CD-01`）。
 fn migrate_legacy_credentials(
     store: &mut LibraryStore,
     credentials: &(dyn CredentialStore + Send + Sync),
 ) -> Result<bool, CoreError> {
     let before = store.document().settings.clone();
     let mut settings = before.clone();
+    let mut recovered_corrupt = false;
 
     // SESSDATA：凭据接缝优先；缺失时把旧曲库明文搬入并清除落盘值。
-    let stored_sess = credentials
-        .load(KEY_SESSDATA)?
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if stored_sess.is_empty() {
+    let stored_sess = load_credential_or_recover(credentials, KEY_SESSDATA, &mut recovered_corrupt)?;
+    if stored_sess.is_empty() && !recovered_corrupt {
         let legacy = settings.sessdata.trim();
         if !legacy.is_empty() {
             credentials.save(KEY_SESSDATA, legacy)?;
@@ -332,12 +423,8 @@ fn migrate_legacy_credentials(
     settings.sessdata.clear();
 
     // bili_jct：同上。
-    let stored_jct = credentials
-        .load(KEY_BILI_JCT)?
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if stored_jct.is_empty() {
+    let stored_jct = load_credential_or_recover(credentials, KEY_BILI_JCT, &mut recovered_corrupt)?;
+    if stored_jct.is_empty() && !recovered_corrupt {
         let legacy = settings.bili_jct.trim();
         if !legacy.is_empty() {
             credentials.save(KEY_BILI_JCT, legacy)?;
@@ -346,12 +433,15 @@ fn migrate_legacy_credentials(
     settings.bili_jct.clear();
 
     // DedeUserID：同步进内存设置与凭据接缝（保留在 v1 设置字段中供界面展示）。
-    let stored_dede = credentials
-        .load(KEY_DEDE_USER_ID)?
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if !stored_dede.is_empty() {
+    let stored_dede =
+        load_credential_or_recover(credentials, KEY_DEDE_USER_ID, &mut recovered_corrupt)?;
+    if recovered_corrupt {
+        let _ = credentials.delete(KEY_SESSDATA);
+        let _ = credentials.delete(KEY_BILI_JCT);
+        let _ = credentials.delete(KEY_DEDE_USER_ID);
+        settings.dede_user_id.clear();
+        settings.user = None;
+    } else if !stored_dede.is_empty() {
         settings.dede_user_id = stored_dede;
     } else {
         let legacy = settings.dede_user_id.trim().to_string();
@@ -394,8 +484,23 @@ pub(crate) fn base_bili_headers() -> BiliHeaders {
     }
 }
 
+fn sanitize_cache_ext(ext: &str) -> String {
+    if ext.starts_with('.')
+        && ext.len() <= 16
+        && ext[1..]
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.')
+    {
+        ext.to_string()
+    } else {
+        ".m4a".to_string()
+    }
+}
+
 /// 后台静默缓存下载任务：按 `effective_cache_key` 去重与限流（Semaphore=2），
-/// 使用 64KB `BufWriter` 写入 `.part`，成功后原子改名；取消/失败时清理临时文件。
+/// 使用 64KB `BufWriter` 写入 `.part`，提交前复检代际与曲目存活并使用 `replace_file_atomic` 落盘；
+/// 取消/失败时清理临时文件（`CD-10` / `CD-11`）。
+#[allow(clippy::too_many_arguments)]
 async fn download_audio_to_cache(
     state: Arc<AppState>,
     track: Track,
@@ -404,20 +509,24 @@ async fn download_audio_to_cache(
     ext: String,
     settings: Settings,
     cancel: CancellationToken,
+    gen_cancel: CancellationToken,
+    start_generation: u64,
 ) {
     if !is_safe_cache_key(&cache_key) {
         return;
     }
-    if state
-        .cache
-        .get_cached_audio_path(&track.id, track.cache_key.as_deref())
-        .is_some()
+    let target = state.cache.audio_dir().join(format!("{cache_key}{ext}"));
+    if tokio::fs::metadata(&target)
+        .await
+        .map(|meta| meta.is_file() && meta.len() > 4096)
+        .unwrap_or(false)
     {
         return;
     }
 
     let _permit = tokio::select! {
         _ = cancel.cancelled() => return,
+        _ = gen_cancel.cancelled() => return,
         permit = Arc::clone(&state.cache_tasks.download_semaphore).acquire_owned() => {
             match permit {
                 Ok(permit) => permit,
@@ -427,24 +536,19 @@ async fn download_audio_to_cache(
     };
 
     if cancel.is_cancelled()
-        || state
-            .cache
-            .get_cached_audio_path(&track.id, track.cache_key.as_deref())
-            .is_some()
+        || gen_cancel.is_cancelled()
+        || state.cache_tasks.generation.load(Ordering::Acquire) != start_generation
+    {
+        return;
+    }
+    if tokio::fs::metadata(&target)
+        .await
+        .map(|meta| meta.is_file() && meta.len() > 4096)
+        .unwrap_or(false)
     {
         return;
     }
 
-    // 扩展名仅允许由点与字母数字组成的白名单形式，避免路径穿越。
-    let ext = if ext.starts_with('.')
-        && ext.len() <= 16
-        && ext[1..].chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.')
-    {
-        ext
-    } else {
-        ".m4a".to_string()
-    };
-    let target = state.cache.audio_dir().join(format!("{cache_key}{ext}"));
     let part = state.cache.audio_dir().join(format!("{cache_key}{ext}.part"));
     if let Some(parent) = part.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
@@ -464,6 +568,7 @@ async fn download_audio_to_cache(
     );
     let response = tokio::select! {
         _ = cancel.cancelled() => return,
+        _ = gen_cancel.cancelled() => return,
         result = request.send() => result,
     };
     let Ok(response) = response else {
@@ -484,6 +589,10 @@ async fn download_audio_to_cache(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            _ = gen_cancel.cancelled() => {
                 cancelled = true;
                 break;
             }
@@ -512,29 +621,61 @@ async fn download_audio_to_cache(
     let _ = writer.flush().await;
     drop(writer);
 
-    if cancelled || failed || cancel.is_cancelled() {
+    let generation_changed =
+        state.cache_tasks.generation.load(Ordering::Acquire) != start_generation;
+    if cancelled || failed || cancel.is_cancelled() || gen_cancel.is_cancelled() || generation_changed
+    {
         let _ = tokio::fs::remove_file(&part).await;
         return;
     }
-    if total > 4096 {
-        if tokio::fs::try_exists(&target).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_file(&target).await;
-        }
-        if tokio::fs::rename(&part, &target).await.is_err() {
-            let _ = tokio::fs::remove_file(&part).await;
-            return;
-        }
-        let max_cache_mb = {
-            let store = lock_unpoison(&state.store);
-            store.settings().max_cache_mb
-        };
-        let _enforce_guard = state.cache_tasks.enforce_lock.lock().await;
-        let cache = state.cache.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            cache.enforce_cache_limit(max_cache_mb);
+
+    // 提交前复检曲目/共享缓存键仍在曲库中，防止删曲后落盘孤儿缓存文件（CD-10）。
+    let still_referenced = {
+        let store = lock_unpoison(&state.store);
+        store.tracks().iter().any(|item| {
+            item.id == track.id || item.effective_cache_key() == cache_key
         })
-        .await;
-    } else {
+    };
+    if !still_referenced || total <= 4096 {
         let _ = tokio::fs::remove_file(&part).await;
+        return;
     }
+
+    let _enforce_guard = state.cache_tasks.enforce_lock.lock().await;
+    if state.cache_tasks.generation.load(Ordering::Acquire) != start_generation
+        || cancel.is_cancelled()
+        || gen_cancel.is_cancelled()
+    {
+        let _ = tokio::fs::remove_file(&part).await;
+        return;
+    }
+
+    let part_for_commit = part.clone();
+    let target_for_commit = target.clone();
+    let committed = tokio::task::spawn_blocking(move || {
+        replace_file_atomic(&part_for_commit, &target_for_commit)
+    })
+    .await
+    .map(|res| res.is_ok())
+    .unwrap_or(false);
+    if !committed {
+        let _ = tokio::fs::remove_file(&part).await;
+        return;
+    }
+
+    // CD-11：仅在 `.hires.m4a` 原子落盘成功后，才清理被替代的低档 `.m4a` 副本。
+    if ext == ".hires.m4a" {
+        let superseded = state.cache.audio_dir().join(format!("{cache_key}.m4a"));
+        let _ = tokio::fs::remove_file(&superseded).await;
+    }
+
+    let max_cache_mb = {
+        let store = lock_unpoison(&state.store);
+        store.settings().max_cache_mb
+    };
+    let cache = state.cache.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        cache.enforce_cache_limit(max_cache_mb);
+    })
+    .await;
 }

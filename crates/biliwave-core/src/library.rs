@@ -100,7 +100,11 @@ pub struct Settings {
     #[serde(rename = "enableHiRes")]
     pub enable_hi_res: bool,
     /// 优先推荐 UP 列表。
-    #[serde(rename = "priorityUps", deserialize_with = "deserialize_priority_ups")]
+    #[serde(
+        rename = "priorityUps",
+        default = "default_priority_ups",
+        deserialize_with = "deserialize_priority_ups"
+    )]
     pub priority_ups: Vec<PriorityUp>,
     /// 未知/未来扩展设置字段，原样保留。
     #[serde(flatten)]
@@ -112,11 +116,8 @@ where
     D: Deserializer<'de>,
 {
     let parsed = Option::<Vec<PriorityUp>>::deserialize(deserializer)?;
-    match parsed {
-        // 与基线一致：priorityUps 缺失、为 null 或为空列表时回填默认列表。
-        Some(list) if !list.is_empty() => Ok(list),
-        _ => Ok(default_priority_ups()),
-    }
+    // 仅在缺失或为 null 时回填默认列表，保留用户显式清空后的空列表 `[]`（CD-12）。
+    Ok(parsed.unwrap_or_else(default_priority_ups))
 }
 
 impl Default for Settings {
@@ -365,13 +366,15 @@ impl Track {
         }
     }
 
-    /// 判断曲目当前是否已有可用缓存（本地曲目检查本地文件，其他检查音频缓存）。
+    /// 判断曲目当前是否已有可用缓存（本地曲目强制校验受管目录边界，其他检查音频缓存，`CD-12`）。
     pub fn is_cached(&self, cache: &CacheManager) -> bool {
         if self.source == "local" {
-            self.local_path
-                .as_deref()
-                .map(|path| !path.is_empty() && Path::new(path).exists())
-                .unwrap_or(false)
+            match (self.local_path.as_deref(), cache.local_audio_dir()) {
+                (Some(path), Some(managed_dir)) => {
+                    crate::cache::resolve_managed_local_path(path, managed_dir).is_some()
+                }
+                _ => false,
+            }
         } else {
             cache
                 .get_cached_audio_path(&self.id, self.cache_key.as_deref())
@@ -420,6 +423,24 @@ impl Deref for EnrichedTrack {
 
     fn deref(&self) -> &Self::Target {
         &self.track
+    }
+}
+
+/// 校验并归一化全局 `settings.playMode`（`CD-12`）：
+/// - `"sequence"` 归一化为 `"list_loop"`；
+/// - 接受 4 态标准值 `"list_loop"` / `"shuffle"` / `"single"` / `"order_once"`；
+/// - 保留历史 v1 契约值 `"loop"` 以兼容 `server.py` 回归基线；
+/// - 其余非法值返回 `CoreError::InvalidArgument`。
+pub fn normalize_global_play_mode(raw: &str) -> Result<&'static str, CoreError> {
+    match raw.trim() {
+        "sequence" | "list_loop" => Ok("list_loop"),
+        "shuffle" => Ok("shuffle"),
+        "single" => Ok("single"),
+        "order_once" => Ok("order_once"),
+        "loop" => Ok("loop"),
+        other => Err(CoreError::InvalidArgument(format!(
+            "字段 `playMode` 无效：{other}（仅支持 list_loop、shuffle、single、order_once）"
+        ))),
     }
 }
 
@@ -791,6 +812,7 @@ pub struct LibraryStore {
     dirty: AtomicBool,
     degraded_from_corrupt: AtomicBool,
     corrupt_backup_path: Option<PathBuf>,
+    strip_plaintext_credentials_on_save: AtomicBool,
 }
 
 impl fmt::Debug for LibraryStore {
@@ -813,30 +835,58 @@ impl Clone for LibraryStore {
             dirty: AtomicBool::new(self.is_dirty()),
             degraded_from_corrupt: AtomicBool::new(self.is_degraded_from_corrupt()),
             corrupt_backup_path: self.corrupt_backup_path.clone(),
+            strip_plaintext_credentials_on_save: AtomicBool::new(
+                self.strip_plaintext_credentials_on_save
+                    .load(Ordering::Acquire),
+            ),
         }
     }
+}
+
+/// 带瞬态 I/O 重试的文件读取（3×50ms，避免杀毒/备份短暂锁文件误判损坏，`CD-05`）。
+fn read_library_bytes_with_retry(path: &Path) -> io::Result<Vec<u8>> {
+    const MAX_RETRIES: usize = 3;
+    for attempt in 0..=MAX_RETRIES {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+            Err(err) => {
+                if attempt < MAX_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    unreachable!("loop always returns")
 }
 
 impl LibraryStore {
     /// 加载 `library.json`；文件不存在时创建默认文档并原子落盘。
     ///
-    /// 文件存在但 JSON 损坏或遇非 `NotFound` I/O 错误时：
-    /// 1. 将损坏原文件备份为同目录 `library.json.corrupt.<timestamp>`（不覆盖原文件）；
-    /// 2. 标记 `degraded_from_corrupt = true` 且 `dirty = false`；
-    /// 3. 安全回退默认文档，退出时配合 [`LibraryStore::save_if_dirty`] 避免空库覆写原文件。
+    /// - 瞬态非 `NotFound` I/O 错误重试 3×50ms；若持续不可读则直接返回错误阻断启动，不静默建空库（`CD-05`）；
+    /// - 文件存在但 UTF-8/JSON 损坏时：
+    ///   1. 将损坏原文件备份为同目录 `library.json.corrupt.<timestamp>`（不覆盖原文件）；
+    ///   2. 标记 `degraded_from_corrupt = true` 且 `dirty = false`；
+    ///   3. 锁定 `save()` / `save_if_dirty()` 拒绝静默覆写原文件，直至显式调用 [`LibraryStore::acknowledge_corrupt_reset`]。
     ///
     /// 需要严格报错时使用 [`LibraryStore::load_strict`]。
     pub fn load_or_init(library_file: PathBuf) -> Result<Self, CoreError> {
-        match fs::read_to_string(&library_file) {
-            Ok(text) => match parse_library_json(&text) {
-                Ok(document) => Ok(Self {
+        match read_library_bytes_with_retry(&library_file) {
+            Ok(bytes) => match String::from_utf8(bytes)
+                .ok()
+                .and_then(|text| parse_library_json(&text).ok())
+            {
+                Some(document) => Ok(Self {
                     library_file,
                     document,
                     dirty: AtomicBool::new(false),
                     degraded_from_corrupt: AtomicBool::new(false),
                     corrupt_backup_path: None,
+                    strip_plaintext_credentials_on_save: AtomicBool::new(false),
                 }),
-                Err(_) => {
+                None => {
                     let backup = backup_corrupt_library_file(&library_file);
                     Ok(Self {
                         library_file,
@@ -844,30 +894,23 @@ impl LibraryStore {
                         dirty: AtomicBool::new(false),
                         degraded_from_corrupt: AtomicBool::new(true),
                         corrupt_backup_path: backup,
+                        strip_plaintext_credentials_on_save: AtomicBool::new(false),
                     })
                 }
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let document = LibraryDocument::default();
-                write_document_atomic(&library_file, &document)?;
+                write_document_atomic(&library_file, &document, false)?;
                 Ok(Self {
                     library_file,
                     document,
                     dirty: AtomicBool::new(false),
                     degraded_from_corrupt: AtomicBool::new(false),
                     corrupt_backup_path: None,
+                    strip_plaintext_credentials_on_save: AtomicBool::new(false),
                 })
             }
-            Err(_) => {
-                let backup = backup_corrupt_library_file(&library_file);
-                Ok(Self {
-                    library_file,
-                    document: LibraryDocument::default(),
-                    dirty: AtomicBool::new(false),
-                    degraded_from_corrupt: AtomicBool::new(true),
-                    corrupt_backup_path: backup,
-                })
-            }
+            Err(err) => Err(CoreError::io(&library_file, err)),
         }
     }
 
@@ -882,17 +925,19 @@ impl LibraryStore {
                     dirty: AtomicBool::new(false),
                     degraded_from_corrupt: AtomicBool::new(false),
                     corrupt_backup_path: None,
+                    strip_plaintext_credentials_on_save: AtomicBool::new(false),
                 })
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let document = LibraryDocument::default();
-                write_document_atomic(&library_file, &document)?;
+                write_document_atomic(&library_file, &document, false)?;
                 Ok(Self {
                     library_file,
                     document,
                     dirty: AtomicBool::new(false),
                     degraded_from_corrupt: AtomicBool::new(false),
                     corrupt_backup_path: None,
+                    strip_plaintext_credentials_on_save: AtomicBool::new(false),
                 })
             }
             Err(err) => Err(CoreError::io(&library_file, err)),
@@ -907,7 +952,14 @@ impl LibraryStore {
             dirty: AtomicBool::new(false),
             degraded_from_corrupt: AtomicBool::new(false),
             corrupt_backup_path: None,
+            strip_plaintext_credentials_on_save: AtomicBool::new(false),
         }
+    }
+
+    /// 控制落盘序列化时是否强制剥离明文 `sessdata` / `biliJct`（配合外部 `CredentialStore` 使用，`CD-12`）。
+    pub fn set_strip_plaintext_credentials(&self, strip: bool) {
+        self.strip_plaintext_credentials_on_save
+            .store(strip, Ordering::Release);
     }
 
     /// 曲库文件路径。
@@ -923,6 +975,11 @@ impl LibraryStore {
     /// 显式将文档标记为脏态（供调用方在自定义修改后配合 `save_if_dirty` 使用）。
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Release);
+    }
+
+    /// 显式设置脏标记（用于写盘回滚恢复原始脏态）。
+    pub fn set_dirty(&self, dirty: bool) {
+        self.dirty.store(dirty, Ordering::Release);
     }
 
     /// 本实例是否因 `library.json` 损坏或读取失败而降级为空库启动。
@@ -1026,20 +1083,40 @@ impl LibraryStore {
 
     /// 置脏并原子保存当前文档到 `library.json`（同目录唯一临时文件加原子替换，不残留 `.tmp`）。
     ///
-    /// 写入成功后清除脏标记与降级标记；若写入失败则保留脏标记以便后续重试。
+    /// 若实例处于损坏降级只读保护态（`is_degraded_from_corrupt() == true`），拒绝静默覆写原文件，
+    /// 须先由用户显式调用 [`LibraryStore::acknowledge_corrupt_reset`] 解锁（`CD-05` / `DEC-4`）。
     pub fn save(&self) -> Result<(), CoreError> {
+        if self.is_degraded_from_corrupt() {
+            return Err(CoreError::InvalidArgument(
+                "曲库文件损坏，已进入只读保护模式以防覆盖原数据，请先恢复备份或在界面确认重建后再保存"
+                    .to_string(),
+            ));
+        }
         self.dirty.store(true, Ordering::Release);
-        write_document_atomic(&self.library_file, &self.document)?;
+        let strip = self
+            .strip_plaintext_credentials_on_save
+            .load(Ordering::Acquire);
+        write_document_atomic(&self.library_file, &self.document, strip)?;
         self.dirty.store(false, Ordering::Release);
-        self.degraded_from_corrupt.store(false, Ordering::Release);
         Ok(())
     }
 
-    /// 仅当内存文档存在未落盘写变更（`is_dirty() == true`）时才原子落盘。
+    /// 用户显式确认放弃损坏的原 `library.json`（保留 `.corrupt.*` 备份），解锁写入并原子落盘当前文档（`CD-05`）。
+    pub fn acknowledge_corrupt_reset(&self) -> Result<(), CoreError> {
+        let strip = self
+            .strip_plaintext_credentials_on_save
+            .load(Ordering::Acquire);
+        write_document_atomic(&self.library_file, &self.document, strip)?;
+        self.degraded_from_corrupt.store(false, Ordering::Release);
+        self.dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// 仅当内存文档存在未落盘写变更（`is_dirty() == true`）且未处于损坏只读保护态时才原子落盘。
     ///
-    /// 返回 `Ok(true)` 表示执行了落盘，`Ok(false)` 表示未脏而跳过写盘（如损坏降级后直接退出）。
+    /// 返回 `Ok(true)` 表示执行了落盘，`Ok(false)` 表示未脏或处于损坏保护态而跳过写盘。
     pub fn save_if_dirty(&self) -> Result<bool, CoreError> {
-        if !self.is_dirty() {
+        if !self.is_dirty() || self.is_degraded_from_corrupt() {
             return Ok(false);
         }
         self.save()?;
@@ -1436,8 +1513,12 @@ impl LibraryStore {
             playlist.track_ids = deduped;
         }
         if let Some(track_id) = &patch.add_track_id {
-            if !playlist.track_ids.iter().any(|id| id == track_id) {
-                playlist.track_ids.push(track_id.clone());
+            let trimmed = track_id.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidArgument("曲目 ID 不能为空".to_string()));
+            }
+            if !playlist.track_ids.iter().any(|id| id == trimmed) {
+                playlist.track_ids.push(trimmed.to_string());
             }
         }
         if let Some(track_id) = &patch.remove_track_id {
@@ -1514,22 +1595,30 @@ impl LibraryStore {
         self.save()
     }
 
-    /// 合并设置补丁；包含 `maxCacheMB` 时同步 `autoCache` 并执行缓存限额清理。
-    ///
-    /// 未知设置键写入 `settings.extra` 以保持向前兼容。
-    pub fn patch_settings<P: PatchSource>(
+    /// 仅更新并持久化设置文档，返回是否变更了 `maxCacheMB`（供异步服务在释放锁后执行磁盘淘汰，`CD-10`）。
+    pub fn patch_settings_document<P: PatchSource>(
         &mut self,
         patch_map: P,
-        cache: &CacheManager,
-    ) -> Result<SettingsPatchResult, CoreError> {
+    ) -> Result<(Settings, Option<i64>), CoreError> {
         let entries = patch_map.to_patch_entries()?;
         let mut updated = self.document.settings.clone();
         let mut max_cache_value: Option<Value> = None;
 
         for (key, value) in entries {
             match key.as_str() {
-                "volume" => updated.volume = json_value_to_f64(&key, &value)?,
-                "playMode" => updated.play_mode = json_value_to_string(&key, &value)?,
+                "volume" => {
+                    let volume = json_value_to_f64(&key, &value)?;
+                    if !volume.is_finite() {
+                        return Err(CoreError::InvalidArgument(
+                            "字段 `volume` 必须是有限数字".to_string(),
+                        ));
+                    }
+                    updated.volume = volume.clamp(0.0, 1.0);
+                }
+                "playMode" => {
+                    let raw = json_value_to_string(&key, &value)?;
+                    updated.play_mode = normalize_global_play_mode(&raw)?.to_string();
+                }
                 "visualizer" => updated.visualizer = json_value_to_bool(&key, &value)?,
                 "vinylMode" => updated.vinyl_mode = json_value_to_bool(&key, &value)?,
                 "autoCache" => updated.auto_cache = json_value_to_bool(&key, &value)?,
@@ -1568,14 +1657,30 @@ impl LibraryStore {
             None => None,
         };
 
+        let prev_settings = self.document.settings.clone();
         self.document.settings = updated;
+        if let Err(err) = self.save() {
+            self.document.settings = prev_settings;
+            return Err(err);
+        }
+        Ok((self.document.settings.clone(), max_cache_mb))
+    }
+
+    /// 合并设置补丁；包含 `maxCacheMB` 时同步 `autoCache` 并执行缓存限额清理。
+    ///
+    /// 未知设置键写入 `settings.extra` 以保持向前兼容。
+    pub fn patch_settings<P: PatchSource>(
+        &mut self,
+        patch_map: P,
+        cache: &CacheManager,
+    ) -> Result<SettingsPatchResult, CoreError> {
+        let (settings, max_cache_mb) = self.patch_settings_document(patch_map)?;
         if let Some(mc) = max_cache_mb {
             cache.enforce_cache_limit(mc);
         }
-        self.save()?;
 
         Ok(SettingsPatchResult {
-            settings: self.document.settings.clone(),
+            settings,
             cache: cache.compute_cache_stats(),
         })
     }
@@ -1628,9 +1733,23 @@ pub fn parse_library_json(text: &str) -> Result<LibraryDocument, CoreError> {
 }
 
 /// 原子写入文档：先写同目录唯一临时文件并 `sync_all`，再原子替换目标文件。
-fn write_document_atomic(path: &Path, document: &LibraryDocument) -> Result<(), CoreError> {
-    let payload = serde_json::to_string_pretty(document)
-        .map_err(|err| CoreError::parse(format!("library.json 序列化失败：{err}")))?;
+///
+/// 当 `strip_plaintext_credentials` 为真时，序列化副本中的 `sessdata` / `biliJct` 强制置空，
+/// 保持 v1 Schema 14 键结构同时杜绝明文凭据落盘（`CD-12`）。
+fn write_document_atomic(
+    path: &Path,
+    document: &LibraryDocument,
+    strip_plaintext_credentials: bool,
+) -> Result<(), CoreError> {
+    let payload = if strip_plaintext_credentials {
+        let mut sanitized = document.clone();
+        sanitized.settings.sessdata.clear();
+        sanitized.settings.bili_jct.clear();
+        serde_json::to_string_pretty(&sanitized)
+    } else {
+        serde_json::to_string_pretty(document)
+    }
+    .map_err(|err| CoreError::parse(format!("library.json 序列化失败：{err}")))?;
     write_file_atomic(path, payload.as_bytes())
 }
 
@@ -2147,7 +2266,8 @@ mod tests {
         assert_eq!(settings.user, None);
         assert_eq!(settings.preferred_qn, 0);
         assert_eq!(settings.enable_hi_res, true);
-        assert_eq!(settings.priority_ups, default_priority_ups());
+        // 显式清空的 `priorityUps: []` 必须被保留，不再重启复活默认 UP（CD-12）。
+        assert!(settings.priority_ups.is_empty());
 
         // 设置整体缺失时同样使用默认设置。
         fs::write(
@@ -3100,9 +3220,11 @@ mod tests {
 
     #[test]
     fn enrich_track_reports_cache_state_and_cover_proxy() {
-        let (tmp, _paths, cache, store) = new_store("library-enrich");
-        let local_file = tmp.path().join("local.mp3");
+        let (tmp, paths, cache, store) = new_store("library-enrich");
+        let local_file = paths.local_audio_dir.join("local.mp3");
         write_bytes(&local_file, 10);
+        let outside_file = tmp.path().join("outside.mp3");
+        write_bytes(&outside_file, 10);
 
         let mut bili = sample_track("tr_bili");
         bili.cache_key = Some("shared_key".to_string());
@@ -3135,6 +3257,12 @@ mod tests {
         let value = serde_json::to_value(&enriched_local).unwrap();
         assert_eq!(value["coverProxy"], "");
         assert_eq!(value["local_path"], local_file.to_string_lossy().as_ref());
+
+        // 越界本地路径不得误报为已缓存（CD-12）。
+        let mut outside_local = local.clone();
+        outside_local.id = "tr_local_outside".to_string();
+        outside_local.local_path = Some(outside_file.to_string_lossy().to_string());
+        assert!(!store.enrich_track(&outside_local, &cache).cached);
 
         let mut missing_local = local.clone();
         missing_local.id = "tr_local_missing".to_string();
@@ -3309,10 +3437,18 @@ mod tests {
         assert!(!bad_store.save_if_dirty().unwrap());
         assert_eq!(fs::read(&bad_utf8_file).unwrap(), bad_bytes);
 
-        // 显式通过 document_mut 修改后置脏，save_if_dirty() 落盘并清脏。
+        // 损坏降级只读保护期（CD-05）：即使通过 document_mut 置脏，save() 拒绝覆写且 save_if_dirty() 跳过落盘。
         store.document_mut().tracks.push(sample_track("tr_after_fix"));
         assert!(store.is_dirty());
-        assert!(store.save_if_dirty().unwrap());
+        assert!(matches!(store.save(), Err(CoreError::InvalidArgument(_))));
+        assert!(!store.save_if_dirty().unwrap());
+        assert_eq!(
+            fs::read_to_string(&paths.library_file).unwrap(),
+            corrupt_content
+        );
+
+        // 显式确认重建解锁后才原子落盘，并清除降级与脏标记。
+        store.acknowledge_corrupt_reset().unwrap();
         assert!(!store.is_dirty());
         assert!(!store.is_degraded_from_corrupt());
         // 二次调用 save_if_dirty() 不再重复写盘。
@@ -3375,16 +3511,28 @@ mod tests {
         assert_eq!(Settings::default().play_mode, "sequence");
         assert_eq!(store.settings().play_mode, "sequence");
 
-        for mode in ["list_loop", "shuffle", "single", "order_once", "sequence"] {
+        for (input, expected) in [
+            ("list_loop", "list_loop"),
+            ("shuffle", "shuffle"),
+            ("single", "single"),
+            ("order_once", "order_once"),
+            ("sequence", "list_loop"),
+        ] {
             let result = store
-                .patch_settings(serde_json::json!({ "playMode": mode }), &cache)
+                .patch_settings(serde_json::json!({ "playMode": input }), &cache)
                 .unwrap();
-            assert_eq!(result.settings.play_mode, mode);
-            assert_eq!(store.settings_view().play_mode, mode);
+            assert_eq!(result.settings.play_mode, expected);
+            assert_eq!(store.settings_view().play_mode, expected);
 
             let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
-            assert_eq!(reloaded.settings().play_mode, mode);
+            assert_eq!(reloaded.settings().play_mode, expected);
         }
+
+        // 非法播放模式返回参数错误（CD-12）。
+        assert!(matches!(
+            store.patch_settings(serde_json::json!({ "playMode": "bogus_mode" }), &cache),
+            Err(CoreError::InvalidArgument(_))
+        ));
     }
 
     #[test]
@@ -3503,5 +3651,51 @@ mod tests {
             reloaded.get_playlist(&pid).unwrap().default_play_mode(),
             Some("list_loop")
         );
+    }
+
+    #[test]
+    fn cd12_volume_clamp_empty_add_track_reject_and_strip_plaintext_credentials() {
+        let (_tmp, paths, cache, mut store) = new_store("library-cd12");
+        store.set_strip_plaintext_credentials(true);
+
+        // volume 越界值被钳位至 0.0..=1.0（CD-17(d)）。
+        let high = store
+            .patch_settings(serde_json::json!({"volume": 5.0}), &cache)
+            .unwrap();
+        assert_eq!(high.settings.volume, 1.0);
+        let low = store
+            .patch_settings(serde_json::json!({"volume": -2.5}), &cache)
+            .unwrap();
+        assert_eq!(low.settings.volume, 0.0);
+
+        // 启用 strip_plaintext_credentials 后，即使直接 patch sessdata/biliJct 也不会落盘明文（CD-12）。
+        store
+            .patch_settings(
+                serde_json::json!({
+                    "sessdata": "placeholder-must-not-write",
+                    "biliJct": "placeholder-jct-must-not-write",
+                    "priorityUps": []
+                }),
+                &cache,
+            )
+            .unwrap();
+        let disk_raw = fs::read_to_string(&paths.library_file).unwrap();
+        assert!(!disk_raw.contains("placeholder-must-not-write"));
+        assert!(!disk_raw.contains("placeholder-jct-must-not-write"));
+        let disk = read_json(&paths.library_file);
+        assert_eq!(disk["settings"]["sessdata"], "");
+        assert_eq!(disk["settings"]["biliJct"], "");
+        assert_eq!(disk["settings"]["priorityUps"], serde_json::json!([]));
+
+        // 空 priorityUps 重新加载后不复活默认 UP。
+        let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
+        assert!(reloaded.settings().priority_ups.is_empty());
+
+        // 空 add_track_id 必须被拒绝（CD-12）。
+        let pl = store.create_playlist("测试歌单").unwrap();
+        assert!(matches!(
+            store.patch_playlist(&pl.id, serde_json::json!({"addTrackId": "   "})),
+            Err(CoreError::InvalidArgument(_))
+        ));
     }
 }

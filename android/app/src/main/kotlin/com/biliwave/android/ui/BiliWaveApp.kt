@@ -3,18 +3,27 @@ package com.biliwave.android.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -35,9 +44,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -47,6 +56,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,13 +67,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.biliwave.android.CoreInitState
 import com.biliwave.android.core.UpdateCheckInfo
 import com.biliwave.android.playback.QueueSourceType
+import com.biliwave.android.ui.components.BiliWaveModalSheet
 import com.biliwave.android.ui.components.BiliWaveToastBanner
 import com.biliwave.android.ui.components.FullNowPlayingSheet
 import com.biliwave.android.ui.components.MiniPlayerBar
@@ -74,6 +87,7 @@ import com.biliwave.android.ui.screens.ImportBilibiliDialog
 import com.biliwave.android.ui.screens.LibraryScreen
 import com.biliwave.android.ui.screens.PlaylistsScreen
 import com.biliwave.android.ui.screens.SettingsScreen
+import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveTheme
 import com.biliwave.android.update.UpdateDownloadState
 import com.biliwave.android.update.UpdateManager
@@ -81,6 +95,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     val initState by viewModel.initState.collectAsStateWithLifecycle()
@@ -90,9 +105,12 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     val playback by viewModel.playbackState.collectAsStateWithLifecycle()
     val themePref by viewModel.themePreference.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val density = LocalDensity.current
     val palette = BiliWaveTheme.colors
     val colorScheme = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
+    val imeVisible = WindowInsets.isImeVisible
+
     val libraryListState = rememberLazyListState()
     val discoverListState = rememberLazyListState()
     val discoverFavListState = rememberLazyListState()
@@ -109,17 +127,13 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     }
     var libraryMultiSelecting by remember { mutableStateOf(false) }
     var playlistsMultiSelecting by remember { mutableStateOf(false) }
-    // BUG-04: favorites batch mode lives inside Discover; the shell mirrors its batch bar visibility.
     var favBatchBarVisible by remember { mutableStateOf(false) }
-    val pagerScrollEnabled = activeRowSwipes.isEmpty() &&
-        !libraryMultiSelecting &&
-        !playlistsMultiSelecting &&
-        !(state.selectedTab == MainTab.DISCOVER &&
-            state.discoverSubTab == DiscoverSubTab.FAVORITES &&
-            (state.favSelectionMode || favBatchBarVisible))
     val anyBottomBatchBarVisible = (state.selectedTab == MainTab.LIBRARY && libraryMultiSelecting) ||
         (state.selectedTab == MainTab.PLAYLISTS && playlistsMultiSelecting) ||
         (state.selectedTab == MainTab.DISCOVER && favBatchBarVisible)
+
+    // AU-10: Measure actual rendered bottom chrome height dynamically instead of hardcoding 164dp/92dp.
+    var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
     var lastTabTapMs by remember { mutableStateOf(0L) }
     var lastTappedTab by remember { mutableStateOf<MainTab?>(null) }
 
@@ -204,11 +218,11 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    CircularProgressIndicator(color = colorScheme.primary)
+                    CircularProgressIndicator(color = palette.brandPrimary)
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
                         text = "正在启动 BiliWave 音频核心…",
-                        color = colorScheme.onSurfaceVariant,
+                        color = palette.textSecondary,
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
@@ -224,13 +238,13 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                     Text(
                         text = "启动初始化失败",
                         style = MaterialTheme.typography.titleLarge,
-                        color = colorScheme.onBackground,
+                        color = palette.textPrimary,
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = coreInit.message,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.error,
+                        color = palette.accentError,
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(onClick = viewModel::retryCoreInit) {
@@ -242,53 +256,83 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                 Scaffold(
                     containerColor = Color.Transparent,
                     bottomBar = {
-                        Column {
-                            if (playback.currentTrack != null) {
-                                MiniPlayerBar(
-                                    playback = playback,
-                                    progressStateFlow = viewModel.playbackProgress,
-                                    onExpand = { viewModel.openNowPlaying(true) },
-                                    onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
-                                    onSkipPrevious = { viewModel.playbackController.skipPrevious() },
-                                    onSkipNext = { viewModel.playbackController.skipNext() },
-                                    onOpenQueue = { viewModel.openQueueSheet(true) },
-                                )
-                            }
-                            // BUG-16 polish: hairline separation keeps the bottom bar legible in light mode.
-                            HorizontalDivider(
-                                thickness = 0.5.dp,
-                                color = palette.listDividerSubtle,
-                            )
-                            NavigationBar(containerColor = palette.navBarContainer) {
-                                MainTab.entries.forEach { tab ->
-                                    NavigationBarItem(
-                                        selected = state.selectedTab == tab,
-                                        onClick = { onTabClick(tab) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = when (tab) {
-                                                    MainTab.LIBRARY -> Icons.Rounded.LibraryMusic
-                                                    MainTab.DISCOVER -> Icons.Rounded.Explore
-                                                    MainTab.PLAYLISTS -> Icons.AutoMirrored.Rounded.QueueMusic
-                                                    MainTab.SETTINGS -> Icons.Rounded.Settings
-                                                },
-                                                contentDescription = tab.labelZh,
-                                            )
-                                        },
-                                        label = { Text(tab.labelZh) },
+                        // AU-10: Auto-hide NavigationBar & MiniPlayerBar smoothly when IME is visible
+                        // so search results have full screen space above the keyboard.
+                        AnimatedVisibility(
+                            visible = !imeVisible,
+                            enter = fadeIn() + expandVertically(expandFrom = Alignment.Bottom),
+                            exit = fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onGloballyPositioned { coords ->
+                                        bottomChromeHeightPx = coords.size.height
+                                    },
+                            ) {
+                                if (playback.currentTrack != null) {
+                                    MiniPlayerBar(
+                                        playback = playback,
+                                        progressStateFlow = viewModel.playbackProgress,
+                                        onExpand = { viewModel.openNowPlaying(true) },
+                                        onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
+                                        onSkipPrevious = { viewModel.playbackController.skipPrevious() },
+                                        onSkipNext = { viewModel.playbackController.skipNext() },
+                                        onOpenQueue = { viewModel.openQueueSheet(true) },
                                     )
+                                }
+                                HorizontalDivider(
+                                    thickness = 0.75.dp,
+                                    color = palette.borderHairline,
+                                )
+                                NavigationBar(
+                                    containerColor = palette.navBarContainer,
+                                    tonalElevation = 0.dp,
+                                ) {
+                                    MainTab.entries.forEach { tab ->
+                                        NavigationBarItem(
+                                            selected = state.selectedTab == tab,
+                                            onClick = { onTabClick(tab) },
+                                            colors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = palette.brandPrimary,
+                                                selectedTextColor = palette.brandPrimary,
+                                                indicatorColor = palette.brandSoftContainer,
+                                                unselectedIconColor = palette.textMuted,
+                                                unselectedTextColor = palette.textMuted,
+                                            ),
+                                            icon = {
+                                                Icon(
+                                                    imageVector = when (tab) {
+                                                        MainTab.LIBRARY -> Icons.Rounded.LibraryMusic
+                                                        MainTab.DISCOVER -> Icons.Rounded.Explore
+                                                        MainTab.PLAYLISTS -> Icons.AutoMirrored.Rounded.QueueMusic
+                                                        MainTab.SETTINGS -> Icons.Rounded.Settings
+                                                    },
+                                                    contentDescription = tab.labelZh,
+                                                )
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = tab.labelZh,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                )
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
                     },
                 ) { innerPadding ->
+                    // AU-11 / DEC-1: Disable pager horizontal swipe so row swipes & horizontal rails
+                    // never collide with top-level tab switching.
                     HorizontalPager(
                         state = pagerState,
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(innerPadding),
                         beyondViewportPageCount = 1,
-                        userScrollEnabled = pagerScrollEnabled,
+                        userScrollEnabled = false,
                     ) { page ->
                         when (MainTab.entries[page]) {
                             MainTab.LIBRARY -> LibraryScreen(
@@ -353,6 +397,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onAddPriorityUp = viewModel::addPriorityUp,
                                 onDeletePriorityUp = viewModel::deletePriorityUp,
                                 onRefreshDiscover = { viewModel.refreshDiscover(silent = false) },
+                                onNextDiscoverBatch = viewModel::nextDiscoverBatch,
                                 onLoadMoreDiscover = viewModel::loadMoreDiscover,
                                 onSelectFavFolder = viewModel::selectFavFolder,
                                 onRefreshFavorites = { viewModel.refreshFavorites(silent = false) },
@@ -374,6 +419,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onToggleFavSelectionMode = viewModel::setFavSelectionMode,
                                 onToggleFavItemSelected = viewModel::toggleFavItemSelected,
                                 onSelectAllFavItemsOnPage = viewModel::selectAllFavItemsOnPage,
+                                onClearFavSelection = viewModel::clearFavSelection,
                                 onImportSelectedFavItems = viewModel::importSelectedFavItems,
                                 recommendListState = discoverListState,
                                 favoritesListState = discoverFavListState,
@@ -417,6 +463,8 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onPollQrLogin = viewModel::pollQrLogin,
                                 onRetryQrLogin = viewModel::retryQrLogin,
                                 onCloseQrDialog = viewModel::closeQrDialog,
+                                onOpenQrAuthInBilibiliApp = { viewModel.openCurrentQrAuthInBilibiliApp(context) },
+                                onSaveQrToGallery = { viewModel.saveCurrentQrToGallery(context) },
                                 onOpenCookieDialog = viewModel::openCookieDialog,
                                 onSubmitCookieLogin = viewModel::submitCookieLogin,
                                 onLogout = viewModel::logout,
@@ -539,23 +587,42 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
             }
         }
 
-        // DEC-1 Option 1: Liquid-glass floating pill centered above MiniPlayer / BottomNav (or bottom controls in NowPlaying).
-        // BUG-11: when a floating batch bar is docked, lift the toast above it instead of covering its actions.
-        val baseToastBottomPadding = if (playback.currentTrack != null) 164.dp else 92.dp
-        val toastBottomPadding = when {
-            state.showNowPlayingSheet -> 96.dp
-            anyBottomBatchBarVisible -> baseToastBottomPadding + 72.dp
-            else -> baseToastBottomPadding
+        // AU-10: Dynamically position the floating toast banner above the measured bottom chrome
+        // (or above the keyboard when IME is visible, or above player controls when fullscreen is open).
+        val toastModifier = when {
+            state.showNowPlayingSheet -> Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 96.dp)
+            imeVisible -> Modifier
+                .align(Alignment.BottomCenter)
+                .imePadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 16.dp)
+            bottomChromeHeightPx > 0 -> {
+                val measuredBottomDp = with(density) { bottomChromeHeightPx.toDp() }
+                val batchOffset = if (anyBottomBatchBarVisible) 72.dp else 0.dp
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = measuredBottomDp + 12.dp + batchOffset)
+            }
+            else -> {
+                val fallback = if (playback.currentTrack != null) 156.dp else 88.dp
+                val batchOffset = if (anyBottomBatchBarVisible) 72.dp else 0.dp
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = fallback + batchOffset)
+            }
         }
         BiliWaveToastBanner(
             notice = state.toastNotice,
             onDismiss = viewModel::clearToast,
             onAction = viewModel::performToastAction,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = toastBottomPadding),
+            modifier = toastModifier,
         )
     }
 }
@@ -573,13 +640,17 @@ private fun AppUpdateBottomSheet(
     onOpenInBrowser: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
     val currentVer = update.currentVersion.removePrefix("v")
     val latestVer = update.latestVersion.removePrefix("v")
     val sizeText = UpdateManager.formatFileSize(update.assetSizeBytes)
+    // AU-13 / DEC-2 Fail-Closed: block in-app install when SHA-256 missing or non-arm64 ABI.
+    val inAppEligibilityError = remember(update) {
+        UpdateManager.validateInAppDownloadEligibility(update)
+    }
+    val canDirectDownload = inAppEligibilityError == null && UpdateManager.canDownloadInApp(update)
 
-    ModalBottomSheet(
+    BiliWaveModalSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
@@ -599,16 +670,16 @@ private fun AppUpdateBottomSheet(
                 Text(
                     text = "发现新版本",
                     style = MaterialTheme.typography.titleLarge,
-                    color = colorScheme.onSurface,
+                    color = palette.textPrimary,
                 )
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(BiliWaveRadius.Full),
+                    color = palette.brandSoftContainer,
                 ) {
                     Text(
                         text = "v$currentVer → v$latestVer",
                         style = MaterialTheme.typography.labelMedium,
-                        color = colorScheme.onPrimaryContainer,
+                        color = palette.onBrandSoft,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
@@ -618,13 +689,14 @@ private fun AppUpdateBottomSheet(
                 Text(
                     text = "安装包大小：$sizeText",
                     style = MaterialTheme.typography.bodySmall,
-                    color = colorScheme.onSurfaceVariant,
+                    color = palette.textSecondary,
                 )
             }
 
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = palette.subtleItemFill,
+                shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                color = palette.surfaceSubtle,
+                border = BorderStroke(0.75.dp, palette.borderSubtle),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
@@ -637,7 +709,23 @@ private fun AppUpdateBottomSheet(
                     Text(
                         text = update.releaseNotes.trim().ifBlank { "本次更新包含体验优化与问题修复。" },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurfaceVariant,
+                        color = palette.textSecondary,
+                    )
+                }
+            }
+
+            if (!canDirectDownload && inAppEligibilityError != null) {
+                Surface(
+                    shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                    color = palette.surfaceSubtle,
+                    border = BorderStroke(0.75.dp, palette.accentWarning.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = inAppEligibilityError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.accentWarning,
+                        modifier = Modifier.padding(12.dp),
                     )
                 }
             }
@@ -656,9 +744,15 @@ private fun AppUpdateBottomSheet(
                             LinearProgressIndicator(
                                 progress = { fraction },
                                 modifier = Modifier.fillMaxWidth(),
+                                color = palette.brandPrimary,
+                                trackColor = palette.sliderInactiveTrack,
                             )
                         } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = palette.brandPrimary,
+                                trackColor = palette.sliderInactiveTrack,
+                            )
                         }
                         val dlText = UpdateManager.formatFileSize(downloadState.downloadedBytes).ifEmpty { "0 KB" }
                         val totalText = UpdateManager.formatFileSize(downloadState.totalBytes)
@@ -670,17 +764,21 @@ private fun AppUpdateBottomSheet(
                         Text(
                             text = progressLabel,
                             style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onSurfaceVariant,
+                            color = palette.textSecondary,
                         )
                     }
                 }
                 UpdateDownloadState.Verifying -> {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = palette.brandPrimary,
+                            trackColor = palette.sliderInactiveTrack,
+                        )
                         Text(
                             text = "正在校验安装包完整性…",
                             style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onSurfaceVariant,
+                            color = palette.textSecondary,
                         )
                     }
                 }
@@ -695,14 +793,14 @@ private fun AppUpdateBottomSheet(
                     Text(
                         text = "请在系统设置中允许 BiliWave 安装应用更新，授权完成后返回点击「继续安装」。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = colorScheme.primary,
+                        color = palette.brandPrimary,
                     )
                 }
                 is UpdateDownloadState.Error -> {
                     Text(
                         text = downloadState.message,
                         style = MaterialTheme.typography.bodySmall,
-                        color = colorScheme.error,
+                        color = palette.accentError,
                     )
                 }
             }
@@ -739,7 +837,6 @@ private fun AppUpdateBottomSheet(
                     }
                 }
                 UpdateDownloadState.Idle, is UpdateDownloadState.Error -> {
-                    val canDirectDownload = !update.downloadUrl.isNullOrBlank()
                     Button(
                         onClick = if (canDirectDownload) onDownloadAndInstall else onOpenInBrowser,
                         modifier = Modifier
@@ -747,7 +844,7 @@ private fun AppUpdateBottomSheet(
                             .heightIn(min = 48.dp),
                     ) {
                         Text(
-                            text = if (canDirectDownload) "下载并安装" else "前往下载",
+                            text = if (canDirectDownload) "下载并安装" else "前往 Release 页面手动下载",
                             fontWeight = FontWeight.Medium,
                         )
                     }
@@ -760,13 +857,17 @@ private fun AppUpdateBottomSheet(
             ) {
                 OutlinedButton(
                     onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp),
                 ) {
                     Text("稍后提醒", maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = onOpenInBrowser,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp),
                 ) {
                     Text("浏览器下载", maxLines = 1)
                 }
@@ -780,7 +881,7 @@ private fun AppUpdateBottomSheet(
                     Text(
                         text = "忽略此版本",
                         style = MaterialTheme.typography.bodySmall,
-                        color = colorScheme.onSurfaceVariant,
+                        color = palette.textSecondary,
                     )
                 }
             }

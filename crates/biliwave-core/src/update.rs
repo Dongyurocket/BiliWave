@@ -49,6 +49,7 @@ pub const ALLOWED_UPDATE_HOSTS: &[&str] = &[
 const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
 const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
 const UPDATE_USER_AGENT: &str = concat!("BiliWave/", env!("CARGO_PKG_VERSION"));
 
@@ -307,6 +308,22 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format_digest_hex(&hasher.finalize())
 }
 
+/// 以流式 64KB 缓冲计算本地文件的 64 位小写十六进制 SHA-256 摘要（供启动安装器前复检使用，`CD-02`）。
+pub fn sha256_file_hex(path: &Path) -> Result<String, CoreError> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|err| CoreError::io(path, err))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|err| CoreError::io(path, err))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format_digest_hex(&hasher.finalize()))
+}
+
 fn format_digest_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -341,6 +358,9 @@ pub struct UpdateCheckResult {
     pub asset_size_bytes: Option<u64>,
     /// 从 `SHA256SUMS.txt` 解析出的 64 位小写 SHA-256（若提供）。
     pub expected_sha256: Option<String>,
+    /// 是否成功从官方 `SHA256SUMS.txt` 获取到匹配的 SHA-256 校验和（`DEC-2` Fail-Closed）。
+    #[serde(default)]
+    pub sha256_verified: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -453,7 +473,7 @@ pub async fn check_latest_release_with_endpoints(
     let release_url = if release.html_url.trim().is_empty() {
         DEFAULT_RELEASES_PAGE_URL.to_string()
     } else {
-        release.html_url.trim().to_string()
+        endpoints.validate_url(&release.html_url)?.to_string()
     };
 
     let matched_asset = find_target_asset(&release.assets, target, &latest_version);
@@ -497,6 +517,8 @@ pub async fn check_latest_release_with_endpoints(
         }
     }
 
+    let sha256_verified = expected_sha256.is_some();
+
     Ok(UpdateCheckResult {
         current_version: clean_current,
         latest_version,
@@ -509,6 +531,7 @@ pub async fn check_latest_release_with_endpoints(
         download_url,
         asset_size_bytes,
         expected_sha256,
+        sha256_verified,
     })
 }
 
@@ -525,6 +548,7 @@ fn build_download_client(endpoints: &UpdateEndpoints) -> Result<reqwest::Client,
     });
     reqwest::Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_READ_TIMEOUT)
         .redirect(policy)
         .build()
         .map_err(|err| CoreError::upstream(format!("初始化更新下载 HTTP 客户端失败：{err}")))
@@ -589,9 +613,14 @@ where
                     "预期 SHA-256 摘要格式无效（必须为 64 位十六进制字符串）".to_string(),
                 ));
             }
-            Some(raw.to_ascii_lowercase())
+            raw.to_ascii_lowercase()
         }
-        None => None,
+        None => {
+            return Err(CoreError::InvalidArgument(
+                "缺少官方 SHA-256 校验摘要，已拒绝应用内自动下载，请前往 GitHub Releases 页面手动下载"
+                    .to_string(),
+            ));
+        }
     };
 
     if let Some(parent) = dest_path.parent() {
@@ -652,20 +681,14 @@ where
     drop(file);
 
     let actual_sha256 = format_digest_hex(&hasher.finalize());
-    if let Some(expected) = normalized_expected {
-        if actual_sha256 != expected {
-            let _ = fs::remove_file(&part_path);
-            return Err(CoreError::upstream(format!(
-                "更新包 SHA-256 校验失败，已删除损坏文件并拒绝安装（期望 {expected}，实际 {actual_sha256}）"
-            )));
-        }
+    if actual_sha256 != normalized_expected {
+        let _ = fs::remove_file(&part_path);
+        return Err(CoreError::upstream(format!(
+            "更新包 SHA-256 校验失败，已删除损坏文件并拒绝安装（期望 {normalized_expected}，实际 {actual_sha256}）"
+        )));
     }
 
-    #[cfg(windows)]
-    if dest_path.exists() {
-        let _ = fs::remove_file(dest_path);
-    }
-    if let Err(err) = fs::rename(&part_path, dest_path) {
+    if let Err(err) = crate::util::replace_file_atomic(&part_path, dest_path) {
         let _ = fs::remove_file(&part_path);
         return Err(CoreError::io(dest_path, err));
     }
@@ -1115,12 +1138,104 @@ mod tests {
         let evil_err = download_and_verify_update(
             "https://evil.example.com/BiliWave_2.2.0_android-arm64.apk",
             &evil_dest,
-            None,
+            Some(&expected_hash),
             |_, _| {},
         )
         .await
         .unwrap_err();
         assert!(matches!(evil_err, CoreError::InvalidArgument(_)));
         assert!(!evil_dest.exists());
+
+        // 4. DEC-2 Fail-Closed: missing or empty expected_sha256 MUST refuse download.
+        for missing_sha in [None, Some(""), Some("   ")] {
+            let no_sha_dest = tmp.path().join("updates").join("no_sha.exe");
+            let err = download_and_verify_update_with_endpoints(
+                &format!("{}/dl/good.apk", mock.base_url),
+                &no_sha_dest,
+                missing_sha,
+                &endpoints,
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, CoreError::InvalidArgument(_)));
+            assert!(err.to_string().contains("SHA-256"));
+            assert!(!no_sha_dest.exists());
+        }
+
+        // 5. sha256_file_hex streaming file digest matches sha256_hex.
+        assert_eq!(sha256_file_hex(&good_dest).unwrap(), expected_hash);
+    }
+
+    #[tokio::test]
+    async fn check_latest_release_validates_html_url_and_reports_sha256_verified() {
+        let mock = MockHttpServer::start(move |path| match path {
+            "/releases/evil-html" => (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "tag_name": "v2.6.0",
+                    "html_url": "https://evil.example/phish",
+                    "body": "evil",
+                    "published_at": "2026-12-23T00:00:00Z",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": []
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            "/releases/no-sums" => (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "tag_name": "v2.6.0",
+                    "html_url": "https://github.com/Dongyurocket/BiliWave/releases/tag/v2.6.0",
+                    "body": "no checksums",
+                    "published_at": "2026-12-23T00:00:00Z",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": "BiliWave_2.6.0_x64-setup.exe",
+                            "size": 12345,
+                            "browser_download_url": "https://github.com/Dongyurocket/BiliWave/releases/download/v2.6.0/BiliWave_2.6.0_x64-setup.exe"
+                        }
+                    ]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            _ => (404, "text/plain", b"not found".to_vec()),
+        })
+        .await;
+
+        let http = build_default_http_client().unwrap();
+
+        // Untrusted release.html_url is rejected (CD-02).
+        let evil_ep = UpdateEndpoints::for_local_mock(format!("{}/releases/evil-html", mock.base_url));
+        let evil_err = check_latest_release_with_endpoints(
+            &http,
+            "2.5.0",
+            UpdateTarget::WindowsInstalled,
+            &evil_ep,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(evil_err, CoreError::InvalidArgument(_)));
+
+        // Missing SHA256SUMS sets sha256_verified = false and expected_sha256 = None.
+        let no_sums_ep = UpdateEndpoints::for_local_mock(format!("{}/releases/no-sums", mock.base_url));
+        let res = check_latest_release_with_endpoints(
+            &http,
+            "2.5.0",
+            UpdateTarget::WindowsInstalled,
+            &no_sums_ep,
+        )
+        .await
+        .unwrap();
+        assert!(res.has_update);
+        assert!(!res.sha256_verified);
+        assert_eq!(res.expected_sha256, None);
     }
 }

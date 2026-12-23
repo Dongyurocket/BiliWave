@@ -39,20 +39,18 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -62,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,22 +69,31 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.biliwave.android.BuildConfig
+import com.biliwave.android.core.BiliAuthDeepLinkHelper
 import com.biliwave.android.core.BiliUserInfo
 import com.biliwave.android.core.QrLoginStatus
 import com.biliwave.android.playback.MediaCacheManager
 import com.biliwave.android.ui.BiliWaveUiState
+import com.biliwave.android.ui.components.BiliWaveDialog
+import com.biliwave.android.ui.components.BiliWaveModalSheet
+import com.biliwave.android.ui.components.BiliWaveSegmentedControl
 import com.biliwave.android.ui.components.BiliWaveTopBar
 import com.biliwave.android.ui.components.QrCodeImage
 import com.biliwave.android.ui.components.SoftCardContainer
 import com.biliwave.android.ui.components.UserAvatar
 import com.biliwave.android.ui.theme.AppThemeMode
+import com.biliwave.android.ui.theme.BiliWaveRadius
+import com.biliwave.android.ui.theme.BiliWaveSpacing
+import com.biliwave.android.ui.theme.BiliWaveTextStyles
 import com.biliwave.android.ui.theme.BiliWaveTheme
 import com.biliwave.android.ui.theme.ThemePreferenceState
+import java.util.Locale
 
 internal object SettingsCopy {
     const val PAGE_TITLE = "设置"
@@ -196,7 +204,7 @@ internal fun buildAccountDisplaySubtitle(hasCookie: Boolean): String =
 
 internal fun formatCacheUsageSummary(cachedCount: Int, cachedBytes: Long): String {
     val sizeMb = cachedBytes / (1024.0 * 1024.0)
-    return "$cachedCount 首 · ${"%.2f".format(sizeMb)} MB"
+    return "$cachedCount 首 · ${String.format(Locale.US, "%.2f", sizeMb)} MB"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -210,6 +218,8 @@ fun SettingsScreen(
     onPollQrLogin: () -> Unit,
     onRetryQrLogin: () -> Unit,
     onCloseQrDialog: () -> Unit,
+    onOpenQrAuthInBilibiliApp: (() -> Unit)? = null,
+    onSaveQrToGallery: () -> Unit = {},
     onOpenCookieDialog: (Boolean) -> Unit,
     onSubmitCookieLogin: (sessdata: String, biliJct: String, dedeUserId: String) -> Unit,
     onLogout: () -> Unit,
@@ -229,13 +239,12 @@ fun SettingsScreen(
     listState: LazyListState = rememberLazyListState(),
 ) {
     val context = LocalContext.current
-    val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
 
-    var showAccountSheet by remember { mutableStateOf(false) }
-    var showCacheLimitSheet by remember { mutableStateOf(false) }
-    var showBackupSheet by remember { mutableStateOf(false) }
-    var showAboutSheet by remember { mutableStateOf(false) }
+    var showAccountSheet by rememberSaveable { mutableStateOf(false) }
+    var showCacheLimitSheet by rememberSaveable { mutableStateOf(false) }
+    var showBackupSheet by rememberSaveable { mutableStateOf(false) }
+    var showAboutSheet by rememberSaveable { mutableStateOf(false) }
     var legalDocDialogTitle by remember { mutableStateOf<String?>(null) }
     var legalDocDialogContent by remember { mutableStateOf("") }
 
@@ -291,11 +300,11 @@ fun SettingsScreen(
         state = listState,
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 10.dp, bottom = 28.dp),
+            .padding(horizontal = BiliWaveSpacing.ScreenHorizontal),
+        contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Level-1 header: shared BiliWaveTopBar aligned to Library/Discover/Playlists baseline
+        // Level-1 header aligned to Library/Discover/Playlists baseline
         item(key = "settings_header", contentType = "header") {
             BiliWaveTopBar(title = SettingsCopy.PAGE_TITLE)
         }
@@ -307,7 +316,7 @@ fun SettingsScreen(
             val subtitle = buildAccountDisplaySubtitle(state.settings.hasCookie)
             SoftCardContainer(
                 modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 18.dp,
+                cornerRadius = BiliWaveRadius.Md,
                 onClick = { showAccountSheet = true },
             ) {
                 Row(
@@ -329,8 +338,8 @@ fun SettingsScreen(
                     ) {
                         Text(
                             text = title,
-                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                            color = colorScheme.onSurface,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -349,7 +358,7 @@ fun SettingsScreen(
                             Text(
                                 text = subtitle,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = colorScheme.onSurfaceVariant,
+                                color = palette.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -360,14 +369,15 @@ fun SettingsScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = "管理账号",
-                            tint = colorScheme.onSurfaceVariant,
+                            tint = palette.textMuted,
                         )
                     } else {
                         FilledTonalButton(
                             onClick = { showAccountSheet = true },
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier.heightIn(min = 38.dp),
                         ) {
-                            Text(SettingsCopy.ACCOUNT_LOGIN_ACTION, style = MaterialTheme.typography.labelMedium)
+                            Text(SettingsCopy.ACCOUNT_LOGIN_ACTION, style = MaterialTheme.typography.labelLarge)
                         }
                     }
                 }
@@ -419,18 +429,21 @@ fun SettingsScreen(
                         Text(
                             text = SettingsCopy.CACHE_USAGE_TITLE,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = colorScheme.onSurface,
+                            color = palette.textPrimary,
                         )
                         Text(
                             text = formatCacheUsageSummary(
                                 cachedCount = state.cacheStats.cachedCount,
                                 cachedBytes = state.cacheStats.cachedBytes,
                             ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onSurfaceVariant,
+                            style = BiliWaveTextStyles.numericLabel,
+                            color = palette.textSecondary,
                         )
                     }
-                    TextButton(onClick = onClearCache) {
+                    TextButton(
+                        onClick = onClearCache,
+                        modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+                    ) {
                         Text(SettingsCopy.CACHE_CLEAR_ACTION)
                     }
                 }
@@ -449,26 +462,15 @@ fun SettingsScreen(
                     Text(
                         text = SettingsCopy.THEME_MODE_TITLE,
                         style = MaterialTheme.typography.bodyLarge,
-                        color = colorScheme.onSurface,
+                        color = palette.textPrimary,
                     )
                     val modes = SettingsCopy.THEME_MODE_ORDER
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        modes.forEachIndexed { index, mode ->
-                            SegmentedButton(
-                                selected = themePreference.mode == mode,
-                                onClick = { onSelectThemeMode(mode) },
-                                shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size),
-                                label = {
-                                    Text(
-                                        text = mode.labelZh,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                },
-                            )
-                        }
-                    }
+                    val selectedIdx = modes.indexOf(themePreference.mode).coerceAtLeast(0)
+                    BiliWaveSegmentedControl(
+                        options = modes.map { it.labelZh },
+                        selectedIndex = selectedIdx,
+                        onSelect = { idx -> onSelectThemeMode(modes[idx]) },
+                    )
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     SettingsRowDivider()
@@ -510,12 +512,12 @@ fun SettingsScreen(
         }
     }
 
-    // Account ModalBottomSheet (DEC-C)
+    // Account ModalBottomSheet
     if (showAccountSheet) {
         val accountSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         var showCookieOption by remember { mutableStateOf(false) }
         val user = state.settings.user
-        ModalBottomSheet(
+        BiliWaveModalSheet(
             onDismissRequest = { showAccountSheet = false },
             sheetState = accountSheetState,
         ) {
@@ -545,7 +547,7 @@ fun SettingsScreen(
                             Text(
                                 text = buildAccountDisplayTitle(hasCookie = true, user = user),
                                 style = MaterialTheme.typography.titleMedium,
-                                color = colorScheme.onSurface,
+                                color = palette.textPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -562,7 +564,7 @@ fun SettingsScreen(
                                 Text(
                                     text = SettingsCopy.ACCOUNT_LOGGED_IN_SUBTITLE,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = colorScheme.onSurfaceVariant,
+                                    color = palette.textSecondary,
                                 )
                             }
                         }
@@ -572,11 +574,18 @@ fun SettingsScreen(
                             showAccountSheet = false
                             onStartQrLogin()
                         },
+                        enabled = !state.isCreatingQr,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
                     ) {
-                        Text("扫码切换账号")
+                        if (state.isCreatingQr) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("正在生成二维码…")
+                        } else {
+                            Text("扫码切换账号")
+                        }
                     }
                     OutlinedButton(
                         onClick = {
@@ -587,33 +596,40 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
                     ) {
-                        Text("退出登录", color = colorScheme.error)
+                        Text("退出登录", color = palette.accentError)
                     }
                 } else {
                     Text(
                         text = SettingsCopy.ACCOUNT_LOGGED_OUT_TITLE,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colorScheme.onSurface,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.textPrimary,
                     )
                     Text(
-                        text = "推荐直接使用哔哩哔哩 App 扫码登录，安全快捷。",
+                        text = "推荐直接使用哔哩哔哩 App 扫码登录；本机也支持一键唤起客户端授权或保存二维码到相册识别。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = colorScheme.onSurfaceVariant,
+                        color = palette.textSecondary,
                     )
                     Button(
                         onClick = {
                             showAccountSheet = false
                             onStartQrLogin()
                         },
+                        enabled = !state.isCreatingQr,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
                     ) {
-                        Text("扫码登录")
+                        if (state.isCreatingQr) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("正在生成二维码…")
+                        } else {
+                            Text("扫码登录")
+                        }
                     }
                 }
 
-                HorizontalDivider(color = colorScheme.outlineVariant)
+                HorizontalDivider(color = palette.borderSubtle)
                 ExpandableSheetRow(
                     title = "其他方式：Cookie 登录",
                     expanded = showCookieOption,
@@ -622,9 +638,9 @@ fun SettingsScreen(
                 AnimatedVisibility(visible = showCookieOption) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "若当前设备不方便扫码，可手动输入浏览器登录凭据。",
+                            text = "支持直接粘贴浏览器完整 Cookie 字符串或 SESSDATA 凭据。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onSurfaceVariant,
+                            color = palette.textSecondary,
                         )
                         OutlinedButton(
                             onClick = {
@@ -646,7 +662,7 @@ fun SettingsScreen(
     // Cache Limit selector ModalBottomSheet
     if (showCacheLimitSheet) {
         val cacheSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+        BiliWaveModalSheet(
             onDismissRequest = { showCacheLimitSheet = false },
             sheetState = cacheSheetState,
         ) {
@@ -664,13 +680,13 @@ fun SettingsScreen(
                 ) {
                     Text(
                         text = SettingsCopy.CACHE_LIMIT_TITLE,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colorScheme.onSurface,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.textPrimary,
                     )
                     Text(
                         text = "达到上限后会自动清理较久未播放的缓存文件。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = colorScheme.onSurfaceVariant,
+                        color = palette.textSecondary,
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
@@ -679,7 +695,7 @@ fun SettingsScreen(
                     if (index > 0) {
                         HorizontalDivider(
                             modifier = Modifier.padding(horizontal = 20.dp),
-                            color = colorScheme.outlineVariant,
+                            color = palette.borderSubtle,
                         )
                     }
                     Row(
@@ -697,13 +713,13 @@ fun SettingsScreen(
                         Text(
                             text = MediaCacheManager.formatCacheLimitLabel(limitMb),
                             style = MaterialTheme.typography.bodyLarge,
-                            color = if (selected) colorScheme.primary else colorScheme.onSurface,
+                            color = if (selected) palette.brandPrimary else palette.textPrimary,
                         )
                         if (selected) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
                                 contentDescription = "已选中",
-                                tint = colorScheme.primary,
+                                tint = palette.brandPrimary,
                             )
                         }
                     }
@@ -712,11 +728,11 @@ fun SettingsScreen(
         }
     }
 
-    // Library Backup & Migration ModalBottomSheet (DEC-C)
+    // Library Backup & Migration ModalBottomSheet
     if (showBackupSheet) {
         val backupSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         var showAdvancedJson by remember { mutableStateOf(false) }
-        ModalBottomSheet(
+        BiliWaveModalSheet(
             onDismissRequest = { showBackupSheet = false },
             sheetState = backupSheetState,
         ) {
@@ -730,13 +746,13 @@ fun SettingsScreen(
             ) {
                 Text(
                     text = SettingsCopy.BACKUP_TITLE,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = palette.textPrimary,
                 )
                 Text(
                     text = "可与桌面端互导曲库与歌单；导出与导入均自动去除登录凭据，保护账号安全。",
                     style = MaterialTheme.typography.bodySmall,
-                    color = colorScheme.onSurfaceVariant,
+                    color = palette.textSecondary,
                 )
                 FilledTonalButton(
                     onClick = {
@@ -760,7 +776,7 @@ fun SettingsScreen(
                 ) {
                     Text("导入备份文件")
                 }
-                HorizontalDivider(color = colorScheme.outlineVariant)
+                HorizontalDivider(color = palette.borderSubtle)
                 ExpandableSheetRow(
                     title = "高级：JSON 文本",
                     expanded = showAdvancedJson,
@@ -771,7 +787,7 @@ fun SettingsScreen(
                         Text(
                             text = "适合手动复制或粘贴脱敏曲库 JSON 文本进行迁移。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onSurfaceVariant,
+                            color = palette.textSecondary,
                         )
                         OutlinedButton(
                             onClick = {
@@ -790,10 +806,10 @@ fun SettingsScreen(
         }
     }
 
-    // About BiliWave & MIT Compliance ModalBottomSheet (DEC-C)
+    // About BiliWave & MIT Compliance ModalBottomSheet
     if (showAboutSheet) {
         val aboutSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+        BiliWaveModalSheet(
             onDismissRequest = { showAboutSheet = false },
             sheetState = aboutSheetState,
         ) {
@@ -808,19 +824,19 @@ fun SettingsScreen(
             ) {
                 Text(
                     text = SettingsCopy.ABOUT_TITLE,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = palette.textPrimary,
                 )
                 Text(
                     text = "版本：v${BuildConfig.VERSION_NAME} · ${state.backendName}",
                     style = MaterialTheme.typography.labelMedium,
-                    color = palette.accentCyan,
+                    color = palette.accentInfo,
                 )
                 val sheetUpdate = state.availableUpdate
                 if (sheetUpdate != null) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                        color = palette.brandSoftContainer,
                         onClick = {
                             showAboutSheet = false
                             onOpenUpdateDialog()
@@ -837,12 +853,12 @@ fun SettingsScreen(
                             Text(
                                 text = "发现新版本 v${sheetUpdate.latestVersion.removePrefix("v")}",
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                color = colorScheme.onPrimaryContainer,
+                                color = palette.onBrandSoft,
                             )
                             Text(
                                 text = "查看更新 ›",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = colorScheme.primary,
+                                color = palette.onBrandSoft,
                             )
                         }
                     }
@@ -857,7 +873,7 @@ fun SettingsScreen(
                         enabled = !state.isCheckingUpdate,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 44.dp),
+                            .heightIn(min = BiliWaveSpacing.MinTouchTarget),
                     ) {
                         if (state.isCheckingUpdate) {
                             CircularProgressIndicator(
@@ -889,12 +905,12 @@ fun SettingsScreen(
                         Text(
                             text = "自动检查更新",
                             style = MaterialTheme.typography.bodyLarge,
-                            color = colorScheme.onSurface,
+                            color = palette.textPrimary,
                         )
                         Text(
                             text = "应用启动后在后台静默检查新版本",
                             style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onSurfaceVariant,
+                            color = palette.textSecondary,
                         )
                     }
                     Switch(
@@ -902,11 +918,11 @@ fun SettingsScreen(
                         onCheckedChange = onToggleAutoCheckUpdate,
                     )
                 }
-                HorizontalDivider(color = colorScheme.outlineVariant)
+                HorizontalDivider(color = palette.borderSubtle)
                 Text(
                     text = SettingsCopy.MAINTAINER_COPY,
                     style = MaterialTheme.typography.bodySmall,
-                    color = colorScheme.onSurfaceVariant,
+                    color = palette.textSecondary,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -925,11 +941,11 @@ fun SettingsScreen(
                         Text("问题反馈", maxLines = 1)
                     }
                 }
-                HorizontalDivider(color = colorScheme.outlineVariant)
+                HorizontalDivider(color = palette.borderSubtle)
                 Text(
                     text = SettingsCopy.ORIGINAL_AUTHOR_COPY,
                     style = MaterialTheme.typography.bodySmall,
-                    color = colorScheme.onSurfaceVariant,
+                    color = palette.textSecondary,
                 )
                 OutlinedButton(
                     onClick = { openExternalUrl(SettingsCopy.ORIGINAL_AUTHOR_BILI_URL) },
@@ -937,7 +953,7 @@ fun SettingsScreen(
                 ) {
                     Text("原作者 B 站主页")
                 }
-                HorizontalDivider(color = colorScheme.outlineVariant)
+                HorizontalDivider(color = palette.borderSubtle)
                 Text(
                     text = SettingsCopy.MIT_COPYRIGHT_COPY,
                     style = MaterialTheme.typography.bodySmall,
@@ -969,7 +985,7 @@ fun SettingsScreen(
     }
 
     legalDocDialogTitle?.let { docTitle ->
-        AlertDialog(
+        BiliWaveDialog(
             onDismissRequest = { legalDocDialogTitle = null },
             title = { Text(docTitle) },
             text = {
@@ -984,21 +1000,23 @@ fun SettingsScreen(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
-                        color = colorScheme.onSurfaceVariant,
+                        color = palette.textSecondary,
                     )
                 }
             },
             confirmButton = {
-                TextButton(onClick = { legalDocDialogTitle = null }) {
+                Button(onClick = { legalDocDialogTitle = null }) {
                     Text("关闭")
                 }
             },
         )
     }
 
-    if (state.showQrDialog && state.qrLoginState != null) {
+    // LD-01 + LD-04: QR Login Dialog with immediate creation spinner, Bilibili App deep-link,
+    // and Save-QR-to-Gallery fallback for same-device login.
+    if (state.isCreatingQr || (state.showQrDialog && state.qrLoginState != null)) {
         val qr = state.qrLoginState
-        AlertDialog(
+        BiliWaveDialog(
             onDismissRequest = onCloseQrDialog,
             title = { Text("B 站扫码登录") },
             text = {
@@ -1009,82 +1027,115 @@ fun SettingsScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (qr.qrUrl.isNotBlank()) {
-                        QrCodeImage(content = qr.qrUrl)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilledTonalButton(
+                    if (state.isCreatingQr || qr == null) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        CircularProgressIndicator(color = palette.brandPrimary)
+                        Text(
+                            text = "正在生成 B 站登录二维码…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    } else {
+                        if (qr.qrUrl.isNotBlank()) {
+                            QrCodeImage(content = qr.qrUrl)
+                            Button(
                                 onClick = {
-                                    runCatching {
-                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(qr.qrUrl)).apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                        context.startActivity(intent)
-                                    }.onFailure {
-                                        onShowMessage("无法打开授权页面，请尝试复制链接")
+                                    if (onOpenQrAuthInBilibiliApp != null) {
+                                        onOpenQrAuthInBilibiliApp()
+                                    } else {
+                                        BiliAuthDeepLinkHelper.openAuthUrl(context, qr.qrUrl)
                                     }
                                 },
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = BiliWaveSpacing.MinTouchTarget),
                             ) {
-                                Text("打开授权链接", maxLines = 1)
+                                Text("打开哔哩哔哩授权", maxLines = 1)
                             }
-                            OutlinedButton(
-                                onClick = {
-                                    runCatching {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        clipboard.setPrimaryClip(ClipData.newPlainText("BiliWave QR Login", qr.qrUrl))
-                                        onShowMessage("已复制授权链接")
-                                    }.onFailure {
-                                        onShowMessage("复制链接失败")
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text("复制链接", maxLines = 1)
+                                FilledTonalButton(
+                                    onClick = onSaveQrToGallery,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = BiliWaveSpacing.MinTouchTarget),
+                                ) {
+                                    Text("保存二维码到相册", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            clipboard.setPrimaryClip(ClipData.newPlainText("BiliWave QR Login", qr.qrUrl))
+                                            onShowMessage("已复制授权链接")
+                                        }.onFailure {
+                                            onShowMessage("复制链接失败")
+                                        }
+                                    },
+                                    modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+                                ) {
+                                    Text("复制链接", maxLines = 1)
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                                color = palette.infoSoftContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "同机登录：点击上方按钮直达哔哩哔哩确认；若未自动跳转，可先保存二维码到相册，再打开哔哩哔哩「扫一扫 → 相册」识别。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.onInfoSoft,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                )
                             }
                         }
-                    }
 
-                    Text(
-                        text = "状态：${qr.status.labelZh}",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = when (qr.status) {
-                            QrLoginStatus.CONFIRMED -> palette.accentSuccess
-                            QrLoginStatus.EXPIRED, QrLoginStatus.ERROR -> colorScheme.error
-                            else -> palette.accentCyan
-                        },
-                        textAlign = TextAlign.Center,
-                    )
-
-                    if (qr.message.isNotBlank()) {
                         Text(
-                            text = qr.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colorScheme.onSurfaceVariant,
+                            text = "状态：${qr.status.labelZh}",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = when (qr.status) {
+                                QrLoginStatus.CONFIRMED -> palette.accentSuccess
+                                QrLoginStatus.EXPIRED, QrLoginStatus.ERROR -> palette.accentError
+                                else -> palette.accentInfo
+                            },
                             textAlign = TextAlign.Center,
                         )
-                    }
 
-                    if (qr.isPollingActive) {
-                        Text(
-                            text = "正在自动检测扫码状态…",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.textMuted,
-                            textAlign = TextAlign.Center,
-                        )
+                        if (qr.message.isNotBlank()) {
+                            Text(
+                                text = qr.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textSecondary,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+
+                        if (qr.isPollingActive) {
+                            Text(
+                                text = "正在自动检测扫码状态…",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textMuted,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                     }
                 }
             },
             confirmButton = {
-                if (qr.isRetryableFailure) {
-                    Button(onClick = onRetryQrLogin) {
-                        Text("重新生成二维码")
-                    }
-                } else {
-                    Button(onClick = onPollQrLogin) {
-                        Text("刷新状态")
+                if (!state.isCreatingQr && qr != null) {
+                    if (qr.isRetryableFailure) {
+                        Button(onClick = onRetryQrLogin) {
+                            Text("重新生成二维码")
+                        }
+                    } else {
+                        Button(onClick = onPollQrLogin) {
+                            Text("刷新状态")
+                        }
                     }
                 }
             },
@@ -1096,45 +1147,95 @@ fun SettingsScreen(
         )
     }
 
+    // LD-02: Single clear multi-format Cookie paste field with show/hide visibility toggle
+    // (supporting full `Cookie: SESSDATA=...; bili_jct=...`, `SESSDATA=...`, or raw token).
     if (state.showCookieDialog) {
         // BUG-01: keep sensitive credentials in memory only, never SavedInstanceState Bundle.
-        var sessdata by remember { mutableStateOf("") }
+        var cookieOrSessdata by remember { mutableStateOf("") }
+        var showCookieText by remember { mutableStateOf(false) }
+        var showSeparateFields by remember { mutableStateOf(false) }
         var biliJct by remember { mutableStateOf("") }
         var dedeUserId by remember { mutableStateOf("") }
-        AlertDialog(
+
+        BiliWaveDialog(
             onDismissRequest = { onOpenCookieDialog(false) },
             title = { Text("Cookie 登录（本地加密）") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = sessdata,
-                        onValueChange = { sessdata = it },
-                        label = { Text("SESSDATA（必填）") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "直接粘贴完整 Cookie（含 SESSDATA=...; bili_jct=...; DedeUserID=...）、单个 SESSDATA=... 或纯令牌均可自动识别。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
                     )
                     OutlinedTextField(
-                        value = biliJct,
-                        onValueChange = { biliJct = it },
-                        label = { Text("bili_jct（可选）") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
+                        value = cookieOrSessdata,
+                        onValueChange = { cookieOrSessdata = it },
+                        label = { Text("Cookie 或 SESSDATA（必填）") },
+                        placeholder = { Text("SESSDATA=...; bili_jct=...; DedeUserID=...") },
+                        visualTransformation = if (showCookieText) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showCookieText = !showCookieText },
+                                modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
+                            ) {
+                                Icon(
+                                    imageVector = if (showCookieText) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = if (showCookieText) "隐藏内容" else "显示内容",
+                                )
+                            }
+                        },
+                        singleLine = false,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(BiliWaveRadius.Sm),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = dedeUserId,
-                        onValueChange = { dedeUserId = it },
-                        label = { Text("DedeUserID（可选）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                    ExpandableSheetRow(
+                        title = "分别填写 bili_jct / DedeUserID（可选）",
+                        expanded = showSeparateFields,
+                        onToggle = { showSeparateFields = !showSeparateFields },
                     )
+                    AnimatedVisibility(visible = showSeparateFields) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = biliJct,
+                                onValueChange = { biliJct = it },
+                                label = { Text("bili_jct（可选）") },
+                                visualTransformation = if (showCookieText) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = dedeUserId,
+                                onValueChange = { dedeUserId = it },
+                                label = { Text("DedeUserID（可选）") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
                 Button(
-                    onClick = { onSubmitCookieLogin(sessdata, biliJct, dedeUserId) },
-                    enabled = sessdata.isNotBlank(),
+                    onClick = { onSubmitCookieLogin(cookieOrSessdata, biliJct, dedeUserId) },
+                    enabled = cookieOrSessdata.isNotBlank(),
                 ) {
                     Text("校验并加密保存")
                 }
@@ -1148,11 +1249,11 @@ fun SettingsScreen(
     }
 
     if (state.showExportImportDialog) {
-        // BUG-01: keep potentially large library JSON out of SavedInstanceState Bundle (avoid TransactionTooLargeException).
+        // BUG-01: keep potentially large library JSON out of SavedInstanceState Bundle.
         var editableJson by remember(state.exportedLibraryJson) {
             mutableStateOf(state.exportedLibraryJson)
         }
-        AlertDialog(
+        BiliWaveDialog(
             onDismissRequest = onCloseExportImport,
             title = { Text("脱敏 library.json（v1）") },
             text = {
@@ -1160,13 +1261,14 @@ fun SettingsScreen(
                     Text(
                         text = "下方 JSON 已自动移除敏感 Cookie，可复制备份或粘贴桌面端导出的 library.json 后点击导入。",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = colorScheme.onSurfaceVariant,
+                        color = palette.textSecondary,
                     )
                     OutlinedTextField(
                         value = editableJson,
                         onValueChange = { editableJson = it },
                         minLines = 6,
                         maxLines = 12,
+                        shape = RoundedCornerShape(BiliWaveRadius.Sm),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(
@@ -1210,17 +1312,17 @@ private fun SettingsGroupSection(
     title: String,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val colorScheme = MaterialTheme.colorScheme
+    val palette = BiliWaveTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             text = title,
             style = MaterialTheme.typography.labelMedium,
-            color = colorScheme.onSurfaceVariant,
+            color = palette.textMuted,
             modifier = Modifier.padding(start = 6.dp),
         )
         SoftCardContainer(
             modifier = Modifier.fillMaxWidth(),
-            cornerRadius = 18.dp,
+            cornerRadius = BiliWaveRadius.Md,
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -1234,7 +1336,7 @@ private fun SettingsGroupSection(
 private fun SettingsRowDivider() {
     HorizontalDivider(
         modifier = Modifier.padding(horizontal = 16.dp),
-        color = BiliWaveTheme.colors.listDividerSubtle,
+        color = BiliWaveTheme.colors.borderSubtle,
     )
 }
 
@@ -1245,7 +1347,7 @@ private fun SettingSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    val colorScheme = MaterialTheme.colorScheme
+    val palette = BiliWaveTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1261,8 +1363,8 @@ private fun SettingSwitchRow(
                 .padding(end = 12.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = colorScheme.onSurface)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurfaceVariant)
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = palette.textPrimary)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
@@ -1276,7 +1378,7 @@ private fun SettingNavigationRow(
     trailingBadgeText: String? = null,
     onClick: () -> Unit,
 ) {
-    val colorScheme = MaterialTheme.colorScheme
+    val palette = BiliWaveTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1292,9 +1394,9 @@ private fun SettingNavigationRow(
                 .padding(end = 8.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = colorScheme.onSurface)
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = palette.textPrimary)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = colorScheme.onSurfaceVariant)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
             }
         }
         Row(
@@ -1303,13 +1405,13 @@ private fun SettingNavigationRow(
         ) {
             if (!trailingBadgeText.isNullOrBlank()) {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(BiliWaveRadius.Full),
+                    color = palette.brandSoftContainer,
                 ) {
                     Text(
                         text = trailingBadgeText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = colorScheme.onPrimaryContainer,
+                        color = palette.onBrandSoft,
                         maxLines = 1,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                     )
@@ -1317,14 +1419,14 @@ private fun SettingNavigationRow(
             } else if (!trailingText.isNullOrBlank()) {
                 Text(
                     text = trailingText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colorScheme.onSurfaceVariant,
+                    style = BiliWaveTextStyles.numericLabel,
+                    color = palette.textSecondary,
                 )
             }
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,
-                tint = colorScheme.onSurfaceVariant,
+                tint = palette.textMuted,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -1337,11 +1439,11 @@ private fun ExpandableSheetRow(
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
-    val colorScheme = MaterialTheme.colorScheme
+    val palette = BiliWaveTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = 48.dp)
             .clickable(onClick = onToggle)
             .padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1350,12 +1452,12 @@ private fun ExpandableSheetRow(
         Text(
             text = title,
             style = MaterialTheme.typography.bodyLarge,
-            color = colorScheme.onSurfaceVariant,
+            color = palette.textSecondary,
         )
         Icon(
             imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
             contentDescription = if (expanded) "收起" else "展开",
-            tint = colorScheme.onSurfaceVariant,
+            tint = palette.textSecondary,
         )
     }
 }

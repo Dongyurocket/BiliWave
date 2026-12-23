@@ -40,6 +40,7 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 -keep @kotlinx.serialization.Serializable class com.biliwave.android.** { *; }
+-keep enum com.biliwave.android.core.QrLoginStatus { *; }
 -keepclassmembers @kotlinx.serialization.Serializable class com.biliwave.android.** {
     <fields>;
     <init>(...);

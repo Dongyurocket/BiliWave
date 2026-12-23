@@ -130,15 +130,7 @@ pub(crate) fn generate_prefixed_id(prefix: &str) -> String {
     format!("{prefix}{}", &uuid[..10])
 }
 
-/// 校验路径参数中的曲目 id 是否可安全用于缓存文件名拼接。
-///
-/// 仅允许 ASCII 字母数字、`_`、`-`、`.`，且拒绝 `..` 与超长输入，
-/// 防止通过路径参数越界读取/删除歌词与封面缓存文件。
+/// 校验路径参数中的曲目 id 是否可安全用于缓存文件名拼接（统一复用核心层 `is_safe_cache_key`，`CD-04`）。
 pub(crate) fn is_safe_track_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !id.contains("..")
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    biliwave_core::is_safe_cache_key(id)
 }

@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::CoreError;
@@ -46,6 +47,43 @@ pub(crate) fn python_quote_plus(input: &str) -> String {
 /// 计算输入字节的小写十六进制 MD5 摘要。
 pub(crate) fn md5_hex(input: &[u8]) -> String {
     format!("{:x}", md5::compute(input))
+}
+
+/// 按 RFC 2104 计算 HMAC-SHA256 并返回 64 位小写十六进制字符串。
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let digest = outer.finalize();
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Python `round(x)`：四舍六入五成双（银行家舍入）到最近整数。
@@ -239,14 +277,20 @@ fn unique_temp_path(path: &Path) -> PathBuf {
 /// 跨平台原子文件替换。
 ///
 /// Windows 下直接调用 Win32 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`，
-/// 消除「先删目标再重命名」的非原子丢失窗口；非 Windows 平台使用 `fs::rename`。
+/// 消除「先删目标再重命名」的非原子丢失窗口，并对瞬态 `ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED`
+/// 执行 3 次 25ms 重试（`CD-16(f)`）；非 Windows 平台使用 `fs::rename`。
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    use std::time::Duration;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
+
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const MAX_RETRIES: usize = 3;
 
     let src_w: Vec<u16> = tmp
         .as_os_str()
@@ -259,24 +303,35 @@ fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
         .chain(std::iter::once(0))
         .collect();
 
-    // SAFETY: `src_w` 与 `dst_w` 均为以 NUL 结尾的有效 UTF-16 缓冲区，
-    // 并在整个 `MoveFileExW` 调用期间保持存活。
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    for attempt in 0..=MAX_RETRIES {
+        // SAFETY: `src_w` 与 `dst_w` 均为以 NUL 结尾的有效 UTF-16 缓冲区，
+        // 并在整个 `MoveFileExW` 调用期间保持存活。
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        let retryable = matches!(
+            err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+        );
+        if retryable && attempt < MAX_RETRIES {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        return Err(err);
     }
+    unreachable!("loop always returns")
 }
 
 #[cfg(not(windows))]
-fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(tmp, dst)
 }
 
@@ -351,5 +406,14 @@ mod tests {
         assert_eq!(json_to_f64(Some(&Value::from("1.5"))), 1.5);
         assert_eq!(collapse_whitespace("  a \t b  "), "a b");
         assert_eq!(strip_all_whitespace(" a\tb\n"), "ab");
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vector() {
+        // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
     }
 }

@@ -327,6 +327,7 @@ data class ResolvedBiliCandidate(
     val album: String = "",
 )
 
+@Serializable
 enum class QrLoginStatus(val labelZh: String) {
     PENDING("等待扫码"),
     SCANNED("已扫码，请在手机上确认"),
@@ -495,6 +496,25 @@ data class ChapterSplitOutcome(
     val count: Int = 0,
     val playlist: PlaylistItem = PlaylistItem(id = "", name = ""),
     val tracks: List<TrackItem> = emptyList(),
+)
+
+/**
+ * Refreshed Bilibili authentication status returned by `refreshAuthStatusJson` (`LD-06(c)`).
+ */
+@Serializable
+data class AuthStatusData(
+    val loggedIn: Boolean = false,
+    val hasCookie: Boolean = false,
+    val user: BiliUserInfo? = null,
+)
+
+/**
+ * Paginated favorite folder response matching `biliwave-core::bilibili::FavItemsPage` (`LD-13`).
+ */
+@Serializable
+data class FavItemsPage(
+    val items: List<DiscoverItem> = emptyList(),
+    val hasMore: Boolean = false,
 )
 
 /**

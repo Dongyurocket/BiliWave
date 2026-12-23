@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -40,17 +40,59 @@ pub const DEFAULT_LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(300);
 /// 启动清理孤儿 `.part` 临时文件的默认陈旧阈值：1 小时。
 pub const DEFAULT_ORPHAN_PART_MAX_AGE: Duration = Duration::from_secs(3600);
 
-/// 校验 `track_id` 或 `cache_key` 是否为安全的文件名主干（核心层路径穿越纵深防御，`C-P2-2`）。
+/// 校验 `track_id` 或 `cache_key` 是否为安全的文件名主干（核心层路径穿越纵深防御，`CD-04`）。
 ///
-/// 拒绝空串、`.`、`..`、路径分隔符 `/` 与 `\`、目录穿越片段 `..`、空字节 `\0` 及 ASCII 控制字符。
+/// 仅允许 1..=128 字节的 ASCII `[A-Za-z0-9_.-]`，拒绝 `.`、`..`、包含 `..`、冒号 `:`（Windows 盘符/ADS）、
+/// 尾随点或空格、Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`），
+/// 并断言 `Path::new(key)` 仅包含单一 `Component::Normal`。
 pub fn is_safe_cache_key(key: &str) -> bool {
-    if key.is_empty() || key == "." || key == ".." {
+    if key.is_empty() || key.len() > 128 || key == "." || key == ".." {
         return false;
     }
-    if key.contains('/') || key.contains('\\') || key.contains("..") || key.contains('\0') {
+    if key.contains("..") || key.ends_with('.') || key.ends_with(' ') {
         return false;
     }
-    !key.chars().any(|ch| ch.is_control())
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let stem = key.split('.').next().unwrap_or("");
+    if is_windows_reserved_device_name(stem) {
+        return false;
+    }
+    let mut components = Path::new(key).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// 缓存统计，JSON 字段为 `cachedCount` 与 `cachedBytes`。
@@ -845,13 +887,38 @@ mod tests {
         write_bytes(&decoy_cover, 1024);
         write_bytes(&decoy_lyric, 128);
 
-        for bad in ["../escape", "..\\escape", "a/b", "a\\b", "tr\0evil", "", ".", ".."] {
+        for bad in [
+            "../escape",
+            "..\\escape",
+            "a/b",
+            "a\\b",
+            "tr\0evil",
+            "",
+            ".",
+            "..",
+            "C:evil",
+            "foo:ads",
+            "CON",
+            "con.m4a",
+            "PRN",
+            "AUX",
+            "NUL",
+            "nul.jpg",
+            "COM1",
+            "LPT9.json",
+            "trailing.",
+            "trailing ",
+            "中文键",
+        ] {
             assert!(!is_safe_cache_key(bad), "应拒绝非法键 {bad:?}");
             assert_eq!(cache.get_cached_audio_path(bad, None), None);
             assert_eq!(cache.get_cached_audio_path("tr_ok", Some(bad)), None);
             assert_eq!(cache.get_cached_cover_path(bad), None);
             cache.cleanup_track_files(bad, Some(bad), None);
         }
+        assert!(!is_safe_cache_key(&"a".repeat(129)));
+        assert!(is_safe_cache_key("tr_0123456789"));
+        assert!(is_safe_cache_key("preview_BV1xx411c7mD_12345"));
 
         assert!(decoy_audio.exists(), "路径穿越绝不得删除上级目录音频");
         assert!(decoy_cover.exists(), "路径穿越绝不得删除上级目录封面");

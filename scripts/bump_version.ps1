@@ -2,7 +2,7 @@
 .SYNOPSIS
     Synchronize BiliWave version across all Rust, Tauri/Node, and Android manifests.
 .DESCRIPTION
-    PowerShell 5.1 compatible version bump tool (G-P1-1):
+    PowerShell 5.1 compatible version bump tool (G-P1-1 / WA-27):
       - Updates:
           1. Cargo.toml ([workspace.package].version)
           2. desktop/package.json (.version)
@@ -10,7 +10,9 @@
           4. desktop/src-tauri/Cargo.toml ([package].version)
           5. desktop/src-tauri/tauri.conf.json (.version)
           6. android/app/build.gradle.kts (versionName and versionCode)
-      - Re-runs `scripts/check_versions.ps1` after updating to verify consistency.
+          7. web/index.html (#aboutVersionBadge normalized to `--` if a stale hardcoded version is present)
+      - Re-runs `scripts/check_versions.ps1 -SkipNativeSo` after updating to verify text manifests,
+        then reminds the maintainer to rebuild both Android `.so` ABIs and re-run `check_versions.ps1`.
 .EXAMPLE
     .\scripts\bump_version.ps1 -Version 2.1.0 -AndroidVersionCode 4
 .EXAMPLE
@@ -95,6 +97,7 @@ $DesktopLockPath = Join-Path $RepoRoot "desktop\package-lock.json"
 $TauriCargoPath = Join-Path $RepoRoot "desktop\src-tauri\Cargo.toml"
 $TauriConfPath = Join-Path $RepoRoot "desktop\src-tauri\tauri.conf.json"
 $AndroidGradlePath = Join-Path $RepoRoot "android\app\build.gradle.kts"
+$WebIndexPath = Join-Path $RepoRoot "web\index.html"
 
 # Determine target Android versionCode
 $GradleRaw = [System.IO.File]::ReadAllText($AndroidGradlePath, [System.Text.Encoding]::UTF8)
@@ -182,6 +185,26 @@ if (-not $DryRun) {
 }
 Write-Host "  [update] android/app/build.gradle.kts"
 
+# 7. web/index.html (#aboutVersionBadge must stay `--` placeholder rather than stale hardcoded vX.Y.Z)
+if (Test-Path -LiteralPath $WebIndexPath) {
+    $WebHtmlRaw = [System.IO.File]::ReadAllText($WebIndexPath, [System.Text.Encoding]::UTF8)
+    $BadgeRegex = [regex]'(<[^>]*\bid\s*=\s*"aboutVersionBadge"[^>]*>)([^<]*)(</[^>]+>)'
+    $BadgeMatch = $BadgeRegex.Match($WebHtmlRaw)
+    if (-not $BadgeMatch.Success) {
+        throw "Could not locate #aboutVersionBadge element in $WebIndexPath"
+    }
+    $CurrentBadge = $BadgeMatch.Groups[2].Value.Trim()
+    if ($CurrentBadge -ne "--") {
+        $WebHtmlUpdated = $BadgeRegex.Replace($WebHtmlRaw, '${1}--${3}', 1)
+        if (-not $DryRun) {
+            Write-Utf8NoBom -Path $WebIndexPath -Content $WebHtmlUpdated
+        }
+        Write-Host ("  [update] web/index.html (#aboutVersionBadge: '{0}' -> '--')" -f $CurrentBadge)
+    } else {
+        Write-Host "  [ok]     web/index.html (#aboutVersionBadge already '--')"
+    }
+}
+
 if ($DryRun) {
     Write-Host ""
     Write-Host "[DRY RUN] No files were modified."
@@ -190,14 +213,17 @@ if ($DryRun) {
 
 Write-Host ""
 $CheckScript = Join-Path $PSScriptRoot "check_versions.ps1"
-& $CheckScript -ExpectedVersion $CleanVersion
+& $CheckScript -ExpectedVersion $CleanVersion -SkipNativeSo
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
 Write-Host ""
-Write-Host "Next steps after bumping to v${CleanVersion}:"
+Write-Host "Next steps after bumping to v${CleanVersion} (REQUIRED before check_versions.ps1 passes in full):"
 Write-Host "  1. Refresh Cargo lockfiles: cargo check --workspace; cargo check --manifest-path desktop/src-tauri/Cargo.toml"
-Write-Host "  2. Rebuild native Android .so & APK: .\scripts\build_android.ps1"
-Write-Host "  3. Rebuild Windows release & checksums: .\scripts\build_windows.ps1"
+Write-Host "  2. Rebuild BOTH arm64-v8a & x86_64 Android .so + UniFFI bindings (so embedded core string matches ${CleanVersion}):"
+Write-Host "       .\scripts\build_android.ps1 -BuildType debug"
+Write-Host "     (or for signed release + emulator x86_64 sync: .\scripts\build_android.ps1 -BuildType release -IncludeX86_64)"
+Write-Host "  3. Re-run full version & .so verification gate: .\scripts\check_versions.ps1"
+Write-Host "  4. Rebuild Windows release & checksums: .\scripts\build_windows.ps1"
 exit 0

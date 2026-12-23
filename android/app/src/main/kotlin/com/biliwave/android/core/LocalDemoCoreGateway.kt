@@ -514,17 +514,15 @@ class LocalDemoCoreGateway(
     ): SettingsViewData = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureInitialized()
-            require(sessdata.isNotBlank()) { "SESSDATA 不能为空" }
-            credentialStore.save(CredentialStore.KEY_SESSDATA, sessdata.trim())
-            if (biliJct.isNotBlank()) {
-                credentialStore.save(CredentialStore.KEY_BILI_JCT, biliJct.trim())
-            }
-            if (dedeUserId.isNotBlank()) {
-                credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, dedeUserId.trim())
-            }
-            val uid = dedeUserId.trim().toLongOrNull() ?: 0L
+            val parsed = UniffiCoreGateway.parseCookieLoginInput(sessdata, biliJct, dedeUserId)
+            credentialStore.replaceBilibiliCredentials(
+                sessdata = parsed.sessdata,
+                biliJct = parsed.biliJct,
+                dedeUserId = parsed.dedeUserId,
+            )
+            val uid = parsed.dedeUserId.toLongOrNull() ?: 0L
             val updated = document.settings.copy(
-                dedeUserId = dedeUserId.trim(),
+                dedeUserId = parsed.dedeUserId,
                 hasCookie = true,
                 user = BiliUserInfo(
                     mid = uid,
@@ -535,6 +533,19 @@ class LocalDemoCoreGateway(
             document = document.copy(settings = updated)
             saveDocumentAtomic()
             updated
+        }
+    }
+
+    override suspend fun refreshAuthStatus(refresh: Boolean): AuthStatusData = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val hasCookie = hasStoredCookie()
+            val user = if (hasCookie) document.settings.user else null
+            AuthStatusData(
+                loggedIn = hasCookie && user != null,
+                hasCookie = hasCookie,
+                user = user,
+            )
         }
     }
 
@@ -610,6 +621,9 @@ class LocalDemoCoreGateway(
             if (folderId == 1001L) idx % 2 == 0 else idx % 2 == 1
         }
     }
+
+    override suspend fun getFavoriteItemsV2(folderId: Long, page: Int): FavItemsPage =
+        FavItemsPage(items = getFavoriteItems(folderId, page), hasMore = false)
 
     override suspend fun addPriorityUp(input: String): PriorityUpMutationResult = withContext(Dispatchers.IO) {
         mutex.withLock {

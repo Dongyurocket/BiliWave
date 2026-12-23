@@ -18,8 +18,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import uniffi.biliwave_ffi.BiliWaveFfiCore
+import uniffi.biliwave_ffi.BiliWaveFfiCoreInterface
 import uniffi.biliwave_ffi.FfiException
-import java.io.IOException
 
 /**
  * Clean user-facing exception unwrapped from UniFFI [FfiException.Core],
@@ -37,10 +37,22 @@ class BiliWaveCoreException(
  * Falls back to [LocalDemoCoreGateway] only when running outside Android (e.g., pure JVM tests
  * without Android native `.so` binaries loaded).
  */
-class UniffiCoreGateway(
+class UniffiCoreGateway internal constructor(
     private val credentialStore: CredentialStore,
     private val fallback: BiliWaveCoreGateway,
+    private val allowFallbackOnNativeFailure: Boolean,
+    private val nativeCoreFactory: (dataDir: String, cacheDir: String) -> BiliWaveFfiCoreInterface,
 ) : BiliWaveCoreGateway {
+
+    constructor(
+        credentialStore: CredentialStore,
+        fallback: BiliWaveCoreGateway,
+    ) : this(
+        credentialStore = credentialStore,
+        fallback = fallback,
+        allowFallbackOnNativeFailure = !isAndroidRuntime(),
+        nativeCoreFactory = { dataDir, cacheDir -> BiliWaveFfiCore(dataDir, cacheDir) },
+    )
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -49,7 +61,7 @@ class UniffiCoreGateway(
     }
 
     @Volatile
-    private var nativeCore: BiliWaveFfiCore? = null
+    private var nativeCore: BiliWaveFfiCoreInterface? = null
 
     @Volatile
     private var nativeBanner: String? = null
@@ -63,25 +75,46 @@ class UniffiCoreGateway(
 
     override fun initPaths(dataDir: String, cacheDir: String) {
         if (nativeCore != null) return
-        val loaded = runCatching {
-            val core = BiliWaveFfiCore(dataDir, cacheDir)
-            val banner = core.coreVersion()
-            val sessdata = credentialStore.load(CredentialStore.KEY_SESSDATA).orEmpty()
-            val biliJct = credentialStore.load(CredentialStore.KEY_BILI_JCT).orEmpty()
-            val dedeUserId = credentialStore.load(CredentialStore.KEY_DEDE_USER_ID).orEmpty()
+
+        // Step 1 (`LD-07`): Construct native Rust core independently of Keystore reads.
+        // A Keystore failure must NEVER tear down the native core or silently downgrade to demo mode.
+        val (core, banner) = try {
+            val created = nativeCoreFactory(dataDir, cacheDir)
+            val versionBanner = created.coreVersion()
+            created to versionBanner
+        } catch (err: Throwable) {
+            if (allowFallbackOnNativeFailure) {
+                runCatching {
+                    Log.w(TAG, "Native biliwave_ffi unavailable on JVM, using fallback: ${err.message}")
+                }
+                fallback.initPaths(dataDir, cacheDir)
+                return
+            }
+            runCatching {
+                Log.e(TAG, "Failed to initialize native biliwave_ffi core: ${err.message}", err)
+            }
+            val detail = (err as? FfiException.Core)?.detail
+                ?: err.message?.removePrefix("detail=")
+                ?: "原生音频引擎加载失败"
+            throw BiliWaveCoreException("核心引擎初始化失败：$detail", err)
+        }
+
+        nativeCore = core
+        nativeBanner = banner
+        runCatching { Log.i(TAG, "Loaded real Rust UniFFI core: $banner") }
+
+        // Step 2 (`LD-07`): Best-effort credential restoration; failures keep native core active unauthenticated.
+        runCatching {
+            val sessdata = credentialStore.load(CredentialStore.KEY_SESSDATA).orEmpty().trim()
+            val biliJct = credentialStore.load(CredentialStore.KEY_BILI_JCT).orEmpty().trim()
+            val dedeUserId = credentialStore.load(CredentialStore.KEY_DEDE_USER_ID).orEmpty().trim()
             if (sessdata.isNotBlank() || biliJct.isNotBlank() || dedeUserId.isNotBlank()) {
                 core.setCredentials(sessdata, biliJct, dedeUserId)
             }
-            nativeCore = core
-            nativeBanner = banner
-            runCatching { Log.i(TAG, "Loaded real Rust UniFFI core: $banner") }
-            true
         }.onFailure { err ->
-            runCatching { Log.w(TAG, "Native biliwave_ffi unavailable, using fallback: ${err.message}") }
-        }.getOrDefault(false)
-
-        if (!loaded) {
-            fallback.initPaths(dataDir, cacheDir)
+            runCatching {
+                Log.w(TAG, "Credential restore skipped after Keystore error: ${err.message}")
+            }
         }
     }
 
@@ -324,15 +357,16 @@ class UniffiCoreGateway(
         native = { core ->
             val dto = json.decodeFromString<FfiQrPollDto>(core.pollQrLoginJson(qrKey))
             if (dto.status == QrLoginStatus.CONFIRMED) {
-                dto.sessdata?.takeIf { it.isNotBlank() }?.let {
-                    credentialStore.save(CredentialStore.KEY_SESSDATA, it)
-                }
-                dto.biliJct?.takeIf { it.isNotBlank() }?.let {
-                    credentialStore.save(CredentialStore.KEY_BILI_JCT, it)
-                }
-                dto.dedeUserId?.takeIf { it.isNotBlank() }?.let {
-                    credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, it)
-                }
+                val normSess = dto.sessdata.orEmpty().trim()
+                val normJct = dto.biliJct.orEmpty().trim()
+                val normUid = dto.dedeUserId.orEmpty().trim()
+                    .ifBlank { dto.user?.mid?.takeIf { it > 0L }?.toString().orEmpty() }
+                // Atomic credential replacement (`LD-06(b)`): delete absent bili_jct/DedeUserID on account switch.
+                credentialStore.replaceBilibiliCredentials(
+                    sessdata = normSess,
+                    biliJct = normJct,
+                    dedeUserId = normUid,
+                )
                 StreamHeaderRegistry.clear()
                 StreamResolutionRegistry.clear()
             }
@@ -363,54 +397,58 @@ class UniffiCoreGateway(
         biliJct: String,
         dedeUserId: String,
     ): SettingsViewData {
-        val cleanSess = sessdata.trim()
-        val cleanJct = biliJct.trim()
-        val cleanUid = dedeUserId.trim()
-        if (cleanSess.isEmpty()) {
-            throw BiliWaveCoreException("SESSDATA 不能为空")
-        }
-        val combined = buildString {
-            append("SESSDATA=").append(cleanSess)
-            if (cleanJct.isNotBlank()) append("; bili_jct=").append(cleanJct)
-            if (cleanUid.isNotBlank()) append("; DedeUserID=").append(cleanUid)
-        }
+        val parsed = parseCookieLoginInput(
+            sessdataInput = sessdata,
+            biliJctInput = biliJct,
+            dedeUserIdInput = dedeUserId,
+        )
         return withNativeOrFallback(
             native = { core ->
                 val resultJson = try {
-                    core.loginWithCookieJson(combined, true)
+                    core.loginWithCookieJson(parsed.rawCookieHeader, true)
                 } catch (err: FfiException.Core) {
                     // Reject invalid / expired cookies (-101 / 未登录 / 无效) instead of silently saving.
                     if (isAuthRejectionMessage(err.detail)) {
                         throw BiliWaveCoreException(err.detail, err)
                     }
-                    // Allow offline local save only when the network itself is unreachable.
+                    // Allow offline local save ONLY when the network itself is unreachable (`LD-05`).
                     if (isNetworkUnreachableMessage(err.detail)) {
-                        core.loginWithCookieJson(combined, false)
+                        core.loginWithCookieJson(parsed.rawCookieHeader, false)
                     } else {
                         throw BiliWaveCoreException(err.detail, err)
                     }
                 }
                 val settings = json.decodeFromString<SettingsViewData>(resultJson)
-                // Persist into Keystore on IO thread ONLY after validation succeeds.
-                credentialStore.save(CredentialStore.KEY_SESSDATA, cleanSess)
-                if (cleanJct.isNotBlank()) {
-                    credentialStore.save(CredentialStore.KEY_BILI_JCT, cleanJct)
-                }
-                val effectiveUid = settings.dedeUserId.ifBlank { cleanUid }
-                if (effectiveUid.isNotBlank()) {
-                    credentialStore.save(CredentialStore.KEY_DEDE_USER_ID, effectiveUid)
-                }
+                val normalized = json.decodeFromString<FfiNormalizedCookieDto>(resultJson)
+                // Persist ONLY normalized credentials returned by Rust (`LD-02`) and delete absent keys (`LD-06(b)`).
+                val finalSess = normalized.sessdata?.trim().orEmpty().ifBlank { parsed.sessdata }
+                val finalJct = normalized.biliJct?.trim().orEmpty()
+                val finalUid = normalized.dedeUserId?.trim().orEmpty()
+                    .ifBlank { settings.dedeUserId.trim() }
+                    .ifBlank { settings.user?.mid?.takeIf { it > 0L }?.toString().orEmpty() }
+                credentialStore.replaceBilibiliCredentials(
+                    sessdata = finalSess,
+                    biliJct = finalJct,
+                    dedeUserId = finalUid,
+                )
                 StreamHeaderRegistry.clear()
                 StreamResolutionRegistry.clear()
                 settings
             },
             fallbackCall = {
                 withContext(Dispatchers.IO) {
-                    fallback.loginWithCookie(cleanSess, cleanJct, cleanUid)
+                    fallback.loginWithCookie(parsed.sessdata, parsed.biliJct, parsed.dedeUserId)
                 }
             },
         )
     }
+
+    override suspend fun refreshAuthStatus(refresh: Boolean): AuthStatusData = withNativeOrFallback(
+        native = { core ->
+            json.decodeFromString<AuthStatusData>(core.refreshAuthStatusJson(refresh))
+        },
+        fallbackCall = { fallback.refreshAuthStatus(refresh) },
+    )
 
     override suspend fun logout(): SettingsViewData {
         return withNativeOrFallback(
@@ -489,6 +527,19 @@ class UniffiCoreGateway(
         fallbackCall = { fallback.getFavoriteItems(folderId, page) },
     )
 
+    override suspend fun getFavoriteItemsV2(folderId: Long, page: Int): FavItemsPage = withNativeOrFallback(
+        native = { core ->
+            val dto = json.decodeFromString<FfiFavItemsPageDto>(
+                core.getFavoriteItemsV2Json(folderId.toString(), page.coerceAtLeast(1).toUInt()),
+            )
+            FavItemsPage(
+                items = dto.items.map { it.toDiscoverItem() },
+                hasMore = dto.hasMore,
+            )
+        },
+        fallbackCall = { fallback.getFavoriteItemsV2(folderId, page) },
+    )
+
     override suspend fun addPriorityUp(input: String): PriorityUpMutationResult = withNativeOrFallback(
         native = { core ->
             json.decodeFromString<PriorityUpMutationResult>(core.addPriorityUpJson(input))
@@ -532,7 +583,7 @@ class UniffiCoreGateway(
     )
 
     private suspend inline fun <T> withNativeOrFallback(
-        crossinline native: (BiliWaveFfiCore) -> T,
+        crossinline native: (BiliWaveFfiCoreInterface) -> T,
         crossinline fallbackCall: suspend () -> T,
     ): T {
         val core = nativeCore ?: return runUnwrappedSuspend { fallbackCall() }
@@ -596,6 +647,20 @@ class UniffiCoreGateway(
     )
 
     @Serializable
+    private data class FfiFavItemsPageDto(
+        val items: List<FfiBiliVideoDto> = emptyList(),
+        val hasMore: Boolean = false,
+    )
+
+    @Serializable
+    private data class FfiNormalizedCookieDto(
+        val sessdata: String? = null,
+        @SerialName("biliJct")
+        val biliJct: String? = null,
+        val dedeUserId: String? = null,
+    )
+
+    @Serializable
     private data class FfiLyricLineDto(
         val time: Double = 0.0,
         val text: String = "",
@@ -631,8 +696,130 @@ class UniffiCoreGateway(
     companion object {
         private const val TAG = "BiliWaveFFI"
 
+        private val COOKIE_HEADER_PREFIX_REGEX = Regex("""^(?i)cookie\s*:\s*""")
+        private val KNOWN_COOKIE_PAIR_REGEX = Regex(
+            """(?i)(?:^|[;\r\n]\s*)(?:SESSDATA|bili_jct|DedeUserID|DedeUserID__ckMd5|buvid3|buvid4|b_nut|sid|rpdid)\s*=""",
+        )
+        private val HTTP_RATE_OR_RISK_REGEX = Regex(
+            """(?i)\b(?:http\s*(?:412|429|403|401)|status\s*(?:412|429|403|401)|-352|-412|-799)\b""",
+        )
+
+        data class ParsedCookieInput(
+            val rawCookieHeader: String,
+            val sessdata: String,
+            val biliJct: String,
+            val dedeUserId: String,
+        )
+
+        /**
+         * Normalizes raw `SESSDATA`, `SESSDATA=...`, or full `Cookie: SESSDATA=...; bili_jct=...; DedeUserID=...`
+         * inputs (`LD-02`) without double-prefixing `"SESSDATA="` or leaking raw header syntax into Keystore.
+         */
+        fun parseCookieLoginInput(
+            sessdataInput: String,
+            biliJctInput: String = "",
+            dedeUserIdInput: String = "",
+        ): ParsedCookieInput {
+            val cleanedRaw = stripWrappingQuotes(
+                COOKIE_HEADER_PREFIX_REGEX.replace(sessdataInput.trim(), "").trim(),
+            )
+            if (cleanedRaw.isEmpty()) {
+                throw BiliWaveCoreException("SESSDATA 不能为空")
+            }
+
+            var parsedSess = ""
+            var parsedJct = ""
+            var parsedUid = ""
+
+            val treatAsCookieHeader = cleanedRaw.contains(';') ||
+                cleanedRaw.contains('\n') ||
+                KNOWN_COOKIE_PAIR_REGEX.containsMatchIn(cleanedRaw)
+
+            if (treatAsCookieHeader) {
+                cleanedRaw.split(';', '\n', '\r').forEach { segment ->
+                    val trimmedSeg = segment.trim()
+                    if (trimmedSeg.isEmpty()) return@forEach
+                    val eqIdx = trimmedSeg.indexOf('=')
+                    if (eqIdx <= 0) return@forEach
+                    val key = trimmedSeg.substring(0, eqIdx).trim()
+                    val value = stripWrappingQuotes(trimmedSeg.substring(eqIdx + 1).trim())
+                        .replace("\r", "")
+                        .replace("\n", "")
+                    if (value.isEmpty()) return@forEach
+                    when (key.lowercase()) {
+                        "sessdata" -> parsedSess = value
+                        "bili_jct" -> parsedJct = value
+                        "dedeuserid" -> parsedUid = value
+                    }
+                }
+                if (parsedSess.isEmpty()) {
+                    throw BiliWaveCoreException("未识别到有效的 SESSDATA，请检查粘贴内容")
+                }
+            } else {
+                parsedSess = cleanedRaw.replace("\r", "").replace("\n", "").trim()
+            }
+
+            val explicitJct = extractNamedOrRawCookieValue(biliJctInput, "bili_jct")
+            val explicitUid = extractNamedOrRawCookieValue(dedeUserIdInput, "dedeuserid")
+
+            val finalJct = explicitJct.ifBlank { parsedJct }
+            val finalUid = explicitUid.ifBlank { parsedUid }
+
+            val combined = buildString {
+                append("SESSDATA=").append(parsedSess)
+                if (finalJct.isNotBlank()) append("; bili_jct=").append(finalJct)
+                if (finalUid.isNotBlank()) append("; DedeUserID=").append(finalUid)
+            }
+            return ParsedCookieInput(
+                rawCookieHeader = combined,
+                sessdata = parsedSess,
+                biliJct = finalJct,
+                dedeUserId = finalUid,
+            )
+        }
+
+        private fun stripWrappingQuotes(value: String): String {
+            if (value.length >= 2 &&
+                ((value.startsWith("\"") && value.endsWith("\"")) ||
+                    (value.startsWith("'") && value.endsWith("'")))
+            ) {
+                return value.substring(1, value.length - 1).trim()
+            }
+            return value
+        }
+
+        private fun extractNamedOrRawCookieValue(raw: String, keyLower: String): String {
+            val cleaned = stripWrappingQuotes(
+                COOKIE_HEADER_PREFIX_REGEX.replace(raw.trim(), "").trim(),
+            ).replace("\r", "").replace("\n", "")
+            if (cleaned.isEmpty()) return ""
+            val eqIdx = cleaned.indexOf('=')
+            if (eqIdx > 0) {
+                val maybeKey = cleaned.substring(0, eqIdx).trim().lowercase()
+                if (maybeKey == keyLower) {
+                    return stripWrappingQuotes(cleaned.substring(eqIdx + 1).substringBefore(';').trim())
+                }
+            }
+            return cleaned.substringBefore(';').trim()
+        }
+
+        internal fun isAndroidRuntime(): Boolean {
+            val vmName = System.getProperty("java.vm.name").orEmpty()
+            val runtimeName = System.getProperty("java.runtime.name").orEmpty()
+            val vendor = System.getProperty("java.vendor").orEmpty()
+            return vmName.contains("Dalvik", ignoreCase = true) ||
+                runtimeName.contains("Android", ignoreCase = true) ||
+                vendor.contains("Android", ignoreCase = true)
+        }
+
         internal fun isAuthRejectionMessage(detail: String): Boolean {
             val lower = detail.lowercase()
+            if (lower.contains("[network timeout") ||
+                lower.contains("[network connect") ||
+                lower.contains("[network error")
+            ) {
+                return false
+            }
             return lower.contains("-101") ||
                 lower.contains("未登录") ||
                 lower.contains("无效") ||
@@ -644,13 +831,29 @@ class UniffiCoreGateway(
 
         internal fun isNetworkUnreachableMessage(detail: String): Boolean {
             val lower = detail.lowercase()
+            // Wave 1 structured markers from `biliwave-core::format_reqwest_error` (`LD-05`)
+            if (lower.contains("[network timeout") ||
+                lower.contains("[network connect") ||
+                lower.contains("[network error")
+            ) {
+                return true
+            }
+            // Never misclassify upstream HTTP risk-control / rate-limit rejections as offline.
+            if (HTTP_RATE_OR_RISK_REGEX.containsMatchIn(lower) || lower.contains("风控")) {
+                return false
+            }
             return lower.contains("dns") ||
                 lower.contains("connect") ||
                 lower.contains("timeout") ||
                 lower.contains("timed out") ||
                 lower.contains("network") ||
+                lower.contains("unable to resolve host") ||
+                lower.contains("failed to lookup") ||
+                lower.contains("connection reset") ||
+                lower.contains("connection refused") ||
                 lower.contains("连接失败") ||
-                lower.contains("超时")
+                lower.contains("超时") ||
+                lower.contains("网络不可达")
         }
 
         /**

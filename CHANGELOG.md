@@ -6,6 +6,38 @@
 
 ---
 
+## [2.6.0] - 2026-12-23
+
+基于 [全端深度审计、安卓登录/发现页根治与 UI 体验重塑方案](doc/plan/2026-12-23-full-audit-login-discover-ui-remediation-plan.md) 完成 Batch 1–6 全量缺陷治理、Android 全端 UI 统一重塑与双端安全/稳定性/CI 加固：
+
+### Added
+- **Android 同机扫码保底链路与完整 Cookie 解析**：支持通过 `bilibili://` 应用深链唤起哔哩哔哩 App 授权（补齐 `<queries>` 声明）与一键「保存二维码到相册」扫一扫登录；Cookie 登录支持直接粘贴浏览器完整 `Cookie:` / `SESSDATA=...` 字符串并规范化提取三字段，附带明文切换；新增 `refresh_auth_status_json` 启动会话校验与 `get_favorite_items_v2_json` 真实 `hasMore` 分页。
+- **Android 共享 "BiliWave Tactile Depth" 设计体系与骨架屏**：新增 Shimmer 骨架屏（`DiscoverSkeletonList` / `LibrarySkeletonList`）、统一分段控制器 `BiliWaveSegmentedControl`、搜索条 `BiliWaveSearchBar`、标准曲目行 `BiliWaveTrackRow`、发现页 `16:10` 精选横滑卡与 `76×48dp` 媒体行、统一底部抽屉/弹窗原语及搜索情绪快捷词。
+- **桌面端损坏曲库保护横幅与 Web 自动化测试**：`library.json` 损坏降级进入空库时在顶部展示醒目恢复横幅并锁定自动保存，直至用户明确确认或还原 `.corrupt.*` 备份；新增 `tests/web/test_queue_and_core.mjs` 并在 CI 中自动执行全部 `tests/web/*.mjs` 单测。
+
+### Changed
+- **Android 全端 UI 统一重塑（"BiliWave Tactile Depth"）**：
+  - 全面淘汰无模糊伪毛玻璃，升级为暗色黑曜炭 / 浅色温润瓷白不透明色阶分层、`0.75dp` 发丝边与 WCAG AA（≥ 4.5:1）语义对比度；Android 12+ 壁纸动态取色同步派生背景渐变与容器底色；补齐 11 档 `BiliWaveTypography` + 等宽数字 `tnum`；删除废弃 `GlassCard`。
+  - 曲库、歌单与播放队列统一曲目行规格、4 档圆角体系及 `44–48dp` 触控热区；全屏播放页重构为「封面优先 + 歌词双视图」并补齐 TalkBack 语义隔离；`MiniPlayerBar` 水平缩进底边进度条；软键盘弹起自动隐藏底栏与迷你播放条并动态避让 Toast；主导航 `HorizontalPager` 禁用横向滑动消除手势打架；API 29+ 关闭浅色导航栏强制对比遮罩；完整保留设置页一级零工程黑话文案与 3 分组结构。
+- **Android 15+ 16KB 页对齐与构建/发布流水线升级**：
+  - 升级 `net.java.dev.jna:jna` 至 `5.16.0`，消除 Android Lint 全部 `Aligned16KB` 警告；同步重编 `arm64-v8a` / `x86_64` 双架构 `libbiliwave_ffi.so`（嵌入 `biliwave-core 2.6.0 (UniFFI + rustls-tls)`）并与 `biliwave_ffi.kt` 保持零漂移。
+  - 升级 `scripts/build_android.ps1`（Debug 默认双 ABI、校验 `.so` 新鲜度/版本串与 `uniffi-bindgen` 漂移）、`scripts/check_versions.ps1`（扩展至 14 项全量门禁，含双 `.so` 嵌入版本与 `#aboutVersionBadge`）、`scripts/bump_version.ps1`、`scripts/build_windows.ps1`/`verify_windows.ps1`（支持 `CARGO_TARGET_DIR` 与 `npm ci`）及 `.github/workflows/{ci,release}.yml`（接入 Web JS 单测、修复 `workflow_dispatch` 发版跳过、缺失 `apksigner` 硬失败）。
+
+### Fixed
+- **Android 登录与发现页阻断根治（`LD-01` ~ `LD-16`）**：
+  - 修复扫码轮询用 URL 解码后的 `data.url` 覆写 `Set-Cookie` 破坏 `%2C`/`+`、建码/轮询并发竞态与关闭弹窗报错、切号残留旧 `bili_jct`/`DedeUserID`、Cookie 登录后不刷新发现页、Keystore 异常静默降级 Demo 模式及异步 `.apply()` 丢凭据、Release R8 混淆 `QrLoginStatus`。
+  - `BiliClient` 懒加载 `/x/frontend/finger/spi` 真实 `buvid3`/`buvid4` 并补齐标准 `Accept`/`Accept-Language` 请求头与 `/x/space/wbi/arc/search` 的 `dm_*` 参数（保持 `wbi.rs` 与 `server.py` 契约冻结一致）；修复核心静默吞掉 `-352`/`-412`/429 与网络异常返回空数组的问题；缩短「为你推荐」单轮超时并首轮风控早停；修复 Kotlin `runCatching` 吞 `CancellationException` 覆写新请求并引入代际门控；区分「换一批」递增翻页与刷新、修复空态下拉刷新弹回与切频道残留旧列表。
+- **Android 播放、缓存与更新修复（`AU-01` ~ `AU-23`）**：
+  - 修复「播完本首」定时关闭误清提示与误增下一首 `playCount`；分离完整离线缓存 `_cachedKeys` 与磁盘占用统计防止播 2 秒误标已缓存；修复 `order_once` 锁屏/蓝牙上下曲回绕、在播热改掐头去尾实时生效、试听转正后 403/410 恢复与 `backupUrls` 切换、暂停/`ON_STOP` 强制落盘断点、`playCount` 实时同步与 `originalQueueIds` 快照持久化、发现试听禁用无效正式歌词保存、合集倒序起播、`+` 入库加载锁、收藏夹批量取消全选、屏幕旋转保态与歌词偏移舍入精度。
+  - Android 更新器校验 `arm64-v8a` ABI，缺失 SHA-256 严格 Fail-Closed 导流发布页，并正确管理抽屉关闭时的在途下载任务。
+- **共享 Rust Core、桌面本地服务与 Tauri 壳安全/稳定性加固（`CD-01` ~ `CD-17`）**：
+  - 修复 `credentials.dpapi.json` 损坏或换机导致桌面端启动崩溃的问题（自动备份 `.corrupt.*` 并以未登录态启动），凭据写盘改为事务暂存 + 原子替换；更新器改为 Rust 侧权威会话缓存、严格 Fail-Closed SHA-256、移入应用缓存目录、启动前复检哈希并先 `shutdown_sync()` 再拉起安装器；便携版隔离 WebView2 数据与窗口状态并禁用发布包 CWD `./web` 回退。
+  - 接入连接时 `SafeDnsResolver` 封堵 `/api/cover/{id}` 与 `ytdlp` 直链 SSRF/DNS 重绑定；收紧 `is_safe_cache_key` 阻断 Windows 盘符与保留设备名路径逃逸；收紧 `ytDlpPath` 仅允许本地非 UNC `yt-dlp` 并补 `--`；新增短效路径级 HMAC 媒体令牌并移除 CSP `'unsafe-inline'`；修复缓存清理与后台下载竞态、Hi-Res 升级提前删旧缓存、歌词偏移 `0.0` 归零/4 位小数 LRC/试听歌词写盘泄漏、全局 `playMode` 归一化、空 `priorityUps` 复活、短链展开与 `upload_local` 保序。
+- **桌面 Web 前端修复（`WA-01` ~ `WA-28`）**：
+  - 修复行内重命名切视图冻结曲库列表、暂停移除当前曲目无法再播、含合集视图多选/连选/全选/倒序与章节续播、发现/搜索/收藏夹旧请求覆写、合集护航模式被重置、模板 HTML 注入转义与扫码 SVG 改为 `<img>` 渲染、桌面端「最多播放」`playCount` 递增、WebView2 排序下拉框暗色配色、多选底栏层级遮挡与响应式偏移、合集定位与手动折叠、大合集筛选中文输入法打断、首次进托盘延迟提示及模态框 Tab 焦点循环。
+
+---
+
 ## [2.5.0] - 2026-12-23
 
 ### Added

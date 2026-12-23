@@ -25,9 +25,9 @@ pub use cache::{
 pub use credentials::{CredentialStore, MemoryCredentialStore};
 pub use error::CoreError;
 pub use library::{
-    default_priority_ups, parse_library_json, smart_clean_meta, ChapterSplitResult, EnrichedTrack,
-    ImportResult, LibraryDocument, LibraryStore, PatchSource, Playlist, PriorityUp, Settings,
-    SettingsPatchResult, SettingsView, Track, TrackImportItem,
+    default_priority_ups, normalize_global_play_mode, parse_library_json, smart_clean_meta,
+    ChapterSplitResult, EnrichedTrack, ImportResult, LibraryDocument, LibraryStore, PatchSource,
+    Playlist, PriorityUp, Settings, SettingsPatchResult, SettingsView, Track, TrackImportItem,
 };
 pub use paths::{
     detect_runtime_mode, AppPaths, PlatformDirs, RuntimeMode, APP_DIR_NAME, PORTABLE_FLAG_FILE,
@@ -46,7 +46,7 @@ pub use bilibili::{
     RecommendResult, ResolveResult, ResolvedItem, SearchResult, VideoStreamInfo,
     DEFAULT_PRIORITY_UP_TAG,
 };
-pub use util::write_file_atomic;
+pub use util::{hmac_sha256_hex, replace_file_atomic, write_file_atomic};
 pub use lyrics::{
     delete_lyric_cache, extract_lyric_queries, parse_custom_lyrics_input, parse_lrc_lines,
     parse_srt_lines, read_lyric_cache, score_lyric_candidate, write_lyric_cache, LyricCache,
@@ -55,7 +55,7 @@ pub use lyrics::{
 pub use update::{
     check_latest_release, check_latest_release_with_endpoints, download_and_verify_update,
     download_and_verify_update_with_endpoints, is_newer_version, lookup_sha256_for_asset,
-    parse_semver, parse_sha256sums, sha256_hex, validate_release_download_url,
+    parse_semver, parse_sha256sums, sha256_file_hex, sha256_hex, validate_release_download_url,
     validate_release_download_url_with_hosts, SemVer, UpdateCheckResult, UpdateClient,
     UpdateEndpoints, UpdateTarget, ALLOWED_UPDATE_HOSTS, DEFAULT_GITHUB_OWNER, DEFAULT_GITHUB_REPO,
     DEFAULT_RELEASES_LATEST_URL, DEFAULT_RELEASES_PAGE_URL,

@@ -32,6 +32,9 @@ pub(crate) async fn index(
     OriginalUri(uri): OriginalUri,
     _headers: HeaderMap,
 ) -> Response {
+    if state.web_dir.as_os_str().is_empty() {
+        return (StatusCode::NOT_FOUND, "index.html not found").into_response();
+    }
     let set_cookie = if !state.auth_required || query_token_matches(&state, uri.query()) {
         Some(session_cookie_header(&state.session_token.to_hex()))
     } else {
@@ -49,6 +52,9 @@ pub(crate) async fn serve_static(
     State(state): State<Arc<AppState>>,
     Path(filename): Path<String>,
 ) -> Response {
+    if state.web_dir.as_os_str().is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if filename.is_empty()
         || filename.contains('\0')
         || filename.contains('\\')

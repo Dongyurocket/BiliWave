@@ -684,3 +684,114 @@ def test_pure_is_pure_music_item(server_module: types.ModuleType) -> None:
     assert is_pure("夜曲", 541) is False
     assert is_pure("夜曲", 541, allow_long=True) is True
     assert is_pure("盘点经典", 541, allow_long=True) is False
+
+
+def test_clean_names_and_play_count_patch_parity(
+    contract_harness: ContractHarness, tmp_path: Path
+) -> None:
+    """Python 与 Rust 双跑：导入曲目、更新 playCount 与清洗标题契约一致。"""
+
+    async def scenario(client: Any) -> None:
+        imp = await client.post(
+            "/api/tracks/import",
+            json={
+                "items": [
+                    {
+                        "source": "bilibili",
+                        "bvid": "BV1xx411c7mD",
+                        "cid": 24680,
+                        "page": 1,
+                        "title": "【Hi-Res无损】《晴天》- 周杰伦",
+                        "artist": "未知歌手",
+                        "duration": 269,
+                    }
+                ]
+            },
+        )
+        assert imp.status == 200
+        track_id = (await imp.json())["added"][0]["id"]
+
+        cleaned = await client.post("/api/tracks/clean_names", json={"ids": [track_id]})
+        assert cleaned.status == 200
+        assert (await cleaned.json())["changed"] == 1
+
+        patched = await client.patch(
+            f"/api/tracks/{track_id}", json={"playCount": 7}
+        )
+        assert patched.status == 200
+        track = (await patched.json())["track"]
+        assert track["title"] == "晴天"
+        assert track["artist"] == "周杰伦"
+        assert track["playCount"] == 7
+
+    contract_harness.run(tmp_path, scenario)
+
+
+@pytest.mark.rust_only
+def test_rust_degraded_corrupt_library_protection_and_unlock(
+    contract_harness: ContractHarness, tmp_path: Path
+) -> None:
+    """CD-05 / DEC-4：损坏 library.json 暴露降级保护态、禁止覆写，并通过既有 PATCH /api/settings 解锁。"""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    corrupt_raw = "{corrupt-contract-library-json"
+    (data_dir / "library.json").write_text(corrupt_raw, encoding="utf-8")
+
+    async def scenario(client: Any) -> None:
+        health = await (await client.get("/api/health")).json()
+        assert health["degradedFromCorrupt"] is True
+        assert "library.json.corrupt." in (health["corruptBackupPath"] or "")
+
+        library = await (await client.get("/api/library")).json()
+        assert library["degradedFromCorrupt"] is True
+        assert library["tracks"] == []
+
+        blocked = await client.post("/api/playlists", json={"name": "阻断写入"})
+        assert blocked.status == 400
+        assert (data_dir / "library.json").read_text(encoding="utf-8") == corrupt_raw
+
+        unlocked = await client.patch(
+            "/api/settings", json={"acknowledgeCorruptLibrary": True}
+        )
+        assert unlocked.status == 200
+        assert (await unlocked.json())["degradedFromCorrupt"] is False
+
+        created = await client.post("/api/playlists", json={"name": "解锁后歌单"})
+        assert created.status == 200
+        assert (await created.json())["playlist"]["name"] == "解锁后歌单"
+
+    contract_harness.run(tmp_path, scenario)
+
+
+@pytest.mark.rust_only
+def test_rust_ytdlp_path_and_settings_validation_hardening(
+    contract_harness: ContractHarness, tmp_path: Path
+) -> None:
+    """CD-06 / CD-12 / CD-17(d)：拦截 UNC/任意 exe 作为 ytDlpPath、钳位 volume 与拒绝空 addTrackId。"""
+
+    async def scenario(client: Any) -> None:
+        for bad_path in (
+            r"\\attacker\share\yt-dlp.exe",
+            str(tmp_path / "evil.cmd"),
+            str(tmp_path / "not-ytdlp.exe"),
+        ):
+            resp = await client.patch("/api/settings", json={"ytDlpPath": bad_path})
+            assert resp.status == 400, bad_path
+
+        clamped = await client.patch(
+            "/api/settings", json={"volume": 9.5, "playMode": "sequence"}
+        )
+        assert clamped.status == 200
+        settings = (await clamped.json())["settings"]
+        assert settings["volume"] == 1.0
+        assert settings["playMode"] == "list_loop"
+
+        pl = (await (await client.post("/api/playlists", json={"name": "校验歌单"})).json())[
+            "playlist"
+        ]
+        empty_add = await client.patch(
+            f"/api/playlists/{pl['id']}", json={"addTrackId": "   "}
+        )
+        assert empty_add.status == 400
+
+    contract_harness.run(tmp_path, scenario)

@@ -31,6 +31,7 @@
     closeTopModal,
     isAnyModalOpen,
     confirmAction,
+    promptAction,
   } = window.BiliWaveModals;
 
   const SORT_ORDER_VALUES = ["default", "added", "played", "title", "duration"];
@@ -132,6 +133,7 @@
     featuredCollapsed: readUiPref("biliwave_featured_collapsed", "0") === "1",
     // Batch C4: library collection (multi-P / chapter / explicit) view state.
     expandedCollections: new Set(),
+    collapsedCollections: new Set(),
     collectionShowAll: new Set(),
     collectionOrder: {},
     collectionProgress: {},
@@ -156,6 +158,7 @@
   let sleepTimerTicker = null;
 
   // ===================== 4-Mode Playback & Fisher-Yates Queue Engine =====================
+  // ===== BILIWAVE_QUEUE_ENGINE_START =====
 
   const PLAY_MODE_ORDER = ["list_loop", "shuffle", "single", "order_once"];
 
@@ -328,6 +331,86 @@
     return [...remaining.slice(0, insertIdx), ...dragged, ...remaining.slice(insertIdx)];
   }
 
+  /**
+   * Reorders an array by moving the item at `fromIndex` before/after `targetIndex`.
+   * Safe with duplicate track IDs and updates `currentIndex` accurately.
+   */
+  function reorderQueueByIndex(items, fromIndex, targetIndex, placeAfter, currentIndex = -1) {
+    const list = Array.isArray(items) ? items.slice() : [];
+    if (
+      !Number.isInteger(fromIndex) || !Number.isInteger(targetIndex) ||
+      fromIndex < 0 || fromIndex >= list.length ||
+      targetIndex < 0 || targetIndex >= list.length ||
+      fromIndex === targetIndex
+    ) {
+      return { items: list, currentIndex };
+    }
+    const [moved] = list.splice(fromIndex, 1);
+    const adjTarget = fromIndex < targetIndex ? targetIndex - 1 : targetIndex;
+    const insertAt = Math.max(0, Math.min(list.length, adjTarget + (placeAfter ? 1 : 0)));
+    list.splice(insertAt, 0, moved);
+    let nextCurrent = currentIndex;
+    if (Number.isInteger(currentIndex) && currentIndex >= 0 && currentIndex < items.length) {
+      if (currentIndex === fromIndex) {
+        nextCurrent = insertAt;
+      } else {
+        let shifted = currentIndex;
+        if (fromIndex < shifted) shifted -= 1;
+        if (insertAt <= shifted) shifted += 1;
+        nextCurrent = shifted;
+      }
+    }
+    return { items: list, currentIndex: nextCurrent };
+  }
+
+  /**
+   * Applies a drag-reorder to the active queue while preserving `originalQueue` in shuffle mode.
+   */
+  function applyQueueDragReorder({ originalQueue, queue, currentIndex, mode, fromIndex, targetIndex, placeAfter }) {
+    const orig = Array.isArray(originalQueue) ? originalQueue.slice() : [];
+    const reordered = reorderQueueByIndex(queue, fromIndex, targetIndex, placeAfter, currentIndex);
+    const norm = normalizePlayMode(mode);
+    return {
+      queue: reordered.items,
+      originalQueue: norm === "shuffle" ? orig : reordered.items.slice(),
+      currentIndex: reordered.currentIndex,
+    };
+  }
+
+  function getTrackClipRange(track, rawDuration) {
+    const rawDur = isFinite(rawDuration) && rawDuration > 0
+      ? rawDuration
+      : Number(track?.duration || 0);
+    const start = Math.max(0, Number(track?.trimStart || 0));
+    const rawEnd = Number(track?.trimEnd || 0);
+    const hasValidEnd = rawEnd > start + 1 && (!rawDur || rawEnd <= rawDur + 0.5);
+    const end = hasValidEnd
+      ? (rawDur > 0 ? Math.min(rawEnd, rawDur) : rawEnd)
+      : rawDur;
+    const hasTrim = start > 0 || (hasValidEnd && rawDur > 0 && end < rawDur - 0.5);
+    const isChapterClip = !!(track?.isChapter && hasTrim && end > start + 1);
+    return {
+      rawDur,
+      start: rawDur > 0 ? Math.min(start, Math.max(0, rawDur - 0.5)) : start,
+      end,
+      hasValidEnd,
+      hasTrim,
+      isChapterClip,
+      clipDuration: Math.max(0, end - start),
+    };
+  }
+
+  function clampSeekToClipRange(targetSec, track, rawDuration, editingTrim = false) {
+    const range = getTrackClipRange(track, rawDuration);
+    const val = Number(targetSec) || 0;
+    if (!range.rawDur) return Math.max(0, val);
+    if (range.hasTrim && !editingTrim) {
+      const maxSec = Math.max(range.start, range.end - 0.1);
+      return Math.min(maxSec, Math.max(range.start, val));
+    }
+    return Math.min(range.rawDur, Math.max(0, val));
+  }
+
   function sortTracksForView(tracks, order = "default") {
     const list = Array.isArray(tracks) ? tracks.slice() : [];
     if (order === "added") {
@@ -344,6 +427,8 @@
     }
     return list;
   }
+
+  // ===== BILIWAVE_QUEUE_ENGINE_END =====
 
   // ===================== Batch C4: Library Collection Engine (pure, offline-testable) =====================
   // The block below is intentionally DOM-free and side-effect-free so that
@@ -909,6 +994,10 @@
     computeNextQueueStep,
     computePrevQueueStep,
     reorderItemsByDrop,
+    reorderQueueByIndex,
+    applyQueueDragReorder,
+    getTrackClipRange,
+    clampSeekToClipRange,
     sortTracksForView,
     buildPreviewTrackId,
     // Batch C4 library collection engine (pure functions, offline-testable)
@@ -945,6 +1034,10 @@
 
   // Monotonic playback token & error recovery state (W-01 / W-05 / W-06)
   let playToken = 0;
+  let creditedPlayToken = -1;
+  let recSeq = 0;
+  let searchSeq = 0;
+  let favSeq = 0;
   let consecutivePlayErrors = 0;
   const MAX_CONSECUTIVE_PLAY_ERRORS = 3;
   let retriedPlayToken = -1;
@@ -1359,6 +1452,20 @@
     }
   }
 
+  function setCorruptLibraryBanner(degraded, backupPath = "") {
+    state.degradedFromCorrupt = !!degraded;
+    state.corruptBackupPath = backupPath || "";
+    const banner = $("corruptLibraryBanner");
+    const textEl = $("corruptLibraryText");
+    if (!banner) return;
+    banner.style.display = degraded ? "flex" : "none";
+    if (degraded && textEl) {
+      textEl.textContent = backupPath
+        ? `检测到曲库文件损坏，已锁定自动保存以防覆盖原数据（已备份至 ${backupPath}）。请先手动恢复备份，或确认以空曲库继续。`
+        : "检测到曲库文件损坏，已锁定自动保存以防覆盖原数据。请先手动恢复备份，或确认以空曲库继续。";
+    }
+  }
+
   function applyAppVersionLabel(ver) {
     if (!ver) return;
     state.appVersion = ver;
@@ -1495,14 +1602,18 @@
     const data = await api("/api/library");
     state.hasLoadedOnce = true;
     setConnectionError(false);
+    setCorruptLibraryBanner(!!data.degradedFromCorrupt, data.corruptBackupPath || "");
     state.tracks = data.tracks || [];
     state.playlists = data.playlists || [];
     const activeModeBeforeLoad = normalizePlayMode(state.settings.playMode);
     if (data.settings) Object.assign(state.settings, data.settings);
     const serverMode = normalizePlayMode(state.settings.playMode);
     state.globalPlayMode = serverMode;
-    state.settings.playMode = state.playlistModeOverrideActive ? activeModeBeforeLoad : serverMode;
+    state.settings.playMode = (state.playlistModeOverrideActive || state.collectionModeOverrideActive)
+      ? activeModeBeforeLoad
+      : serverMode;
     if (data.cache) state.cache = data.cache;
+    pruneStaleCollectionProgress();
 
     // Refresh track metadata in active & original queues so renames/cache/fav stay in sync.
     if (state.queue.length || state.originalQueue.length) {
@@ -1537,6 +1648,7 @@
     await loadBackendHealth();
     try {
       await loadLibrary();
+      refreshAuthStatusInBackground();
     } catch (err) {
       const listEl = $("trackList");
       if (listEl) {
@@ -1558,6 +1670,37 @@
         showToast("重连失败，请稍后重试");
       }
     });
+
+  const confirmResetCorruptBtn = $("confirmResetCorruptLibraryBtn");
+  if (confirmResetCorruptBtn) {
+    confirmResetCorruptBtn.onclick = async () => {
+      const backupNote = state.corruptBackupPath
+        ? `损坏的原文件已保留备份：${state.corruptBackupPath}`
+        : "建议先检查数据目录下的 .corrupt.* 备份文件。";
+      const confirmed = window.BiliWaveModals?.confirm
+        ? await window.BiliWaveModals.confirm({
+            title: "确认解锁并重建曲库？",
+            message: `解锁后将允许保存当前空曲库并覆盖损坏的 library.json。${backupNote}`,
+            confirmText: "确认解锁保存",
+            cancelText: "暂不解锁",
+          })
+        : true;
+      if (!confirmed) return;
+      await withBusy(confirmResetCorruptBtn, "解锁中…", async () => {
+        try {
+          await api("/api/settings", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ acknowledgeCorruptLibrary: true }),
+          });
+          setCorruptLibraryBanner(false);
+          showToast("已解锁曲库保存，原损坏文件备份已保留");
+        } catch (err) {
+          showToast(`解锁失败：${err?.message || "请稍后重试"}`);
+        }
+      });
+    };
+  }
 
   function renderSettingsAccountRow() {
     const statusEl = $("settingsAccountStatus");
@@ -1744,6 +1887,7 @@
     if (!track || track.source === "local") return;
 
     const myToken = ++playToken;
+    creditedPlayToken = myToken;
     clearAutoSkipTimer();
     trimAdvancingToken = -1;
     mvFallbackStage = 0;
@@ -1801,7 +1945,7 @@
     if (user && state.settings.hasCookie) {
       avatarEl.classList.toggle("is-fallback", !user.face);
       avatarEl.innerHTML = user.face
-        ? `<img src="${mediaUrl(`/api/img_proxy?url=${encodeURIComponent(user.face)}`)}" alt="" /><span class="cover-fallback" aria-hidden="true">${USER_AVATAR_FALLBACK_SVG}</span>`
+        ? `<img src="${escapeHtml(mediaUrl(`/api/img_proxy?url=${encodeURIComponent(user.face)}`))}" alt="" /><span class="cover-fallback" aria-hidden="true">${USER_AVATAR_FALLBACK_SVG}</span>`
         : `<span class="cover-fallback" aria-hidden="true">${escapeHtml((user.uname || "B")[0])}</span>`;
       nameEl.textContent = user.uname || "B 站用户";
       if (user.vipStatus === 1) {
@@ -1886,6 +2030,40 @@
     writeUiPref(COLLECTION_PROGRESS_KEY, serializeCollectionProgress(state.collectionProgress));
   }
 
+  function clearSoloTrackProgress(trackId) {
+    if (!trackId) return;
+    const key = `track:${trackId}`;
+    if (Object.prototype.hasOwnProperty.call(state.collectionProgress, key)) {
+      delete state.collectionProgress[key];
+      persistCollectionProgress();
+    }
+  }
+
+  function pruneStaleCollectionProgress() {
+    const keys = Object.keys(state.collectionProgress || {});
+    if (!keys.length) return;
+    const trackIds = new Set(state.tracks.map((t) => t && t.id).filter(Boolean));
+    const groupCounts = new Map();
+    state.tracks.forEach((t) => {
+      const k = collectionGroupKey(t);
+      if (k) groupCounts.set(k, (groupCounts.get(k) || 0) + 1);
+    });
+    let changed = false;
+    keys.forEach((key) => {
+      if (key.startsWith("track:")) {
+        const tid = key.slice(6);
+        if (!trackIds.has(tid)) {
+          delete state.collectionProgress[key];
+          changed = true;
+        }
+      } else if ((groupCounts.get(key) || 0) < COLLECTION_MIN_GROUP_SIZE) {
+        delete state.collectionProgress[key];
+        changed = true;
+      }
+    });
+    if (changed) persistCollectionProgress();
+  }
+
   function loadCollectionOrderPrefs() {
     try {
       const raw = readUiPref("biliwave_collection_order_v1", "");
@@ -1912,6 +2090,16 @@
     return members.length >= COLLECTION_MIN_GROUP_SIZE ? key : "";
   }
 
+  function getTrackProgressSnapshot(track) {
+    const range = getTrackClipRange(track, audio.duration);
+    if (range.isChapterClip && range.clipDuration > 0) {
+      const cur = Math.max(0, Math.min(range.clipDuration, (audio.currentTime || 0) - range.start));
+      return { currentTime: cur, duration: range.clipDuration };
+    }
+    const duration = isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(track?.duration) || 0;
+    return { currentTime: audio.currentTime || 0, duration };
+  }
+
   /** 记录合集断点；`force` 用于暂停 / 切歌 / 卸载前的立即落盘。 */
   function recordCollectionProgress(force = false, opts = {}) {
     const track = getCurrentTrack();
@@ -1920,11 +2108,11 @@
     if (!shouldTrackCollectionProgress(track, groupKey)) return false;
     const now = Date.now();
     if (!force && !shouldSaveCollectionProgress(state.lastCollectionProgressSaveAt, now)) return false;
-    const duration = isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(track.duration) || 0;
+    const snap = getTrackProgressSnapshot(track);
     const entry = buildCollectionProgressEntry({
       track,
-      currentTime: audio.currentTime || 0,
-      duration,
+      currentTime: snap.currentTime,
+      duration: snap.duration,
       updatedAt: Math.floor(now / 1000),
     });
     if (!entry) return false;
@@ -1935,20 +2123,26 @@
     return true;
   }
 
-  /** 播到集尾：把断点推进到下一 P 的 0 秒（最后一 P 则定格为已播完）。 */
+  /** 播到集尾：把断点推进到下一 P 的 0 秒（最后一 P 则定格为已播完）；独立长音频播完则清理断点。 */
   function advanceCollectionProgressForCurrent() {
     const track = getCurrentTrack();
     if (!track) return false;
     const groupKey = getCurrentCollectionKey();
-    if (!groupKey) return false;
-    const members = state.tracks
-      .filter((t) => collectionGroupKey(t) === groupKey)
-      .sort((a, b) => (Number(a.page) || 0) - (Number(b.page) || 0));
+    if (!groupKey) {
+      clearSoloTrackProgress(track.id);
+      return false;
+    }
+    const members = sortCollectionMembers(
+      state.tracks.filter((t) => collectionGroupKey(t) === groupKey),
+      groupKey,
+      state.collectionOrder[groupKey] === "desc",
+    );
+    const snap = getTrackProgressSnapshot(track);
     const entry = state.collectionProgress[groupKey] ||
       buildCollectionProgressEntry({
         track,
-        currentTime: audio.currentTime || 0,
-        duration: audio.duration || track.duration,
+        currentTime: snap.duration || snap.currentTime,
+        duration: snap.duration,
         updatedAt: Math.floor(Date.now() / 1000),
       });
     const advanced = advanceCollectionProgressAtEnd(entry, members, Math.floor(Date.now() / 1000));
@@ -2023,20 +2217,41 @@
     if (pending.trackId && track && track.id !== pending.trackId) return false;
     state.pendingCollectionSeek = null;
     const range = getTrackClipRange(track, audio.duration);
-    const target = Math.max(range.start, (Number(pending.positionSec) || 0));
+    const relSec = Math.max(0, Number(pending.positionSec) || 0);
+    if (range.isChapterClip && range.clipDuration > 0) {
+      const target = Math.min(Math.max(range.start, range.end - 0.3), range.start + relSec);
+      if (isFinite(audio.duration) && audio.duration > 0) {
+        audio.currentTime = Math.min(audio.duration - 0.3, target);
+      }
+      return true;
+    }
+    const target = Math.max(range.start, relSec);
     if (isFinite(audio.duration) && audio.duration > 0) {
-      audio.currentTime = Math.min(audio.duration - 0.3, target);
+      const maxPos = range.hasValidEnd ? Math.min(audio.duration - 0.3, range.end - 0.3) : (audio.duration - 0.3);
+      audio.currentTime = Math.max(range.start, Math.min(maxPos, target));
     }
     return true;
   }
 
+  function isCollectionRowExpanded(unit) {
+    if (!unit || !unit.groupKey) return false;
+    return state.expandedCollections.has(unit.groupKey) ||
+      (!!unit.autoExpand && !state.collapsedCollections.has(unit.groupKey));
+  }
+
   function toggleCollectionExpanded(groupKey) {
     if (!groupKey) return;
-    if (state.expandedCollections.has(groupKey)) {
+    const unit = getCollectionUnitByKey(groupKey);
+    const currentlyExpanded = unit
+      ? isCollectionRowExpanded(unit)
+      : state.expandedCollections.has(groupKey);
+    if (currentlyExpanded) {
       state.expandedCollections.delete(groupKey);
+      state.collapsedCollections.add(groupKey);
     } else {
       // 默认单开手风琴：展开新合集时自动收起上一个。
       state.expandedCollections.clear();
+      state.collapsedCollections.delete(groupKey);
       state.expandedCollections.add(groupKey);
     }
     renderStage();
@@ -2064,6 +2279,7 @@
     }
     if (!state.expandedCollections.has(groupKey)) {
       state.expandedCollections.clear();
+      state.collapsedCollections.delete(groupKey);
       state.expandedCollections.add(groupKey);
       renderStage();
     }
@@ -2186,8 +2402,10 @@
         rowEl.classList.toggle("playing", isCur);
         const bar = rowEl.querySelector(".col-part-progress");
         if (!isCur) return;
-        const pct = audio.duration > 0
-          ? Math.min(100, Math.max(0, ((audio.currentTime || 0) / audio.duration) * 100))
+        const curTrack = getCurrentTrack();
+        const snap = getTrackProgressSnapshot(curTrack);
+        const pct = snap.duration > 0
+          ? Math.min(100, Math.max(0, (snap.currentTime / snap.duration) * 100))
           : 0;
         if (bar) bar.style.width = `${pct.toFixed(2)}%`;
         else if (pct > 0) {
@@ -2262,7 +2480,7 @@
   }
 
   function getSelectedTracks() {
-    const visible = getVisibleTracks();
+    const visible = getVisibleTracksForPlayback();
     return visible.filter((t) => state.selectedTrackIds.has(t.id));
   }
 
@@ -2272,6 +2490,31 @@
       const selected = state.selectedTrackIds.has(row.dataset.tid);
       row.classList.toggle("selectable", selecting);
       row.classList.toggle("selected", selected);
+    });
+    const unitsByKey = new Map();
+    if (document.querySelector("#trackList .collection-row")) {
+      getLibraryUnits().forEach((u) => {
+        if (u.type === "collection") unitsByKey.set(u.groupKey, u);
+      });
+    }
+    document.querySelectorAll("#trackList .collection-row").forEach((row) => {
+      row.classList.toggle("selectable", selecting);
+      const check = row.querySelector(".col-check");
+      if (check) {
+        const unit = unitsByKey.get(row.dataset.groupKey);
+        const memberIds = unit ? unit.members.map((t) => t.id) : [];
+        const selState = computeCollectionSelectionState(state.selectedTrackIds, memberIds);
+        check.classList.remove("none", "partial", "all");
+        check.classList.add(selState);
+        check.setAttribute("aria-checked", selState === "all" ? "true" : selState === "partial" ? "mixed" : "false");
+      }
+    });
+    document.querySelectorAll("#trackList .collection-part-row").forEach((row) => {
+      const selected = state.selectedTrackIds.has(row.dataset.tid);
+      row.classList.toggle("selectable", selecting);
+      row.classList.toggle("selected", selected);
+      const check = row.querySelector(".col-part-check");
+      if (check) check.classList.toggle("on", selected);
     });
     const multiBtn = $("multiSelectBtn");
     if (multiBtn) {
@@ -2286,7 +2529,7 @@
       return;
     }
     bar.style.display = "flex";
-    const visible = getVisibleTracks();
+    const visible = getVisibleTracksForPlayback();
     const allSelected = visible.length > 0 && visible.every((t) => state.selectedTrackIds.has(t.id));
     $("batchSelectedCount").textContent = `已选 ${count} 首`;
     $("batchSelectAllBtn").textContent = allSelected ? "取消全选" : "全选";
@@ -2328,7 +2571,7 @@
       e.preventDefault();
       return;
     }
-    const selectedVisible = getVisibleTracks().filter((t) => state.selectedTrackIds.has(t.id));
+    const selectedVisible = getVisibleTracksForPlayback().filter((t) => state.selectedTrackIds.has(t.id));
     const useMulti = (state.multiSelectMode || state.selectedTrackIds.size > 0) &&
       state.selectedTrackIds.has(track.id) && selectedVisible.length > 0;
     const ids = useMulti ? selectedVisible.map((t) => t.id) : [track.id];
@@ -2398,6 +2641,7 @@
     try {
       await api(`/api/tracks/${track.id}`, { method: "DELETE" });
       removeTrackFromQueue(track.id);
+      clearSoloTrackProgress(track.id);
       await loadLibrary();
       showToast("已删除曲目");
       return true;
@@ -2497,19 +2741,38 @@
       danger: true,
     });
     if (!ok) return;
+    let deletedCount = 0;
     try {
-      await Promise.all(tracks.map((t) => api(`/api/tracks/${t.id}`, { method: "DELETE" })));
-      tracks.forEach((t) => removeTrackFromQueue(t.id));
+      for (const t of tracks) {
+        await api(`/api/tracks/${t.id}`, { method: "DELETE" });
+        removeTrackFromQueue(t.id);
+        clearSoloTrackProgress(t.id);
+        deletedCount += 1;
+      }
       clearSelectionState();
+      showToast(`已从曲库删除 ${deletedCount} 首曲目`);
+    } catch (err) {
+      showToast(deletedCount > 0 ? `已删除 ${deletedCount} 首，部分删除失败：${err.message}` : `批量删除失败：${err.message}`);
+    } finally {
       await loadLibrary();
       renderAll();
-      showToast(`已从曲库删除 ${tracks.length} 首曲目`);
-    } catch (err) {
-      showToast(`批量删除失败：${err.message}`);
     }
   }
 
   // ===================== Batch C4: Collection Row Rendering =====================
+
+  function focusAdjacentLibraryRow(currentEl, direction) {
+    const listEl = $("trackList");
+    if (!listEl || !currentEl) return;
+    const rows = Array.from(listEl.querySelectorAll(".track-row, .collection-head, .collection-part-row"));
+    const pos = rows.indexOf(currentEl);
+    if (pos < 0) return;
+    const next = rows[pos + direction];
+    if (next) {
+      next.focus();
+      next.scrollIntoView({ block: "nearest" });
+    }
+  }
 
   function collectionCoverStackHtml(unit) {
     const cover = unit.coverProxy ? mediaUrl(unit.coverProxy) : "";
@@ -2518,7 +2781,7 @@
         <span class="col-cover-sheet col-cover-sheet-2"></span>
         <span class="col-cover-sheet col-cover-sheet-1"></span>
         <span class="col-cover-face cover-box">
-          ${cover ? `<img src="${cover}" loading="lazy" alt="" />` : ""}
+          ${cover ? `<img src="${escapeHtml(cover)}" loading="lazy" alt="" />` : ""}
           <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
         </span>
         <span class="col-cover-badge">${unit.totalCount} 集</span>
@@ -2550,8 +2813,8 @@
   }
 
   function buildCollectionRow(unit, opts = {}) {
-    // 搜索命中组内部分分 P 时自动临时展开，便于直接看到命中项。
-    const expanded = state.expandedCollections.has(unit.groupKey) || !!unit.autoExpand;
+    // 搜索命中组内部分分 P 时自动临时展开（允许用户手动折叠覆盖）。
+    const expanded = isCollectionRowExpanded(unit);
     const selecting = state.multiSelectMode || state.selectedTrackIds.size > 0;
     const selectionState = computeCollectionSelectionState(
       state.selectedTrackIds,
@@ -2559,9 +2822,10 @@
     );
     const playingHere = unit.members.some((t) => t.id === state.currentTrackId);
     const wrap = document.createElement("div");
-    wrap.className = `collection-row${expanded ? " expanded" : ""}${playingHere ? " playing" : ""}`;
+    wrap.className = `collection-row${expanded ? " expanded" : ""}${playingHere ? " playing" : ""}${selecting ? " selectable" : ""}`;
     wrap.dataset.groupKey = unit.groupKey;
 
+    const playLabel = collectionPlayLabel(unit);
     const head = document.createElement("div");
     head.className = "collection-head";
     head.tabIndex = 0;
@@ -2569,7 +2833,7 @@
     head.setAttribute("aria-expanded", String(expanded));
     head.setAttribute("aria-label", `${unit.title}，共 ${unit.totalCount} 集，${expanded ? "收起" : "展开"}`);
     head.innerHTML = `
-      ${selecting ? `<span class="col-check ${selectionState}" role="checkbox" aria-checked="${selectionState === "all" ? "true" : selectionState === "partial" ? "mixed" : "false"}" tabindex="0" aria-label="选择整个合集"></span>` : ""}
+      <span class="col-check ${selectionState}" role="checkbox" aria-checked="${selectionState === "all" ? "true" : selectionState === "partial" ? "mixed" : "false"}" tabindex="0" aria-label="选择整个合集"></span>
       ${collectionCoverStackHtml(unit)}
       <div class="col-text">
         <div class="col-title-row">
@@ -2579,9 +2843,9 @@
         <div class="col-sub">${collectionSubtitleHtml(unit)}</div>
       </div>
       <div class="col-ops">
-        <button class="col-play-btn" type="button" data-colact="resume" title="${collectionPlayLabel(unit)}">
+        <button class="col-play-btn" type="button" data-colact="resume" title="${escapeHtml(playLabel)}">
           <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M6.4 4.3a1 1 0 0 1 1.5-.86l8.5 5.2a1 1 0 0 1 0 1.72l-8.5 5.2a1 1 0 0 1-1.5-.86V4.3Z"/></svg>
-          <span>${collectionPlayLabel(unit)}</span>
+          <span>${escapeHtml(playLabel)}</span>
         </button>
         <button class="tiny-icon-btn col-toggle-btn" type="button" data-colact="toggle" title="${expanded ? "收起合集" : "展开合集"}" aria-label="${expanded ? "收起合集" : "展开合集"}">
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 8 4.5 4.5L14.5 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -2616,6 +2880,11 @@
     };
     head.onkeydown = (e) => {
       if (e.target !== head) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        focusAdjacentLibraryRow(head, e.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         toggleCollectionExpanded(unit.groupKey);
@@ -2631,16 +2900,34 @@
     return wrap;
   }
 
+  function renderCollectionPartRows(panel, unit) {
+    const existing = panel.querySelector(".col-part-list, .col-part-empty");
+    if (existing) existing.remove();
+    const filterLower = (state.collectionPartFilter[unit.groupKey] || "").trim().toLowerCase();
+    const visibleMembers = filterLower
+      ? unit.members.filter((t) => String(t.title || "").toLowerCase().includes(filterLower))
+      : unit.members;
+    if (!visibleMembers.length) {
+      const empty = document.createElement("div");
+      empty.className = "col-part-empty";
+      empty.textContent = "没有匹配的分 P";
+      panel.appendChild(empty);
+      return;
+    }
+    const list = document.createElement("div");
+    list.className = "col-part-list";
+    visibleMembers.forEach((track, idx) => {
+      list.appendChild(buildCollectionPartRow(unit, track, idx, visibleMembers));
+    });
+    panel.appendChild(list);
+  }
+
   function buildCollectionPanel(unit, opts = {}) {
     const panel = document.createElement("div");
     panel.className = "collection-panel";
     const resumeLabel = collectionPlayLabel(unit);
     const showPartSearch = unit.members.length >= COLLECTION_PART_SEARCH_MIN;
     const filterText = (state.collectionPartFilter[unit.groupKey] || "").trim();
-    const filterLower = filterText.toLowerCase();
-    const visibleMembers = filterLower
-      ? unit.members.filter((t) => String(t.title || "").toLowerCase().includes(filterLower))
-      : unit.members;
 
     const bar = document.createElement("div");
     bar.className = "col-control-bar";
@@ -2675,17 +2962,18 @@
     };
     const filterInput = bar.querySelector("[data-colpartfilter]");
     if (filterInput) {
+      let composing = false;
       filterInput.onclick = (e) => e.stopPropagation();
-      filterInput.oninput = (e) => {
+      filterInput.addEventListener("compositionstart", () => { composing = true; });
+      filterInput.addEventListener("compositionend", (e) => {
+        composing = false;
         state.collectionPartFilter[unit.groupKey] = e.target.value;
-        renderStage();
-        const nextInput = document.querySelector(
-          `.collection-row[data-group-key="${window.CSS?.escape ? window.CSS.escape(unit.groupKey) : unit.groupKey}"] [data-colpartfilter]`,
-        );
-        if (nextInput) {
-          nextInput.focus();
-          nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
-        }
+        renderCollectionPartRows(panel, unit);
+      });
+      filterInput.oninput = (e) => {
+        if (composing || e.isComposing) return;
+        state.collectionPartFilter[unit.groupKey] = e.target.value;
+        renderCollectionPartRows(panel, unit);
       };
     }
     panel.appendChild(bar);
@@ -2704,31 +2992,21 @@
       panel.appendChild(showAll);
     }
 
-    if (!visibleMembers.length) {
-      const empty = document.createElement("div");
-      empty.className = "col-part-empty";
-      empty.textContent = "没有匹配的分 P";
-      panel.appendChild(empty);
-      return panel;
-    }
-
-    const list = document.createElement("div");
-    list.className = "col-part-list";
-    visibleMembers.forEach((track, idx) => {
-      list.appendChild(buildCollectionPartRow(unit, track, idx, visibleMembers.length));
-    });
-    panel.appendChild(list);
+    renderCollectionPartRows(panel, unit);
     return panel;
   }
 
-  function buildCollectionPartRow(unit, track, idx, total) {
+  function buildCollectionPartRow(unit, track, idx, visibleMembers) {
     const isCur = track.id === state.currentTrackId;
     const selecting = state.multiSelectMode || state.selectedTrackIds.size > 0;
     const isSelected = state.selectedTrackIds.has(track.id);
     const progress = state.collectionProgress[unit.groupKey];
     let pct = 0;
-    if (isCur && audio.duration > 0) {
-      pct = Math.min(100, Math.max(0, ((audio.currentTime || 0) / audio.duration) * 100));
+    if (isCur) {
+      const snap = getTrackProgressSnapshot(track);
+      if (snap.duration > 0) {
+        pct = Math.min(100, Math.max(0, (snap.currentTime / snap.duration) * 100));
+      }
     } else if (progress && progress.lastTrackId === track.id && progress.lastDurationSec > 0) {
       pct = Math.min(100, Math.max(0, (progress.lastPositionSec / progress.lastDurationSec) * 100));
     }
@@ -2742,7 +3020,7 @@
     row.setAttribute("aria-label", `${formatCollectionPartLabel(track.page)} ${track.title}`);
     row.innerHTML = `
       <span class="col-part-idx">${formatCollectionPartLabel(track.page)}</span>
-      ${selecting ? `<span class="col-part-check ${isSelected ? "on" : ""}" aria-hidden="true"></span>` : ""}
+      <span class="col-part-check ${isSelected ? "on" : ""}" aria-hidden="true"></span>
       <span class="col-part-title" title="${escapeHtml(track.title)}">${escapeHtml(track.title)}</span>
       <span class="col-part-dur">${track.duration ? fmtTime(track.duration) : "--:--"}</span>
       <button class="tiny-icon-btn col-part-more" type="button" data-partact="more" title="更多分 P 操作" aria-label="更多分 P 操作">
@@ -2750,6 +3028,7 @@
       </button>
       ${pct > 0 ? `<span class="col-part-progress" style="width:${pct.toFixed(2)}%"></span>` : ""}
     `;
+    const memberList = Array.isArray(visibleMembers) ? visibleMembers : unit.members;
     row.onclick = (e) => {
       const act = e.target.closest("[data-partact]");
       if (act) {
@@ -2759,16 +3038,30 @@
       }
       if (state.multiSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
         e.preventDefault();
-        toggleTrackSelectionByClick(track, idx, unit.members, e);
+        toggleTrackSelectionByClick(track, idx, memberList, e);
         return;
       }
       playCollectionPart(unit, track);
     };
     row.onkeydown = (e) => {
       if (e.target !== row) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        focusAdjacentLibraryRow(row, e.key === "ArrowDown" ? 1 : -1);
+        return;
+      }
+      if (e.key === "Delete") {
+        e.preventDefault();
+        confirmDeleteTrack(track);
+        return;
+      }
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
-        playCollectionPart(unit, track);
+        if (state.multiSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
+          toggleTrackSelectionByClick(track, idx, memberList, e);
+        } else {
+          playCollectionPart(unit, track);
+        }
       }
     };
     row.oncontextmenu = (e) => {
@@ -2786,7 +3079,6 @@
     if (current === "all") ids.forEach((id) => state.selectedTrackIds.delete(id));
     else ids.forEach((id) => state.selectedTrackIds.add(id));
     updateSelectionUI();
-    renderStage();
   }
 
   function renderFeaturedShelf(units) {
@@ -2821,7 +3113,7 @@
         : (track.duration ? fmtTime(track.duration) : "");
       card.innerHTML = `
         <div class="art-card-img-wrap cover-box${coverProxy ? "" : " is-fallback"}">
-          ${coverProxy ? `<img src="${mediaUrl(coverProxy)}" loading="lazy" alt="" />` : ""}
+          ${coverProxy ? `<img src="${escapeHtml(mediaUrl(coverProxy))}" loading="lazy" alt="" />` : ""}
           <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
           ${isCollection ? `<span class="art-card-badge">${unit.totalCount} 集</span>` : ""}
           <div class="art-card-play" aria-hidden="true">
@@ -2841,7 +3133,7 @@
           playCollection(unit);
           return;
         }
-        const visible = getVisibleTracks();
+        const visible = getVisibleTracksForPlayback();
         const idx = visible.findIndex((t) => t.id === track.id);
         playTrackFromList(visible, idx >= 0 ? idx : 0);
       };
@@ -2901,21 +3193,32 @@
 
   async function renameCollection(unit) {
     if (!unit) return;
-    const next = window.prompt(`重命名合集（将批量写入 ${unit.members.length} 个分 P 的专辑名）`, unit.title || "");
+    const next = await promptAction({
+      title: "重命名合集",
+      message: `将批量写入 ${unit.members.length} 个分 P 的专辑名`,
+      value: unit.title || "",
+      placeholder: "请输入新的合集名称…",
+      confirmText: "保存",
+    });
     if (next == null) return;
     const name = String(next).trim();
     if (!name) return showToast("合集名称不能为空");
     if (name === unit.title) return;
+    let updatedCount = 0;
     try {
-      await Promise.all(unit.members.map((track) => api(`/api/tracks/${track.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ album: name }),
-      })));
-      await loadLibrary();
+      for (const track of unit.members) {
+        await api(`/api/tracks/${track.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ album: name }),
+        });
+        updatedCount += 1;
+      }
       showToast(`已重命名合集：${name}`);
     } catch (err) {
-      showToast(`重命名合集失败：${err.message}`);
+      showToast(updatedCount > 0 ? `已更新 ${updatedCount} 集，部分失败：${err.message}` : `重命名合集失败：${err.message}`);
+    } finally {
+      await loadLibrary();
     }
   }
 
@@ -2928,16 +3231,23 @@
       danger: true,
     });
     if (!ok) return;
+    let deletedCount = 0;
     try {
-      await Promise.all(unit.members.map((track) => api(`/api/tracks/${track.id}`, { method: "DELETE" })));
-      unit.members.forEach((track) => removeTrackFromQueue(track.id));
+      for (const track of unit.members) {
+        await api(`/api/tracks/${track.id}`, { method: "DELETE" });
+        removeTrackFromQueue(track.id);
+        clearSoloTrackProgress(track.id);
+        deletedCount += 1;
+      }
       delete state.collectionProgress[unit.groupKey];
       persistCollectionProgress();
       state.expandedCollections.delete(unit.groupKey);
-      await loadLibrary();
+      state.collapsedCollections.delete(unit.groupKey);
       showToast(`已从曲库删除合集「${unit.title}」`);
     } catch (err) {
-      showToast(`删除合集失败：${err.message}`);
+      showToast(deletedCount > 0 ? `已删除 ${deletedCount} 集，部分失败：${err.message}` : `删除合集失败：${err.message}`);
+    } finally {
+      await loadLibrary();
     }
   }
 
@@ -2953,7 +3263,7 @@
     if (!unit) return;
     const menu = $("ctxMenu");
     const plItems = state.playlists
-      .map((p) => `<button class="ctx-item" type="button" data-colpl="${p.id}">整集加入歌单：${escapeHtml(p.name)}</button>`)
+      .map((p) => `<button class="ctx-item" type="button" data-colpl="${escapeHtml(p.id)}">整集加入歌单：${escapeHtml(p.name)}</button>`)
       .join("");
     const bvid = unit.bvid || "";
     menu.innerHTML = `
@@ -3193,8 +3503,15 @@
       $("tracksSectionLabel").style.display = "none";
     }
 
-    // Borderless Track Rows (never wipe DOM while user is inline-renaming a track)
-    if (state.renamingTrackId) return;
+    // Borderless Track Rows (never wipe DOM while user is actively inline-renaming an in-DOM track)
+    if (state.renamingTrackId) {
+      const escapedRename = window.CSS?.escape
+        ? window.CSS.escape(state.renamingTrackId)
+        : String(state.renamingTrackId).replace(/["\\]/g, "\\$&");
+      const activeInput = $("trackList")?.querySelector(`.track-row[data-tid="${escapedRename}"] .inline-title-input`);
+      if (activeInput) return;
+      state.renamingTrackId = null;
+    }
     const listEl = $("trackList");
     listEl.removeAttribute("aria-busy");
     listEl.innerHTML = "";
@@ -3233,7 +3550,7 @@
         </div>
         <div class="tr-main">
           <div class="tr-thumb-wrap cover-box${t.coverProxy ? "" : " is-fallback"}">
-            ${t.coverProxy ? `<img class="tr-thumb" src="${mediaUrl(t.coverProxy)}" loading="lazy" alt="" />` : ""}
+            ${t.coverProxy ? `<img class="tr-thumb" src="${escapeHtml(mediaUrl(t.coverProxy))}" loading="lazy" alt="" />` : ""}
             <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
           </div>
           <div class="tr-text">
@@ -3243,7 +3560,7 @@
                 <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M13.8 3.6a1.8 1.8 0 0 1 2.6 2.6L7.2 15.4l-3.4.8.8-3.4 9.2-9.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
               </button>
             </div>
-            <div class="tr-artist">${escapeHtml(t.artist)}${t.bvid ? ` · ${t.bvid}${t.page > 1 ? ` P${t.page}` : ""}` : ""}${unit.albumHint ? ` · 合集：${escapeHtml(unit.albumHint)}` : ""}</div>
+            <div class="tr-artist">${escapeHtml(t.artist)}${t.bvid ? ` · ${escapeHtml(t.bvid)}${t.page > 1 ? ` P${t.page}` : ""}` : ""}${unit.albumHint ? ` · 合集：${escapeHtml(unit.albumHint)}` : ""}</div>
           </div>
         </div>
         <div class="tr-badges">
@@ -3290,13 +3607,7 @@
         if (e.target !== row) return;
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           e.preventDefault();
-          const rows = Array.from(listEl.querySelectorAll(".track-row"));
-          const pos = rows.indexOf(row);
-          const next = rows[pos + (e.key === "ArrowDown" ? 1 : -1)];
-          if (next) {
-            next.focus();
-            next.scrollIntoView({ block: "nearest" });
-          }
+          focusAdjacentLibraryRow(row, e.key === "ArrowDown" ? 1 : -1);
           return;
         }
         if (e.key === "F2") {
@@ -3397,7 +3708,7 @@
           ${isCur ? `<span class="eq-bars${state.isPlaying ? "" : " paused"}"><i></i><i></i><i></i></span>` : idx + 1}
         </div>
         <div class="sq-thumb-wrap cover-box${qt.coverProxy ? "" : " is-fallback"}">
-          ${qt.coverProxy ? `<img src="${mediaUrl(qt.coverProxy)}" loading="lazy" alt="" />` : ""}
+          ${qt.coverProxy ? `<img src="${escapeHtml(mediaUrl(qt.coverProxy))}" loading="lazy" alt="" />` : ""}
           <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
         </div>
         <div class="sq-meta">
@@ -3452,14 +3763,18 @@
         trackDragPayload = null;
         clearDropIndicators();
         if (!Number.isInteger(fromIndex) || fromIndex < 0 || fromIndex >= state.queue.length || fromIndex === idx) return;
-        const draggedId = state.queue[fromIndex]?.id;
-        if (!draggedId) return;
-        const nextQueue = reorderItemsByDrop(state.queue, [draggedId], qt.id, after);
-        state.queue = nextQueue;
-        state.originalQueue = nextQueue.slice();
-        state.currentIndex = state.currentTrackId
-          ? nextQueue.findIndex((t) => t && t.id === state.currentTrackId)
-          : state.currentIndex;
+        const reordered = applyQueueDragReorder({
+          originalQueue: state.originalQueue,
+          queue: state.queue,
+          currentIndex: state.currentIndex,
+          mode: state.settings.playMode,
+          fromIndex,
+          targetIndex: idx,
+          placeAfter: after,
+        });
+        state.queue = reordered.queue;
+        state.originalQueue = reordered.originalQueue;
+        state.currentIndex = reordered.currentIndex;
         renderQueueViews();
         showToast("已调整播放队列顺序（播放不中断）");
       };
@@ -3734,7 +4049,7 @@
       const imgSrc = item.cover ? mediaUrl(`/api/img_proxy?url=${encodeURIComponent(item.cover)}`) : "";
       card.innerHTML = `
         <div class="rec-thumb-wrap cover-box${imgSrc ? "" : " is-fallback"}">
-          ${imgSrc ? `<img src="${imgSrc}" loading="lazy" alt="" />` : ""}
+          ${imgSrc ? `<img src="${escapeHtml(imgSrc)}" loading="lazy" alt="" />` : ""}
           <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
           ${item.isPriority ? `<span class="rec-priority-badge">精选 UP</span>` : ""}
           <span class="rec-dur">${fmtTime(item.duration)}</span>
@@ -3804,10 +4119,11 @@
   }
 
   async function searchBilibiliMusic(q, order = state.searchRemoteOrder || "totalrank", page = 1, append = false) {
+    const mySeq = ++searchSeq;
     state.searchQueryRemote = q;
     state.searchRemoteOrder = order;
-    state.searchRemotePage = page;
     if (!append) {
+      state.searchRemotePage = 1;
       state.searchRemoteItems = [];
       state.searchRemoteHasMore = true;
       state.view = "bili_search";
@@ -3822,7 +4138,9 @@
     else renderAll();
     try {
       const data = await api(`/api/search?q=${encodeURIComponent(q)}&page=${page}&order=${encodeURIComponent(order)}`);
+      if (mySeq !== searchSeq) return;
       const incoming = data.items || [];
+      state.searchRemotePage = page;
       if (append) {
         const before = state.searchRemoteItems.length;
         state.searchRemoteItems = mergeDiscoverItems(state.searchRemoteItems, incoming);
@@ -3832,17 +4150,20 @@
         state.searchRemoteHasMore = incoming.length > 0;
       }
     } catch (err) {
+      if (mySeq !== searchSeq) return;
       showToast(err.message);
       if (append) state.searchRemoteHasMore = false;
     } finally {
-      state.recLoading = false;
-      if (state.view === "bili_search") renderStage();
+      if (mySeq === searchSeq) {
+        state.recLoading = false;
+        if (state.view === "bili_search") renderStage();
+      }
     }
   }
 
   async function fetchRecommendations(nextPage = false, append = false) {
+    const mySeq = ++recSeq;
     const targetPage = (nextPage || append) ? state.recPage + 1 : state.recPage;
-    state.recPage = targetPage;
     state.recLoading = true;
     if (state.view === "recommend" && (!state.recItems.length || append)) renderStage();
     try {
@@ -3853,7 +4174,9 @@
         order: state.recUpOrder,
       });
       const data = await api(`/api/recommend?${q.toString()}`);
+      if (mySeq !== recSeq) return;
       const incoming = data.items || [];
+      state.recPage = targetPage;
       if (append) {
         const before = state.recItems.length;
         state.recItems = mergeDiscoverItems(state.recItems, incoming);
@@ -3863,11 +4186,14 @@
         state.recHasMore = incoming.length > 0;
       }
     } catch (err) {
+      if (mySeq !== recSeq) return;
       showToast(err.message);
       if (append) state.recHasMore = false;
     } finally {
-      state.recLoading = false;
-      if (state.view === "recommend") renderStage();
+      if (mySeq === recSeq) {
+        state.recLoading = false;
+        if (state.view === "recommend") renderStage();
+      }
     }
   }
 
@@ -3907,7 +4233,7 @@
   function openPlaylistPickerAt(x, y, onPick, title = "加入歌单…") {
     const menu = $("ctxMenu");
     const options = state.playlists.length
-      ? state.playlists.map((pl) => `<button class="ctx-item" type="button" data-pickpl="${pl.id}">${escapeHtml(pl.name)} <span class="ctx-muted">(${pl.trackIds.length})</span></button>`).join("")
+      ? state.playlists.map((pl) => `<button class="ctx-item" type="button" data-pickpl="${escapeHtml(pl.id)}">${escapeHtml(pl.name)} <span class="ctx-muted">(${pl.trackIds.length})</span></button>`).join("")
       : `<div class="ctx-empty">暂无自建歌单，请先从侧栏新建</div>`;
     menu.innerHTML = `<div class="ctx-label">${escapeHtml(title)}</div>${options}`;
     positionContextMenu(menu, x, y);
@@ -4240,6 +4566,9 @@
   $("openOriginLink").onclick = () => openInUserBrowser($("openOriginLink").dataset.url);
 
   function switchView(view) {
+    state.renamingTrackId = null;
+    state.collapsedCollections.clear();
+    state.collectionShowAll.clear();
     clearSelectionState();
     clearLocalSearch(false);
     state.view = view;
@@ -4257,7 +4586,10 @@
   }
 
   function clearLocalSearch(render = true) {
+    state.renamingTrackId = null;
     state.search = "";
+    state.collapsedCollections.clear();
+    state.collectionShowAll.clear();
     const input = $("quickInput");
     if (input) input.value = "";
     syncQuickInputClearUI();
@@ -4285,13 +4617,23 @@
     const targetView = resolveCurrentSourceView();
     if (state.view !== targetView) {
       switchView(targetView);
-    } else {
-      renderAll();
     }
+    if (isCollectionLibraryView(state.view)) {
+      const groupKey = collectionGroupKey(track);
+      if (groupKey) {
+        const members = state.tracks.filter((t) => collectionGroupKey(t) === groupKey);
+        if (members.length >= COLLECTION_MIN_GROUP_SIZE) {
+          state.expandedCollections.clear();
+          state.collapsedCollections.delete(groupKey);
+          state.expandedCollections.add(groupKey);
+        }
+      }
+    }
+    renderAll();
     const run = () => {
       const escaped = window.CSS?.escape ? window.CSS.escape(track.id) : String(track.id).replace(/["\\]/g, "\\$&");
       const el = document.querySelector(
-        `.track-row[data-tid="${escaped}"], .art-card[data-tid="${escaped}"], .rec-card[data-tid="${escaped}"]`
+        `.track-row[data-tid="${escaped}"], .collection-part-row[data-tid="${escaped}"], .art-card[data-tid="${escaped}"], .rec-card[data-tid="${escaped}"]`
       );
       if (!el) {
         showToast("当前播放曲目不在当前视图中");
@@ -4329,27 +4671,25 @@
     return mediaUrl(`/api/stream/${track.id}?qn=${qn}&hires=${hires}${opts.retry ? "&retry=1" : ""}${opts.cacheBust ? `&t=${opts.cacheBust}` : ""}`);
   }
 
-  function getTrackClipRange(track, rawDuration) {
-    const rawDur = isFinite(rawDuration) && rawDuration > 0
-      ? rawDuration
-      : Number(track?.duration || 0);
-    const start = Math.max(0, Number(track?.trimStart || 0));
-    const rawEnd = Number(track?.trimEnd || 0);
-    const hasValidEnd = rawEnd > start + 1 && (!rawDur || rawEnd <= rawDur + 0.5);
-    const end = hasValidEnd
-      ? (rawDur > 0 ? Math.min(rawEnd, rawDur) : rawEnd)
-      : rawDur;
-    const hasTrim = start > 0 || (hasValidEnd && rawDur > 0 && end < rawDur - 0.5);
-    const isChapterClip = !!(track?.isChapter && hasTrim && end > start + 1);
-    return {
-      rawDur,
-      start: rawDur > 0 ? Math.min(start, Math.max(0, rawDur - 0.5)) : start,
-      end,
-      hasValidEnd,
-      hasTrim,
-      isChapterClip,
-      clipDuration: Math.max(0, end - start),
-    };
+  function clampAudioSeekTarget(targetSec, track = getCurrentTrack()) {
+    const editingTrim = state.sheetOpen && state.sheetTab === "trim";
+    return clampSeekToClipRange(targetSec, track, audio.duration, editingTrim);
+  }
+
+  function recordTrackPlayStart(track, token) {
+    if (!track || track.isPreview || token !== playToken || creditedPlayToken === token) return;
+    creditedPlayToken = token;
+    const libTrack = state.tracks.find((t) => t && t.id === track.id) || track;
+    const nextCount = (Number(libTrack.playCount) || 0) + 1;
+    libTrack.playCount = nextCount;
+    track.playCount = nextCount;
+    state.queue.forEach((q) => { if (q && q.id === track.id) q.playCount = nextCount; });
+    state.originalQueue.forEach((q) => { if (q && q.id === track.id) q.playCount = nextCount; });
+    api(`/api/tracks/${track.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ playCount: nextCount }),
+    }).catch(() => {});
   }
 
   // ===================== Bit-Perfect Playback Engine (W-01 / W-04 / W-05 / W-06) =====================
@@ -4574,6 +4914,7 @@
         if (token !== playToken) return;
         audio.src = buildTrackStreamUrl(track, { qn, hires: hr, retry: true, cacheBust: Date.now() });
         audio.load();
+        audio.playbackRate = state.playbackRate;
         audio.play().catch((err) => {
           if (token !== playToken || err?.name === "AbortError") return;
           handlePlaybackFailure(track, token, err?.message || reason);
@@ -4629,6 +4970,12 @@
     }
     state.currentTrackId = track.id;
     state.lastCollectionProgressSaveAt = 0;
+    if (!state.pendingCollectionSeek && !track.isPreview && !getCurrentCollectionKey() && shouldTrackCollectionProgress(track, "")) {
+      const soloEntry = state.collectionProgress[`track:${track.id}`];
+      if (soloEntry && soloEntry.lastPositionSec > 5 && !isCollectionTailReached(soloEntry.lastPositionSec, soloEntry.lastDurationSec)) {
+        state.pendingCollectionSeek = { trackId: track.id, positionSec: soloEntry.lastPositionSec };
+      }
+    }
     if (track.isPreview && state.mvMode) {
       state.mvMode = false;
       stopMvVideoStream();
@@ -4664,6 +5011,7 @@
       consecutivePlayErrors = 0;
       state.isPlaying = true;
       state.isLoading = false;
+      recordTrackPlayStart(track, myToken);
       const range = getTrackClipRange(track, audio.duration);
       if (range.start > 0 && audio.currentTime < range.start - 0.15) {
         audio.currentTime = range.start;
@@ -4705,8 +5053,23 @@
 
   function togglePlayPause() {
     if (!state.currentTrackId) {
-      const list = getVisibleTracks();
+      const list = getVisibleTracksForPlayback();
       if (list.length) playTrackFromList(list, 0);
+      return;
+    }
+    if (!audio.getAttribute("src") || (audio.paused && audio.readyState === 0 && !state.isLoading)) {
+      const idx = state.currentIndex >= 0 && state.currentIndex < state.queue.length
+        ? state.currentIndex
+        : state.queue.findIndex((t) => t && t.id === state.currentTrackId);
+      if (idx >= 0) {
+        playQueueIndex(idx, { isAutoSkip: false });
+        return;
+      }
+      const list = getVisibleTracksForPlayback();
+      if (list.length) {
+        const listIdx = list.findIndex((t) => t && t.id === state.currentTrackId);
+        playTrackFromList(list, listIdx >= 0 ? listIdx : 0);
+      }
       return;
     }
     if (state.settings.visualizer || (state.settings.volumeNorm && state.settings.volumeNorm !== "off")) {
@@ -4884,11 +5247,13 @@
     state.isLoading = false;
     state.isPlaying = true;
     consecutivePlayErrors = 0;
+    recordTrackPlayStart(getCurrentTrack(), playToken);
     updateMediaSessionState("playing");
     syncPlaybackStateUI();
   });
 
   audio.addEventListener("loadedmetadata", () => {
+    audio.playbackRate = state.playbackRate;
     const track = getCurrentTrack();
     const rawDur = isFinite(audio.duration) ? audio.duration : 0;
     if (track && !track.isPreview && rawDur > 0 && !track.isChapter && (!track.duration || Math.abs(track.duration - rawDur) > 2)) {
@@ -4940,6 +5305,7 @@
       }
       if (trimAdvancingToken !== playToken) {
         trimAdvancingToken = playToken;
+        advanceCollectionProgressForCurrent();
         playNext(false);
         return;
       }
@@ -5065,15 +5431,20 @@
     e.preventDefault();
     e.stopPropagation();
     if (!audio.duration || !isFinite(audio.duration)) return;
+    const track = getCurrentTrack();
+    const editingTrim = state.sheetOpen && state.sheetTab === "trim";
+    const range = getTrackClipRange(track, audio.duration);
+    const minSec = range.hasTrim && !editingTrim ? range.start : 0;
+    const maxSec = range.hasTrim && !editingTrim ? Math.max(minSec, range.end - 0.1) : audio.duration;
     const step = e.shiftKey ? 15 : 5;
     if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-      audio.currentTime = Math.min(audio.duration, (audio.currentTime || 0) + step);
+      audio.currentTime = clampAudioSeekTarget((audio.currentTime || 0) + step, track);
     } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
-      audio.currentTime = Math.max(0, (audio.currentTime || 0) - step);
+      audio.currentTime = clampAudioSeekTarget((audio.currentTime || 0) - step, track);
     } else if (e.key === "Home") {
-      audio.currentTime = 0;
+      audio.currentTime = minSec;
     } else if (e.key === "End") {
-      audio.currentTime = Math.max(0, audio.duration - 1);
+      audio.currentTime = Math.max(minSec, maxSec - 1);
     }
   });
 
@@ -5479,13 +5850,15 @@
       navigator.mediaSession.setActionHandler("previoustrack", () => playPrev());
       navigator.mediaSession.setActionHandler("nexttrack", () => playNext(true));
       navigator.mediaSession.setActionHandler("seekto", (d) => {
-        if (d.seekTime != null && isFinite(d.seekTime)) audio.currentTime = d.seekTime;
+        if (d.seekTime != null && isFinite(d.seekTime)) {
+          audio.currentTime = clampAudioSeekTarget(d.seekTime);
+        }
       });
       navigator.mediaSession.setActionHandler("seekbackward", (d) => {
-        audio.currentTime = Math.max(0, audio.currentTime - (d.seekOffset || 5));
+        audio.currentTime = clampAudioSeekTarget((audio.currentTime || 0) - (d.seekOffset || 5));
       });
       navigator.mediaSession.setActionHandler("seekforward", (d) => {
-        audio.currentTime = Math.min(audio.duration || 99999, audio.currentTime + (d.seekOffset || 5));
+        audio.currentTime = clampAudioSeekTarget((audio.currentTime || 0) + (d.seekOffset || 5));
       });
     } catch (_) {}
   }
@@ -5525,6 +5898,7 @@
   }
 
   async function openFavImportModal() {
+    const mySeq = ++favSeq;
     openModal("favImportModal");
     $("favFolderBar").innerHTML = `<span class="sb-desc">正在读取你的 B 站收藏夹…</span>`;
     $("favItemsList").innerHTML = "";
@@ -5533,6 +5907,7 @@
     $("favLoadMoreBtn").style.display = "none";
     try {
       const res = await api("/api/fav/folders");
+      if (mySeq !== favSeq) return;
       const folders = res.folders || [];
       if (!folders.length) {
         $("favFolderBar").innerHTML = `<span class="sb-desc">当前账号下暂无收藏夹</span>`;
@@ -5552,21 +5927,25 @@
       });
       loadFavFolderItems(folders[0].id, folders[0].title, 1, false);
     } catch (err) {
+      if (mySeq !== favSeq) return;
       $("favFolderBar").innerHTML = `<span class="sb-desc" style="color:#ff697a;">${escapeHtml(err.message)}</span>`;
     }
   }
 
   async function loadFavFolderItems(fid, name, page = 1, append = false) {
+    const mySeq = ++favSeq;
     favCurrentFolderId = fid;
     favCurrentFolderName = name;
-    favCurrentPage = page;
     if (!append) {
+      favCurrentPage = 1;
       favImportItems = [];
       favUncheckedKeys = new Set();
       renderPartListSkeleton($("favItemsList"), 5);
     }
     try {
       const res = await api(`/api/fav/items?media_id=${fid}&page=${page}`);
+      if (mySeq !== favSeq) return;
+      favCurrentPage = page;
       const newItems = res.items || [];
       favImportItems = append ? favImportItems.concat(newItems) : newItems;
       $("favItemsHead").style.display = favImportItems.length ? "flex" : "none";
@@ -5599,6 +5978,7 @@
       });
       $("favSelectAll").checked = allChecked;
     } catch (err) {
+      if (mySeq !== favSeq) return;
       const listEl = $("favItemsList");
       if (listEl) {
         listEl.removeAttribute("aria-busy");
@@ -5733,8 +6113,13 @@
 
     wrap.onclick = (e) => e.stopPropagation();
     wrap.ondblclick = (e) => e.stopPropagation();
+    okBtn.onmousedown = (e) => e.preventDefault();
+    cancelBtn.onmousedown = (e) => e.preventDefault();
     okBtn.onclick = (e) => { e.stopPropagation(); finish(true); };
     cancelBtn.onclick = (e) => { e.stopPropagation(); finish(false); };
+    input.onblur = () => {
+      if (!done) finish(false);
+    };
     input.onkeydown = (e) => {
       e.stopPropagation();
       if (e.key === "Enter") finish(true);
@@ -5947,6 +6332,8 @@
           `;
           listEl.appendChild(row);
         });
+        const enabledCbs = [...listEl.querySelectorAll(".rp-part-cb:not(:disabled)")];
+        $("rpSelectAll").checked = enabledCbs.length > 0 && enabledCbs.every((cb) => cb.checked);
         $("resolvePreview").style.display = "flex";
       } catch (err) {
         st.className = "resolve-status error";
@@ -5991,9 +6378,18 @@
           : `已导入 ${data.added.length} 首曲目`);
         if (data.added.length) {
           if (data.playlist) switchView(data.playlist.id);
-          const list = getVisibleTracksForPlayback();
-          const idx = list.findIndex((t) => t.id === data.added[0].id);
-          playTrackFromList(list, idx >= 0 ? idx : 0);
+          let list = getVisibleTracksForPlayback();
+          let idx = list.findIndex((t) => t.id === data.added[0].id);
+          if (idx < 0) {
+            switchView("all");
+            list = getVisibleTracksForPlayback();
+            idx = list.findIndex((t) => t.id === data.added[0].id);
+          }
+          if (idx >= 0) {
+            playTrackFromList(list, idx);
+          } else {
+            playTrackFromList(data.added, 0);
+          }
         }
       } catch (err) {
         showToast(`导入失败：${err.message}`);
@@ -6017,10 +6413,21 @@
         body: JSON.stringify({ items: items.length ? items : [res.items[0]] }),
       });
       await loadLibrary();
-      showToast(`已添加：${data.added[0].title}`);
-      const list = getVisibleTracks();
-      const idx = list.findIndex((t) => t.id === data.added[0].id);
-      playTrackFromList(list, idx >= 0 ? idx : 0);
+      if (data.added && data.added.length) {
+        showToast(`已添加：${data.added[0].title}`);
+        let list = getVisibleTracksForPlayback();
+        let idx = list.findIndex((t) => t.id === data.added[0].id);
+        if (idx < 0) {
+          switchView("all");
+          list = getVisibleTracksForPlayback();
+          idx = list.findIndex((t) => t.id === data.added[0].id);
+        }
+        if (idx >= 0) {
+          playTrackFromList(list, idx);
+        } else {
+          playTrackFromList(data.added, 0);
+        }
+      }
     } catch (err) {
       showToast(err.message);
     }
@@ -6054,7 +6461,7 @@
 
   function openTrackContextMenu(e, track) {
     const menu = $("ctxMenu");
-    const plItems = state.playlists.map((p) => `<button class="ctx-item" data-addpl="${p.id}">加入歌单：${escapeHtml(p.name)}</button>`).join("");
+    const plItems = state.playlists.map((p) => `<button class="ctx-item" data-addpl="${escapeHtml(p.id)}">加入歌单：${escapeHtml(p.name)}</button>`).join("");
     const inPl = state.view.startsWith("pl_") ? state.view : null;
     menu.innerHTML = `
       <button class="ctx-item" data-cmd="playNext">下一首播放</button>
@@ -6103,7 +6510,7 @@
         openEditTrackModal(track);
       } else if (cmd === "trim") {
         if (state.currentTrackId !== track.id) {
-          const list = getVisibleTracks();
+          const list = getVisibleTracksForPlayback();
           const idx = list.findIndex((x) => x.id === track.id);
           await playTrackFromList(list, idx >= 0 ? idx : 0);
         }
@@ -6144,6 +6551,7 @@
         try {
           await api(`/api/tracks/${track.id}`, { method: "DELETE" });
           removeTrackFromQueue(track.id);
+          clearSoloTrackProgress(track.id);
           await loadLibrary();
           showToast("已删除曲目");
         } catch (err) {
@@ -6291,6 +6699,13 @@
     if (speedPop && speedPop.style.display !== "none") { speedPop.style.display = "none"; closed = true; }
     const sleepPop = $("npSleepPopover");
     if (sleepPop && sleepPop.style.display !== "none") { sleepPop.style.display = "none"; closed = true; }
+    const tidyMenu = $("libraryTidyMenu");
+    if (tidyMenu && tidyMenu.style.display !== "none") {
+      tidyMenu.style.display = "none";
+      const tidyBtn = $("libraryTidyBtn");
+      if (tidyBtn) tidyBtn.setAttribute("aria-expanded", "false");
+      closed = true;
+    }
     return closed;
   }
 
@@ -6364,13 +6779,24 @@
   $("localFileInput").addEventListener("change", (e) => { if (e.target.files.length) uploadLocalFiles(e.target.files); e.target.value = ""; });
 
   let dragCounter = 0;
+  function resetDropOverlay() {
+    dragCounter = 0;
+    const overlay = $("dropOverlay");
+    if (overlay && overlay.style.display !== "none") {
+      overlay.style.display = "none";
+      return true;
+    }
+    return false;
+  }
   window.addEventListener("dragenter", (e) => { if (e.dataTransfer?.types?.includes("Files")) { dragCounter++; $("dropOverlay").style.display = "grid"; } });
   window.addEventListener("dragleave", () => { dragCounter = Math.max(0, dragCounter - 1); if (dragCounter === 0) $("dropOverlay").style.display = "none"; });
   window.addEventListener("dragover", (e) => e.preventDefault());
   window.addEventListener("drop", (e) => {
-    e.preventDefault(); dragCounter = 0; $("dropOverlay").style.display = "none";
+    e.preventDefault(); resetDropOverlay();
     if (e.dataTransfer?.files?.length) uploadLocalFiles(e.dataTransfer.files);
   });
+  window.addEventListener("blur", resetDropOverlay);
+  $("dropOverlay")?.addEventListener("click", resetDropOverlay);
 
   // ===================== Settings Modal (D-01 / D-03 / D-04 / W-03 / G-P1-6) =====================
 
@@ -6519,25 +6945,71 @@
     }
   }
 
+  let authRefreshInFlight = false;
+  function renderLoginProfilePanel(user) {
+    const loginAvatar = $("loginProfileAvatar");
+    const loginWrap = loginAvatar?.closest(".login-avatar-wrap");
+    if (user && user.face) {
+      loginAvatar.classList.remove("img-broken");
+      if (loginWrap) loginWrap.classList.remove("is-fallback");
+      loginAvatar.src = mediaUrl(`/api/img_proxy?url=${encodeURIComponent(user.face)}`);
+    } else if (loginAvatar) {
+      loginAvatar.removeAttribute("src");
+      loginAvatar.classList.add("img-broken");
+      if (loginWrap) loginWrap.classList.add("is-fallback");
+    }
+    if ($("loginProfileName")) $("loginProfileName").textContent = user?.uname || "B 站用户";
+    if ($("loginProfileTag")) {
+      $("loginProfileTag").textContent = user?.vipStatus === 1
+        ? (user.vipLabel || "大会员 · Hi-Res 无损已解锁")
+        : `LV.${user?.level || 0} · 已登录`;
+    }
+  }
+
+  async function refreshAuthStatusInBackground() {
+    if (authRefreshInFlight) return null;
+    if (!state.settings.hasCookie) return null;
+    authRefreshInFlight = true;
+    try {
+      const res = await api("/api/auth/status?refresh=1");
+      const prevHasCookie = !!state.settings.hasCookie;
+      const prevUserJson = JSON.stringify(state.settings.user || null);
+      const nextLoggedIn = !!res?.loggedIn;
+      const nextUser = nextLoggedIn ? (res?.user || null) : null;
+      state.settings.hasCookie = nextLoggedIn;
+      state.settings.user = nextUser;
+      const changed = prevHasCookie !== nextLoggedIn || prevUserJson !== JSON.stringify(nextUser);
+      if (changed) {
+        updateAudioModeUI();
+      }
+      const loginModal = $("loginModal");
+      const isLoginOpen = !!(loginModal && loginModal.style.display && loginModal.style.display !== "none");
+      if (isLoginOpen) {
+        if (!nextLoggedIn && $("loginLoggedPanel")?.style.display !== "none") {
+          $("loginLoggedPanel").style.display = "none";
+          $("loginQrPanel").style.display = "block";
+          switchLoginTab(loginActiveTab || "qr");
+          showToast("B 站登录态已过期，请重新登录");
+        } else if (nextLoggedIn && nextUser && $("loginLoggedPanel")?.style.display !== "none") {
+          renderLoginProfilePanel(nextUser);
+        }
+      }
+      return res;
+    } catch (_) {
+      return null;
+    } finally {
+      authRefreshInFlight = false;
+    }
+  }
+
   function openLoginModal(forceQr = false) {
     openModal("loginModal");
     const user = state.settings.user;
     if (!forceQr && user && state.settings.hasCookie) {
       $("loginLoggedPanel").style.display = "block";
       $("loginQrPanel").style.display = "none";
-      const loginAvatar = $("loginProfileAvatar");
-      const loginWrap = loginAvatar?.closest(".login-avatar-wrap");
-      if (user.face) {
-        loginAvatar.classList.remove("img-broken");
-        if (loginWrap) loginWrap.classList.remove("is-fallback");
-        loginAvatar.src = mediaUrl(`/api/img_proxy?url=${encodeURIComponent(user.face)}`);
-      } else {
-        loginAvatar.removeAttribute("src");
-        loginAvatar.classList.add("img-broken");
-        if (loginWrap) loginWrap.classList.add("is-fallback");
-      }
-      $("loginProfileName").textContent = user.uname || "B 站用户";
-      $("loginProfileTag").textContent = user.vipStatus === 1 ? (user.vipLabel || "大会员 · Hi-Res 无损已解锁") : `LV.${user.level || 0} · 已登录`;
+      renderLoginProfilePanel(user);
+      refreshAuthStatusInBackground();
     } else {
       $("loginLoggedPanel").style.display = "none";
       $("loginQrPanel").style.display = "block";
@@ -6601,8 +7073,20 @@
       if (mySeq !== qrSessionSeq || $("loginModal").style.display === "none" || loginActiveTab !== "qr") {
         return;
       }
-      $("qrBox").innerHTML = res.svg;
+      let svgText = String(res.svg || "").trim();
+      if (svgText.startsWith("<svg") && !/\bxmlns=/.test(svgText)) {
+        svgText = svgText.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg"');
+      }
+      const qrBox = $("qrBox");
+      qrBox.textContent = "";
+      const qrImg = document.createElement("img");
+      qrImg.alt = "B 站扫码登录二维码";
+      qrImg.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgText)}`;
+      qrBox.appendChild(qrImg);
+
       const qrKey = res.qrcodeKey;
+      let consecutiveFailures = 0;
+      const MAX_QR_POLL_FAILURES = 5;
       qrPollTimer = setInterval(async () => {
         if (mySeq !== qrSessionSeq || $("loginModal").style.display === "none") {
           stopQrPoll();
@@ -6613,6 +7097,7 @@
         try {
           const p = await api(`/api/auth/qr/poll?key=${encodeURIComponent(qrKey)}`);
           if (mySeq !== qrSessionSeq) return;
+          consecutiveFailures = 0;
           const st = $("qrStatusText");
           st.textContent = p.message;
           if (p.status === "scanned") {
@@ -6634,6 +7119,16 @@
             }, 600);
           }
         } catch (_) {
+          if (mySeq !== qrSessionSeq) return;
+          consecutiveFailures += 1;
+          const st = $("qrStatusText");
+          st.className = "qr-status-text warn";
+          if (consecutiveFailures >= MAX_QR_POLL_FAILURES) {
+            st.textContent = "扫码状态检查连续失败，请点击「刷新二维码」重试";
+            stopQrPoll();
+          } else {
+            st.textContent = `网络波动，正在重试扫码状态（${consecutiveFailures}/${MAX_QR_POLL_FAILURES}）…`;
+          }
         } finally {
           qrPollInFlight = false;
         }
@@ -6671,7 +7166,10 @@
       fetchRecommendations(false);
     };
   });
-  $("refreshRecommendBtn").onclick = () => fetchRecommendations(true);
+  $("refreshRecommendBtn").onclick = () => {
+    if (state.recLoading) return;
+    fetchRecommendations(true);
+  };
 
   document.querySelectorAll(".seg-btn[data-uporder]").forEach((btn) => {
     btn.onclick = () => {
@@ -6788,12 +7286,33 @@
   }
 
   async function saveSettings(patch) {
+    const prev = {};
+    Object.keys(patch).forEach((key) => {
+      prev[key] = state.settings[key];
+    });
     Object.assign(state.settings, patch);
-    await api("/api/settings", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    }).catch(() => {});
+    try {
+      await api("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      return true;
+    } catch (err) {
+      Object.assign(state.settings, prev);
+      if ("volume" in prev) {
+        audio.volume = state.settings.volume;
+        const slider = $("volumeSlider");
+        if (slider) slider.value = state.settings.volume;
+      }
+      if ("playMode" in prev) updatePlayModeUI();
+      if ("volumeNorm" in prev) syncAudioProcessing(false);
+      if ("vinylMode" in prev || "visualizer" in prev || "preferredQn" in prev || "enableHiRes" in prev) {
+        updateAudioModeUI();
+      }
+      showToast(`保存设置失败：${err?.message || "请重试"}`);
+      return false;
+    }
   }
 
   const debouncedSaveVolume = debounce((v) => {
@@ -6992,19 +7511,25 @@
   $("closeImportModalBtn").onclick = () => closeModal("importModal");
   $("modalResolveBtn").onclick = () => resolveInputUrl();
   $("modalUrlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") resolveInputUrl(); });
-  $("rpSelectAll").addEventListener("change", (e) => document.querySelectorAll(".rp-part-cb").forEach((cb) => (cb.checked = e.target.checked)));
+  $("rpSelectAll").addEventListener("change", (e) => {
+    document.querySelectorAll(".rp-part-cb:not(:disabled)").forEach((cb) => {
+      cb.checked = e.target.checked;
+    });
+  });
   $("rpConfirmImportBtn").onclick = confirmImportResolved;
 
   const debouncedLocalSearchRender = debounce(() => {
-    if (!looksLikeVideoInput(state.search) && state.view !== "bili_search") {
+    if (!looksLikeVideoInput(state.search) && state.view !== "bili_search" && state.view !== "recommend") {
       renderStage();
     }
   }, 150);
 
   $("quickInput").addEventListener("input", (e) => {
+    state.renamingTrackId = null;
     state.search = e.target.value;
-    // 搜索词变化时重置「显示全部」覆盖，避免上一次搜索的展开状态残留。
+    // 搜索词变化时重置「显示全部」与手动折叠覆盖，避免上一次搜索的展开状态残留。
     state.collectionShowAll.clear();
+    state.collapsedCollections.clear();
     syncQuickInputClearUI();
     if (state.selectedTrackIds.size > 0) clearSelectionState();
     debouncedLocalSearchRender();
@@ -7014,6 +7539,7 @@
   syncQuickInputClearUI();
 
   $("librarySortSelect").addEventListener("change", (e) => {
+    state.renamingTrackId = null;
     const value = SORT_ORDER_VALUES.includes(e.target.value) ? e.target.value : "default";
     state.sortOrder = value;
     writeUiPref("biliwave_library_sort", value);
@@ -7457,7 +7983,7 @@
 
   $("heroCleanNamesBtn").onclick = () =>
     withBusy($("heroCleanNamesBtn"), "洗净中…", async () => {
-      const visibleIds = getVisibleTracks().map((t) => t.id);
+      const visibleIds = getVisibleTracksForPlayback().map((t) => t.id);
       if (!visibleIds.length) return;
       try {
         const res = await api("/api/tracks/clean_names", {
@@ -7488,6 +8014,7 @@
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (resetDropOverlay()) { e.preventDefault(); return; }
       const qi = $("quickInput");
       if (document.activeElement === qi && qi.value) {
         e.preventDefault();
@@ -7568,8 +8095,14 @@
       e.preventDefault();
       togglePlayPause();
     }
-    else if (e.code === "ArrowRight" && audio.duration) audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
-    else if (e.code === "ArrowLeft" && audio.duration) audio.currentTime = Math.max(0, audio.currentTime - 5);
+    else if (e.code === "ArrowRight" && audio.duration) {
+      e.preventDefault();
+      audio.currentTime = clampAudioSeekTarget((audio.currentTime || 0) + 5);
+    }
+    else if (e.code === "ArrowLeft" && audio.duration) {
+      e.preventDefault();
+      audio.currentTime = clampAudioSeekTarget((audio.currentTime || 0) - 5);
+    }
     else if (e.code === "ArrowUp") { e.preventDefault(); applyVolume(audio.volume + 0.05); }
     else if (e.code === "ArrowDown") { e.preventDefault(); applyVolume(audio.volume - 0.05); }
     else if (e.key.toLowerCase() === "f") toggleSheet();
@@ -7901,12 +8434,26 @@
       else if (action === "next") playNext(true);
     }).catch(() => {});
 
+    let pendingTrayToastMsg = "";
+    const flushPendingTrayToast = () => {
+      if (!pendingTrayToastMsg || document.visibilityState !== "visible") return;
+      const pending = pendingTrayToastMsg;
+      pendingTrayToastMsg = "";
+      showToast(pending);
+    };
+    document.addEventListener("visibilitychange", flushPendingTrayToast);
+    window.addEventListener("focus", flushPendingTrayToast);
+
     window.__TAURI__.event.listen("biliwave://tray-minimized-first-time", (event) => {
       saveSettings({ trayHintShown: true });
       const msg = typeof event?.payload === "string" && event.payload
         ? event.payload
         : "BiliWave 已最小化到系统托盘继续后台播放，点击右下角托盘图标可恢复主界面。";
-      showToast(msg);
+      if (document.visibilityState === "visible") {
+        showToast(msg);
+      } else {
+        pendingTrayToastMsg = msg;
+      }
     }).catch(() => {});
   }
 
@@ -7948,6 +8495,7 @@
     }
     document.querySelectorAll("[data-collectionfilter]").forEach((btn) => {
       btn.onclick = () => {
+        state.renamingTrackId = null;
         state.collectionOnly = btn.dataset.collectionfilter === "collections";
         renderStage();
       };

@@ -27,7 +27,7 @@ jobs:
       - name: Verify version manifests consistency
         shell: powershell
         run: |
-          .\scripts\check_versions.ps1
+          .\scripts\check_versions.ps1 -SkipNativeSo
 
       - name: Validate PowerShell scripts AST syntax
         shell: powershell
@@ -55,6 +55,20 @@ jobs:
                   throw "JS syntax check failed: $($f.FullName)"
               }
               Write-Host "[OK] JS syntax: $($f.FullName)"
+          }
+
+      - name: Run Web JS unit tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $testFiles = @(Get-ChildItem -Path tests/web -Filter *.mjs -File | Sort-Object Name)
+          if ($testFiles.Count -eq 0) {
+              throw "No Web JS unit test files found under tests/web/*.mjs"
+          }
+          $testPaths = @($testFiles | ForEach-Object { $_.FullName })
+          node --test @testPaths
+          if ($LASTEXITCODE -ne 0) {
+              throw "Web JS unit tests failed with exit code $LASTEXITCODE"
           }
 
       - name: Verify legal files and repo hygiene

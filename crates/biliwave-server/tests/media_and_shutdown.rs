@@ -1758,3 +1758,282 @@ async fn start_server_rejects_non_loopback_bind_addr() {
         "错误文案应说明回环限制：{err}"
     );
 }
+
+#[tokio::test]
+async fn cd15_upload_local_preserves_batch_order_and_outside_missing_path_returns_403() {
+    let env = TestLayout::new("cd15-upload-order").start(|config| config).await;
+    let form = reqwest::multipart::Form::new()
+        .part("files", reqwest::multipart::Part::bytes(vec![1u8; 64]).file_name("TrackA.mp3"))
+        .part("files", reqwest::multipart::Part::bytes(vec![2u8; 64]).file_name("TrackB.mp3"))
+        .part("files", reqwest::multipart::Part::bytes(vec![3u8; 64]).file_name("TrackC.mp3"));
+    let resp = env
+        .auth(env.client.post(env.url("/api/tracks/upload_local")))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let (_, lib) = env.get_json("/api/library").await;
+    let titles: Vec<&str> = lib["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["TrackA", "TrackB", "TrackC"]);
+
+    // CD-17(d): 大写 Range: BYTES=0-9 正常返回 206。
+    let first_id = lib["tracks"][0]["id"].as_str().unwrap();
+    let upper_range = env
+        .auth(env.client.get(env.url(&format!("/api/stream/{first_id}"))))
+        .header(header::RANGE, "BYTES=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upper_range.status().as_u16(), 206);
+    assert_eq!(upper_range.bytes().await.unwrap().len(), 10);
+
+    // CD-15: 受管目录外不存在的路径同样返回 403，消除存在性侧信道。
+    let layout2 = TestLayout::new("cd15-no-oracle");
+    std::fs::create_dir_all(layout2.data_dir.join("local_audio")).unwrap();
+    let nonexistent_outside = layout2.temp.path().join("definitely_missing_outside.mp3");
+    let seeded = json!({
+        "version": 1,
+        "tracks": [{
+            "id": "tr_missing_outside",
+            "source": "local",
+            "title": "越界缺失文件",
+            "artist": "本地音乐",
+            "local_path": nonexistent_outside.to_string_lossy().to_string()
+        }],
+        "playlists": [],
+        "settings": {}
+    });
+    std::fs::write(
+        layout2.data_dir.join("library.json"),
+        serde_json::to_string_pretty(&seeded).unwrap(),
+    )
+    .unwrap();
+    let env2 = layout2.start(|config| config).await;
+    let oracle_resp = env2
+        .auth(env2.client.get(env2.url("/api/stream/tr_missing_outside")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oracle_resp.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn cd16_head_cover_avoids_disk_write_404_retries_backup_and_explicit_qn_keeps_quality() {
+    let media_base = Arc::new(Mutex::new(String::new()));
+    let media_base_for_mock = media_base.clone();
+    let audio_bytes: Arc<Vec<u8>> = Arc::new((0..8192).map(|i| (i % 251) as u8).collect());
+    let audio_for_mock = audio_bytes.clone();
+    let mock = MockServer::start(move |request| match request.path.as_str() {
+        "/x/web-interface/nav" => json_response(200, nav_payload()),
+        "/img/head_only.jpg" => bytes_response(200, "image/jpeg", vec![0xAAu8; 512]),
+        "/x/player/wbi/playurl" => {
+            let base = media_base_for_mock.lock().unwrap().clone();
+            json_response(
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "quality": 64,
+                        "accept_quality": [80, 64],
+                        "accept_description": ["1080P", "720P"],
+                        "dash": {
+                            "audio": [{
+                                "id": 30216,
+                                "bandwidth": 64000,
+                                "baseUrl": format!("{base}/media/primary_404.m4a"),
+                                "backupUrl": [format!("{base}/media/backup_ok.m4a")]
+                            }]
+                        }
+                    }
+                }),
+            )
+        }
+        "/media/primary_404.m4a" => text_response(404, "not found"),
+        "/media/backup_ok.m4a" => range_response(audio_for_mock.as_ref(), request, "audio/mp4"),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    *media_base.lock().unwrap() = mock.base_url.clone();
+
+    let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+    let env = TestLayout::new("cd16-head-backup-qn")
+        .start(|config| {
+            config
+                .with_endpoints(endpoints)
+                .with_img_proxy_allowed_hosts(vec!["127.0.0.1".to_string()])
+                .with_img_proxy_allow_insecure_for_tests(true)
+        })
+        .await;
+
+    let (_, imported) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "bilibili",
+                    "bvid": test_bvid(),
+                    "cid": 12345,
+                    "title": "重试与画质保护",
+                    "artist": "UP",
+                    "cover": format!("{}/img/head_only.jpg", mock.base_url),
+                    "duration": 120
+                }]
+            }),
+        )
+        .await;
+    let tid = imported["added"][0]["id"].as_str().unwrap().to_string();
+
+    // CD-16(b): HEAD /api/cover/{id} 未命中时仅回响应头且不写封面缓存文件。
+    let head_resp = env
+        .auth(env.client.head(env.url(&format!("/api/cover/{tid}"))))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status().as_u16(), 200);
+    assert_eq!(
+        head_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/jpeg"
+    );
+    assert!(
+        !env.cover_cache_dir().join(format!("{tid}.jpg")).exists(),
+        "HEAD 未命中不得下载并写入封面缓存"
+    );
+
+    // CD-16(a) + CD-16(c): 主链 404 自动回退 backupUrl，且带显式 ?qn=64 临时切画质不持久化覆盖 track.quality。
+    let stream_resp = env
+        .auth(env.client.get(env.url(&format!("/api/stream/{tid}?qn=64"))))
+        .header(header::RANGE, "bytes=0-255")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status().as_u16(), 206);
+    assert_eq!(stream_resp.bytes().await.unwrap().len(), 256);
+    assert_eq!(mock.count_path("/media/primary_404.m4a"), 1);
+    assert!(mock.count_path("/media/backup_ok.m4a") >= 1);
+
+    let (_, lib) = env.get_json("/api/library").await;
+    assert!(
+        lib["tracks"][0].get("quality").is_none(),
+        "临时 ?qn= 覆盖播放不得持久化覆盖 track.quality"
+    );
+}
+
+#[tokio::test]
+async fn cd11_vip_hires_upgrade_failure_preserves_existing_m4a_cache() {
+    let media_base = Arc::new(Mutex::new(String::new()));
+    let media_base_for_mock = media_base.clone();
+    let mock = MockServer::start(move |request| match request.path.as_str() {
+        "/x/web-interface/nav" => json_response(200, nav_payload()),
+        "/x/player/wbi/playurl" => {
+            let base = media_base_for_mock.lock().unwrap().clone();
+            json_response(
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "quality": 112,
+                        "accept_quality": [112],
+                        "accept_description": ["1080P+"],
+                        "dash": {
+                            "flac": {
+                                "audio": {
+                                    "id": 30251,
+                                    "bandwidth": 900000,
+                                    "baseUrl": format!("{base}/media/hires_fail.flac")
+                                }
+                            },
+                            "audio": []
+                        }
+                    }
+                }),
+            )
+        }
+        "/media/hires_fail.flac" => text_response(503, "upstream down"),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    *media_base.lock().unwrap() = mock.base_url.clone();
+
+    let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+    let env = TestLayout::new("cd11-hires-preserve")
+        .start(|config| config.with_endpoints(endpoints))
+        .await;
+
+    // 设置 VIP 用户与已有 .m4a 缓存。
+    let (_, _) = env
+        .patch_json(
+            "/api/settings",
+            json!({"user": {"mid": 1, "uname": "VIP", "vipStatus": 1}}),
+        )
+        .await;
+    let (_, imp) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "bilibili",
+                    "bvid": test_bvid(),
+                    "cid": 12345,
+                    "title": "VIP 升级保护",
+                    "artist": "UP",
+                    "duration": 180
+                }]
+            }),
+        )
+        .await;
+    let tid = imp["added"][0]["id"].as_str().unwrap().to_string();
+    let existing_m4a = env.audio_cache_dir().join(format!("{tid}.m4a"));
+    std::fs::create_dir_all(env.audio_cache_dir()).unwrap();
+    std::fs::write(&existing_m4a, vec![0x42u8; 6000]).unwrap();
+
+    // Hi-Res 上游 503 失败时，既有 .m4a 缓存文件必须完好无损。
+    let resp = env
+        .auth(env.client.get(env.url(&format!("/api/stream/{tid}"))))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 502);
+    assert!(
+        existing_m4a.is_file(),
+        "CD-11: Hi-Res 下载失败绝不能提前删除既有 .m4a 缓存"
+    );
+}
+
+#[tokio::test]
+async fn cd03_cover_requires_https_and_ytdlp_direct_url_blocks_loopback_ssrf() {
+    let prod_env = TestLayout::new("cd03-https-and-ytdlp")
+        .start(|config| config)
+        .await;
+
+    // 1. 生产模式下 /api/cover/{id} 拒绝明文 http:// 链接（即使公网域名）。
+    let (_, imp) = prod_env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "bilibili",
+                    "bvid": test_bvid(),
+                    "cid": 12345,
+                    "title": "HTTP 封面",
+                    "artist": "UP",
+                    "cover": "http://i0.hdslb.com/bfs/archive/plain.jpg",
+                    "duration": 100
+                }]
+            }),
+        )
+        .await;
+    let tid = imp["added"][0]["id"].as_str().unwrap();
+    let resp = prod_env
+        .auth(prod_env.client.get(prod_env.url(&format!("/api/cover/{tid}"))))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+}

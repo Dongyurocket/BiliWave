@@ -1,7 +1,9 @@
 package com.biliwave.android.playback
 
+import androidx.media3.common.Player
 import com.biliwave.android.core.BiliWaveCoreException
 import com.biliwave.android.core.BiliWaveCoreGateway
+import com.biliwave.android.core.DiscoverItem
 import com.biliwave.android.core.LocalDemoCoreGateway
 import com.biliwave.android.core.LyricDocument
 import com.biliwave.android.core.LyricLineItem
@@ -9,6 +11,8 @@ import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.ResolvedStream
 import com.biliwave.android.core.TrackItem
+import com.biliwave.android.core.TrackPatch
+import com.biliwave.android.core.toPreviewTrackItem
 import kotlin.random.Random
 import com.biliwave.android.security.AndroidKeystoreCredentialStore
 import com.biliwave.android.security.InMemoryAesGcmCipherBackend
@@ -646,6 +650,249 @@ class PlaybackControllerTest {
             uiCollectJob.cancel()
             timerCollectJob.cancel()
         } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun sleepTimerAfterCurrentTrackPreservesNoticeAndSkipsNextTrackPlayCount() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val baseGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false)
+        val playCountPatchedIds = mutableListOf<String>()
+        val stubGateway = object : BiliWaveCoreGateway by baseGateway {
+            override suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(trackId = trackId, url = "https://upos-sz-mirrorcos.bilivideo.com/$trackId.m4s", qualityLabel = "192K AAC")
+
+            override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument =
+                LyricDocument(trackId = trackId)
+
+            override suspend fun patchTrack(trackId: String, patch: TrackPatch): TrackItem {
+                if (patch.incrementPlayCount) playCountPatchedIds += trackId
+                return TrackItem(id = trackId, title = trackId, playCount = 1L)
+            }
+        }
+
+        val controller = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+        )
+        try {
+            val q = listOf(
+                TrackItem(id = "t1", title = "Track 1", duration = 180L),
+                TrackItem(id = "t2", title = "Track 2", duration = 200L),
+                TrackItem(id = "t3", title = "Track 3", duration = 210L),
+            )
+            controller.playQueue(q, startIndex = 0)
+            advanceUntilIdle()
+
+            // Normal auto-transition increments t2 playCount
+            controller.handleMediaItemTransition("t2", Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+            advanceUntilIdle()
+            assertEquals(listOf("t2"), playCountPatchedIds)
+
+            // Now arm AFTER_CURRENT_TRACK sleep timer and auto-transition to t3
+            controller.setSleepTimer(SleepTimerOption.AFTER_CURRENT_TRACK)
+            controller.handleMediaItemTransition("t3", Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+            advanceUntilIdle()
+
+            // AU-01: Must stay paused, keep sleep-timer notice intact, and NOT increment t3's playCount!
+            assertFalse(controller.state.value.isPlaying)
+            assertEquals(PlaybackController.SLEEP_TIMER_AFTER_TRACK_NOTICE, controller.state.value.statusNotice)
+            assertEquals(SleepTimerOption.OFF, controller.sleepTimerState.value.option)
+            assertEquals(
+                "AU-01: Next track must NOT receive playCount++ when stopped by sleep timer",
+                listOf("t2"),
+                playCountPatchedIds,
+            )
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun shufflePersistedSnapshotPreservesOriginalOrderAndEmitsPlayCountIncrementEvent() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val baseGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false)
+        val stubGateway = object : BiliWaveCoreGateway by baseGateway {
+            override suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(trackId = trackId, url = "https://upos-sz-mirrorcos.bilivideo.com/$trackId.m4s", qualityLabel = "192K AAC")
+
+            override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument =
+                LyricDocument(trackId = trackId)
+
+            override suspend fun patchTrack(trackId: String, patch: TrackPatch): TrackItem =
+                TrackItem(id = trackId, title = "Track $trackId", playCount = if (patch.incrementPlayCount) 7L else 0L)
+        }
+
+        val storage = InMemoryPlaybackStateStorage()
+        val tracks = (1..5).map { idx -> TrackItem(id = "t$idx", title = "Track $idx", duration = 180L) }
+        val emittedPlayCounts = mutableListOf<TrackItem>()
+
+        val session1 = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+            stateStorage = storage,
+        )
+        try {
+            val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+                session1.playCountIncremented.collect { emittedPlayCounts += it }
+            }
+            session1.playQueue(tracks, startIndex = 0, playModeOverride = PlayMode.LIST_LOOP)
+            advanceUntilIdle()
+            session1.handleMediaItemTransition("t2", Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+            advanceUntilIdle()
+
+            // AU-07(a): playCountIncremented emits updated TrackItem for ViewModel in-memory sync
+            assertEquals(1, emittedPlayCounts.size)
+            assertEquals("t2", emittedPlayCounts.single().id)
+            assertEquals(7L, emittedPlayCounts.single().playCount)
+
+            // Switch to SHUFFLE: snapshot persists BOTH shuffled queueIds and canonical originalQueueIds
+            session1.setPlayMode(PlayMode.SHUFFLE, random = Random(42))
+            val snap = storage.latest!!
+            assertEquals(listOf("t1", "t2", "t3", "t4", "t5"), snap.originalQueueIds)
+            assertEquals(PlayMode.SHUFFLE.wireValue, snap.playModeWire)
+            collectJob.cancel()
+        } finally {
+            session1.release()
+        }
+
+        // AU-07(b): Restoring in a fresh session keeps originalItems so leaving SHUFFLE restores canonical order
+        val session2 = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+            stateStorage = storage,
+        )
+        try {
+            assertTrue(session2.restorePersistedQueueIfEmpty(tracks))
+            assertEquals(PlayMode.SHUFFLE, session2.state.value.playMode)
+            assertEquals(listOf("t1", "t2", "t3", "t4", "t5"), session2.state.value.queue.originalItems.map { it.id })
+
+            session2.setPlayMode(PlayMode.LIST_LOOP)
+            assertEquals(
+                "Leaving SHUFFLE after restore must recover original canonical order",
+                listOf("t1", "t2", "t3", "t4", "t5"),
+                session2.state.value.queue.items.map { it.id },
+            )
+        } finally {
+            session2.release()
+        }
+    }
+
+    @Test
+    fun adjustLyricOffsetRoundsWithoutFloatingPointTruncationAndLiveTrimSyncsProgress() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val baseGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false)
+        val stubGateway = object : BiliWaveCoreGateway by baseGateway {
+            override suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(trackId = trackId, url = "https://upos-sz-mirrorcos.bilivideo.com/$trackId.m4s", qualityLabel = "192K AAC")
+
+            override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument =
+                LyricDocument(trackId = trackId)
+        }
+
+        val controller = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+        )
+        try {
+            val track = TrackItem(id = "t_trim", title = "Trim Song", duration = 200L)
+            controller.playQueue(listOf(track), startIndex = 0)
+            advanceUntilIdle()
+
+            // AU-22: 0.1 + 0.1 + 0.1 must round cleanly to 0.3 (not truncate to 0.1 or 0.2)
+            controller.adjustLyricOffset(0.1)
+            assertEquals(0.1, controller.state.value.lyricOffsetSec, 0.0001)
+            controller.adjustLyricOffset(0.1)
+            assertEquals(0.2, controller.state.value.lyricOffsetSec, 0.0001)
+            controller.adjustLyricOffset(0.1)
+            assertEquals(0.3, controller.state.value.lyricOffsetSec, 0.0001)
+            controller.adjustLyricOffset(-0.3)
+            assertEquals(0.0, controller.state.value.lyricOffsetSec, 0.0001)
+
+            // AU-04: Updating trimStart/trimEnd live-clamps progressState immediately
+            controller.publishProgressForTest(positionMs = 5_000L, durationMs = 200_000L)
+            controller.onTrackUpdated(track.copy(trimStart = 15.0, trimEnd = 120.0))
+            assertEquals(15_000L, controller.progressState.value.trimStartMs)
+            assertEquals(120_000L, controller.progressState.value.durationMs)
+            assertEquals(15_000L, controller.progressState.value.currentPositionMs)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun promotedPreviewRecoveryRefreshesBothCanonicalAndLegacyPreviewStreamRegistryKeys() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val baseGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false)
+        val stubGateway = object : BiliWaveCoreGateway by baseGateway {
+            override suspend fun resolvePreviewAudioStream(bvid: String, cid: Long, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(trackId = "preview_${bvid}_$cid", url = "https://cdn.bilivideo.com/preview.m4s", qualityLabel = "192K")
+
+            override suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(
+                    trackId = trackId,
+                    url = "https://cdn.bilivideo.com/fresh_$trackId.m4s",
+                    backupUrls = listOf("https://backup.bilivideo.com/fresh_$trackId.m4s"),
+                    qualityLabel = "Hi-Res FLAC",
+                    expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 2400L,
+                )
+
+            override suspend fun getPreviewLyrics(bvid: String, cid: Long, title: String, artist: String): LyricDocument =
+                LyricDocument(trackId = "preview_${bvid}_$cid")
+
+            override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument =
+                LyricDocument(trackId = trackId)
+        }
+
+        StreamResolutionRegistry.clear()
+        val controller = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+        )
+        try {
+            val preview = DiscoverItem(bvid = "BV1PROMO", cid = 55L, title = "Promo", artist = "UP").toPreviewTrackItem()
+            controller.playQueue(listOf(preview), startIndex = 0)
+            advanceUntilIdle()
+
+            val canonical = TrackItem(id = "tr_promo_real", bvid = "BV1PROMO", cid = 55L, title = "Promo", artist = "UP", duration = 200L)
+            controller.promotePreviewTrack(preview.id, canonical)
+
+            // AU-05: Trigger HTTP 403 recovery on promoted track -> refreshes BOTH canonical & legacy preview registry keys
+            controller.triggerStreamRecoveryForTest(canonical.id, httpStatusCode = 403, resumeAbsolutePosMs = 30_000L)
+            advanceUntilIdle()
+
+            assertEquals("https://cdn.bilivideo.com/fresh_tr_promo_real.m4s", StreamResolutionRegistry.getValid(canonical.id)?.url)
+            assertEquals("https://cdn.bilivideo.com/fresh_tr_promo_real.m4s", StreamResolutionRegistry.getValid(preview.id)?.url)
+            assertEquals(listOf("https://backup.bilivideo.com/fresh_tr_promo_real.m4s"), StreamResolutionRegistry.getBackupUrls(canonical.id))
+        } finally {
+            StreamResolutionRegistry.clear()
             controller.release()
         }
     }

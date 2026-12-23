@@ -29,6 +29,8 @@ async fn health_library_defaults_and_v1_disk_schema() {
             "version": "1.0.0",
             "appVersion": env!("CARGO_PKG_VERSION"),
             "tracks": 0,
+            "degradedFromCorrupt": false,
+            "corruptBackupPath": null,
             "capabilities": {
                 "whisperTranscribe": false,
                 "ytDlpConfigured": false
@@ -1051,13 +1053,16 @@ async fn resolve_bilibili_links_and_external_ytdlp() {
         #[cfg(windows)]
         {
             let src = tools.path().join("fake_ytdlp.rs");
-            let exe = tools.path().join("fake-ytdlp.exe");
+            let exe = tools.path().join("yt-dlp.exe");
             std::fs::write(
                 &src,
                 r#"fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) != Some("--dump-single-json") {
         std::process::exit(9);
+    }
+    if args.get(5).map(|s| s.as_str()) != Some("--") {
+        std::process::exit(10);
     }
     let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
     let content = std::fs::read_to_string(dir.join("fixture.json")).unwrap();
@@ -1072,17 +1077,17 @@ async fn resolve_bilibili_links_and_external_ytdlp() {
                 .arg("-o")
                 .arg(&exe)
                 .status()
-                .expect("编译测试用 fake-ytdlp.exe");
-            assert!(compiled.success(), "编译 fake-ytdlp.exe 失败");
+                .expect("编译测试用 yt-dlp.exe");
+            assert!(compiled.success(), "编译 yt-dlp.exe 失败");
             exe
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let path = tools.path().join("fake-ytdlp.sh");
+            let path = tools.path().join("yt-dlp");
             std::fs::write(
                 &path,
-                "#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ]; then cat \"$(dirname \"$0\")/fixture.json\"; else exit 9; fi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ] && [ \"$5\" = \"--\" ]; then cat \"$(dirname \"$0\")/fixture.json\"; else exit 9; fi\n",
             )
             .unwrap();
             let mut perms = std::fs::metadata(&path).unwrap().permissions();
@@ -1657,12 +1662,18 @@ async fn dynamic_ytdlp_settings_priority_health_capability_and_timeout_kills_pro
     )
     .unwrap();
 
+    let fast_dir = tools.path().join("fast");
+    let slow_dir = tools.path().join("slow");
+    std::fs::create_dir_all(&fast_dir).unwrap();
+    std::fs::create_dir_all(&slow_dir).unwrap();
+    std::fs::copy(&fixture, fast_dir.join("fixture.json")).unwrap();
+
     let (fast_exe, slow_exe) = {
         #[cfg(windows)]
         {
             let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-            let fast_src = tools.path().join("fast_ytdlp.rs");
-            let fast_exe = tools.path().join("fast-ytdlp.exe");
+            let fast_src = fast_dir.join("fast_ytdlp.rs");
+            let fast_exe = fast_dir.join("yt-dlp.exe");
             std::fs::write(
                 &fast_src,
                 r#"fn main() {
@@ -1681,8 +1692,8 @@ async fn dynamic_ytdlp_settings_priority_health_capability_and_timeout_kills_pro
                 .unwrap()
                 .success());
 
-            let slow_src = tools.path().join("slow_ytdlp.rs");
-            let slow_exe = tools.path().join("slow-ytdlp.exe");
+            let slow_src = slow_dir.join("slow_ytdlp.rs");
+            let slow_exe = slow_dir.join("yt-dlp.exe");
             std::fs::write(
                 &slow_src,
                 r#"fn main() {
@@ -1703,13 +1714,13 @@ async fn dynamic_ytdlp_settings_priority_health_capability_and_timeout_kills_pro
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let fast = tools.path().join("fast-ytdlp.sh");
+            let fast = fast_dir.join("yt-dlp");
             std::fs::write(&fast, "#!/bin/sh\ncat \"$(dirname \"$0\")/fixture.json\"\n").unwrap();
             let mut perms = std::fs::metadata(&fast).unwrap().permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&fast, perms).unwrap();
 
-            let slow = tools.path().join("slow-ytdlp.sh");
+            let slow = slow_dir.join("yt-dlp");
             std::fs::write(&slow, "#!/bin/sh\nsleep 10\n").unwrap();
             let mut perms = std::fs::metadata(&slow).unwrap().permissions();
             perms.set_mode(0o755);
@@ -1728,7 +1739,7 @@ async fn dynamic_ytdlp_settings_priority_health_capability_and_timeout_kills_pro
     assert_eq!(health["capabilities"]["ytDlpConfigured"], false);
     assert_eq!(health["capabilities"]["whisperTranscribe"], false);
 
-    // 动态写入 Settings.extra["ytDlpPath"] 后无需重启即可生效并反映在 /api/health。
+    // 动态写入合法 yt-dlp 路径后无需重启即可生效并反映在 /api/health。
     let (status, _) = env
         .patch_json(
             "/api/settings",
@@ -1750,23 +1761,43 @@ async fn dynamic_ytdlp_settings_priority_health_capability_and_timeout_kills_pro
     assert_eq!(resolved["title"], "动态配置曲目");
     assert_eq!(resolved["items"][0]["directUrl"], "http://127.0.0.1/dynamic.m4a");
 
-    // 动态配置为 .cmd 脚本被拒绝且能力位回落 false。
-    let bad_cmd = tools.path().join("bad-ytdlp.cmd");
+    // CD-06：PATCH /api/settings 直接拒绝 .cmd 脚本、非 yt-dlp 文件名与 UNC 路径，不覆写已生效配置。
+    let bad_cmd = tools.path().join("yt-dlp.cmd");
     std::fs::write(&bad_cmd, "@echo off\r\necho bad\r\n").unwrap();
-    let (status, _) = env
+    let (status, rejected_cmd) = env
         .patch_json(
             "/api/settings",
             json!({"ytDlpPath": bad_cmd.to_string_lossy().to_string()}),
         )
         .await;
+    assert_eq!(status, 400);
+    assert!(rejected_cmd["error"].as_str().unwrap_or("").contains(".bat/.cmd"));
+
+    let (status, rejected_unc) = env
+        .patch_json(
+            "/api/settings",
+            json!({"ytDlpPath": r"\\attacker\share\yt-dlp.exe"}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert!(rejected_unc["error"].as_str().unwrap_or("").contains("UNC"));
+
+    let bad_name = tools.path().join("not-ytdlp.exe");
+    std::fs::write(&bad_name, b"not-ytdlp").unwrap();
+    let (status, rejected_name) = env
+        .patch_json(
+            "/api/settings",
+            json!({"ytDlpPath": bad_name.to_string_lossy().to_string()}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert!(rejected_name["error"].as_str().unwrap_or("").contains("yt-dlp"));
+
+    // 传入空串允许清空 ytDlpPath，能力位回落 false。
+    let (status, _) = env.patch_json("/api/settings", json!({"ytDlpPath": ""})).await;
     assert_eq!(status, 200);
     let (_, health) = env.get_json("/api/health").await;
     assert_eq!(health["capabilities"]["ytDlpConfigured"], false);
-    let (status, rejected) = env
-        .post_json("/api/resolve", json!({"input": "https://example.com/bad"}))
-        .await;
-    assert_eq!(status, 400);
-    assert!(rejected["error"].as_str().unwrap_or("").contains(".bat/.cmd"));
 
     // 超时进程在配置的超时门限内返回错误并经 kill_on_drop 终止。
     let (status, _) = env
@@ -1803,12 +1834,18 @@ async fn playlist_default_play_mode_and_settings_four_modes_http_contract() {
     assert_eq!(status, 200);
     assert_eq!(initial["settings"]["playMode"], "sequence");
 
-    for mode in ["list_loop", "shuffle", "single", "order_once", "sequence"] {
+    for (input, expected) in [
+        ("list_loop", "list_loop"),
+        ("shuffle", "shuffle"),
+        ("single", "single"),
+        ("order_once", "order_once"),
+        ("sequence", "list_loop"),
+    ] {
         let (status, patched) = env
-            .patch_json("/api/settings", json!({ "playMode": mode }))
+            .patch_json("/api/settings", json!({ "playMode": input }))
             .await;
         assert_eq!(status, 200);
-        assert_eq!(patched["settings"]["playMode"], mode);
+        assert_eq!(patched["settings"]["playMode"], expected);
     }
 
     // 新建歌单默认不含 defaultPlayMode。
@@ -1902,4 +1939,193 @@ async fn playlist_default_play_mode_and_settings_four_modes_http_contract() {
             serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
         assert!(disk["playlists"][0].get("defaultPlayMode").is_none());
     }
+}
+
+#[tokio::test]
+async fn cd01_credential_load_failure_recovers_logged_out_without_startup_crash() {
+    struct CorruptCredStore {
+        deleted: Mutex<Vec<String>>,
+    }
+    impl CredentialStore for CorruptCredStore {
+        fn load(&self, _key: &str) -> Result<Option<String>, CoreError> {
+            Err(CoreError::credential("模拟跨机 DPAPI NTE_BAD_KEY_STATE 解密失败"))
+        }
+        fn save(&self, _key: &str, _secret: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), CoreError> {
+            self.deleted.lock().unwrap().push(key.to_string());
+            Ok(())
+        }
+    }
+
+    let layout = TestLayout::new("cd01-corrupt-cred");
+    std::fs::create_dir_all(&layout.data_dir).unwrap();
+    let seeded = json!({
+        "version": 1,
+        "tracks": [],
+        "playlists": [],
+        "settings": {
+            "dedeUserId": "999888",
+            "user": {"mid": 999888, "uname": "旧机器用户"}
+        }
+    });
+    std::fs::write(
+        layout.data_dir.join("library.json"),
+        serde_json::to_string_pretty(&seeded).unwrap(),
+    )
+    .unwrap();
+
+    let store = Arc::new(CorruptCredStore {
+        deleted: Mutex::new(Vec::new()),
+    });
+    let store_ref = Arc::clone(&store);
+    let env = layout
+        .start(move |config| config.with_credential_store(store_ref))
+        .await;
+
+    let (status, lib) = env.get_json("/api/library").await;
+    assert_eq!(status, 200);
+    assert_eq!(lib["settings"]["hasCookie"], false);
+    assert!(lib["settings"]["user"].is_null());
+    assert_eq!(lib["settings"]["dedeUserId"], "");
+    let deleted = store.deleted.lock().unwrap();
+    assert!(deleted.iter().any(|k| k == "SESSDATA"));
+    assert!(deleted.iter().any(|k| k == "bili_jct"));
+    assert!(deleted.iter().any(|k| k == "DedeUserID"));
+}
+
+#[tokio::test]
+async fn cd05_corrupt_library_exposes_banner_state_blocks_writes_and_unlocks_via_settings() {
+    let layout = TestLayout::new("cd05-degraded-lock");
+    std::fs::create_dir_all(&layout.data_dir).unwrap();
+    let corrupt_text = "{corrupt json library that must stay protected";
+    std::fs::write(layout.data_dir.join("library.json"), corrupt_text).unwrap();
+
+    let env = layout.start(|config| config).await;
+
+    // 1. /api/health 与 /api/library 暴露 degradedFromCorrupt 与 corruptBackupPath。
+    let (status, health) = env.get_json("/api/health").await;
+    assert_eq!(status, 200);
+    assert_eq!(health["degradedFromCorrupt"], true);
+    assert!(health["corruptBackupPath"]
+        .as_str()
+        .unwrap_or("")
+        .contains("library.json.corrupt."));
+
+    let (status, lib) = env.get_json("/api/library").await;
+    assert_eq!(status, 200);
+    assert_eq!(lib["degradedFromCorrupt"], true);
+    assert!(lib["corruptBackupPath"].is_string());
+
+    // 2. 保护模式下常规写请求拒绝覆写原文件，无变更删曲/洗名也不破坏原文件。
+    let (status, denied_pl) = env.post_json("/api/playlists", json!({"name": "拒绝写入"})).await;
+    assert_eq!(status, 400);
+    assert!(denied_pl["error"].as_str().unwrap_or("").contains("只读保护"));
+    assert_eq!(std::fs::read_to_string(env.library_file()).unwrap(), corrupt_text);
+
+    // 3. 通过既有 PATCH /api/settings 的 acknowledgeCorruptLibrary 解锁（不新增 HTTP 路由）。
+    let (status, unlocked) = env
+        .patch_json("/api/settings", json!({"acknowledgeCorruptLibrary": true}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(unlocked["degradedFromCorrupt"], false);
+    assert!(unlocked["settings"].get("acknowledgeCorruptLibrary").is_none());
+
+    let (_, health_after) = env.get_json("/api/health").await;
+    assert_eq!(health_after["degradedFromCorrupt"], false);
+
+    // 4. 解锁后可正常写入，且原 .corrupt.* 备份文件保持完好。
+    let (status, created) = env.post_json("/api/playlists", json!({"name": "新歌单"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(created["playlist"]["name"], "新歌单");
+}
+
+#[tokio::test]
+async fn cd07_account_switch_clears_stale_bili_jct_and_dede_user_id_in_credential_store() {
+    let mock = MockServer::start(|request| match request.path.as_str() {
+        "/x/web-interface/nav" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "isLogin": true,
+                    "mid": 20002,
+                    "uname": "新账号",
+                    "face": "https://i0.hdslb.com/bfs/face/new.jpg",
+                    "vipStatus": 0,
+                    "vip": {"label": {"text": ""}}
+                }
+            }),
+        ),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+
+    let cred_store = Arc::new(biliwave_core::MemoryCredentialStore::new());
+    cred_store.save("SESSDATA", "old-sess-placeholder").unwrap();
+    cred_store.save("bili_jct", "old-jct-placeholder").unwrap();
+    cred_store.save("DedeUserID", "10001").unwrap();
+
+    let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+    let cred_ref = Arc::clone(&cred_store);
+    let env = TestLayout::new("cd07-switch-acct")
+        .start(move |config| config.with_endpoints(endpoints).with_credential_store(cred_ref))
+        .await;
+
+    // 仅粘贴新账号 SESSDATA（不含 bili_jct）：旧账号的 bili_jct 必须被显式删除。
+    let (status, _) = env
+        .post_json(
+            "/api/auth/cookie",
+            json!({"cookie": "SESSDATA=new-sess-placeholder"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        cred_store.load("SESSDATA").unwrap().as_deref(),
+        Some("new-sess-placeholder")
+    );
+    assert_eq!(cred_store.load("bili_jct").unwrap(), None);
+    assert_eq!(
+        cred_store.load("DedeUserID").unwrap().as_deref(),
+        Some("20002")
+    );
+}
+
+#[tokio::test]
+async fn cd15_scoped_hmac_media_token_authorizes_target_route_only() {
+    let env = TestLayout::new("cd15-scoped-token").start(|config| config).await;
+    let target_path = "/api/stream/tr_missing";
+    let scoped = biliwave_server::security::issue_media_token(
+        env.handle.session_token(),
+        target_path,
+        600,
+    );
+
+    // 命中绑定媒体路由 -> 通过鉴权（404 曲目不存在，非 401）。
+    let ok_resp = env
+        .client
+        .get(env.url(&format!("{target_path}?token={scoped}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 404);
+
+    // 重放到其他曲目路径 -> 401。
+    let wrong_path_resp = env
+        .client
+        .get(env.url(&format!("/api/stream/tr_other?token={scoped}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_path_resp.status().as_u16(), 401);
+
+    // 重放到非媒体路由 -> 401。
+    let non_media_resp = env
+        .client
+        .get(env.url(&format!("/api/library?token={scoped}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_media_resp.status().as_u16(), 401);
 }

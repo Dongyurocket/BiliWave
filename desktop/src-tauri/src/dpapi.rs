@@ -9,13 +9,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use biliwave_core::{CoreError, CredentialStore};
+use biliwave_core::{write_file_atomic, CoreError, CredentialStore};
 use serde::{Deserialize, Serialize};
 
 /// Prefix applied to DPAPI-encrypted UTF-8 strings persisted on disk.
@@ -110,6 +111,7 @@ struct DpapiStoreDocument {
 pub struct DpapiCredentialStore {
     path: PathBuf,
     entries: Mutex<BTreeMap<String, String>>,
+    corrupt_backed_up: AtomicBool,
 }
 
 impl fmt::Debug for DpapiCredentialStore {
@@ -122,10 +124,49 @@ impl fmt::Debug for DpapiCredentialStore {
     }
 }
 
+/// Non-destructively backs up a corrupt or undecryptable `credentials.dpapi.json`
+/// to `credentials.dpapi.json.corrupt.<timestamp_ms>` in the same directory (`CD-01`).
+fn backup_corrupt_credentials_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(CREDENTIALS_FILE_NAME);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let parent = path.parent();
+    for attempt in 0u32..16 {
+        let backup_name = if attempt == 0 {
+            format!("{file_name}.corrupt.{ts_ms}")
+        } else {
+            format!("{file_name}.corrupt.{ts_ms}.{attempt}")
+        };
+        let candidate = match parent {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(backup_name),
+            _ => PathBuf::from(backup_name),
+        };
+        if !candidate.exists() {
+            if fs::copy(path, &candidate).is_ok() {
+                return Some(candidate);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 impl DpapiCredentialStore {
     /// Opens or initializes a DPAPI credential store at `path`.
+    ///
+    /// If the backing JSON is corrupted, preserves a `.corrupt.<ts>` backup and
+    /// initializes cleanly with empty entries so desktop startup never crashes (`CD-01`).
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, CoreError> {
         let path = path.into();
+        let mut backed_up = false;
         let entries = match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<DpapiStoreDocument>(&text) {
                 Ok(doc) => doc
@@ -133,7 +174,11 @@ impl DpapiCredentialStore {
                     .into_iter()
                     .filter(|(_, value)| is_protected_string(value))
                     .collect(),
-                Err(_) => BTreeMap::new(),
+                Err(_) => {
+                    let _ = backup_corrupt_credentials_file(&path);
+                    backed_up = true;
+                    BTreeMap::new()
+                }
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(err) => return Err(CoreError::io(&path, err)),
@@ -142,6 +187,7 @@ impl DpapiCredentialStore {
         Ok(Self {
             path,
             entries: Mutex::new(entries),
+            corrupt_backed_up: AtomicBool::new(backed_up),
         })
     }
 
@@ -156,39 +202,13 @@ impl DpapiCredentialStore {
     }
 
     fn persist_atomic(&self, entries: &BTreeMap<String, String>) -> Result<(), CoreError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|err| CoreError::io(parent, err))?;
-        }
         let doc = DpapiStoreDocument {
             version: 1,
             entries: entries.clone(),
         };
         let payload = serde_json::to_vec_pretty(&doc)
             .map_err(|err| CoreError::credential(format!("序列化凭据文件失败：{err}")))?;
-
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(CREDENTIALS_FILE_NAME);
-        let tmp_path = self
-            .path
-            .with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-
-        {
-            let mut file =
-                fs::File::create(&tmp_path).map_err(|err| CoreError::io(&tmp_path, err))?;
-            file.write_all(&payload)
-                .map_err(|err| CoreError::io(&tmp_path, err))?;
-            file.sync_all()
-                .map_err(|err| CoreError::io(&tmp_path, err))?;
-        }
-
-        fs::rename(&tmp_path, &self.path).map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
-            CoreError::io(&self.path, err)
-        })?;
-        Ok(())
+        write_file_atomic(&self.path, &payload)
     }
 }
 
@@ -211,11 +231,26 @@ impl CredentialStore for DpapiCredentialStore {
         };
 
         match encoded {
-            Some(envelope) => {
-                let plaintext = unprotect_string(&envelope)
-                    .map_err(|err| CoreError::credential(format!("DPAPI 解密失败：{err}")))?;
-                Ok(Some(plaintext))
-            }
+            Some(envelope) => match unprotect_string(&envelope) {
+                Ok(plaintext) => Ok(Some(plaintext)),
+                Err(err) => {
+                    // CD-01：跨机/换用户或凭据损坏解密失败时，先备份原文件为 `.corrupt.<ts>`
+                    // 再从凭据表中清除不可读条目，并返回 Credential 错误交由上层优雅回退未登录态。
+                    if !self.corrupt_backed_up.swap(true, Ordering::AcqRel) {
+                        let _ = backup_corrupt_credentials_file(&self.path);
+                    }
+                    if let Ok(mut guard) = self.entries.lock() {
+                        if guard.contains_key(key) {
+                            let mut staged = guard.clone();
+                            staged.remove(key);
+                            if self.persist_atomic(&staged).is_ok() {
+                                *guard = staged;
+                            }
+                        }
+                    }
+                    Err(CoreError::credential(format!("DPAPI 解密失败：{err}")))
+                }
+            },
             None => Ok(None),
         }
     }
@@ -229,8 +264,12 @@ impl CredentialStore for DpapiCredentialStore {
             .entries
             .lock()
             .map_err(|_| CoreError::credential("DPAPI 凭据存储锁不可用"))?;
-        guard.insert(key.to_string(), encoded);
-        self.persist_atomic(&guard)
+        // CD-09：先在克隆副本暂存并经 write_file_atomic 落盘，仅在成功后提交内存态。
+        let mut staged = guard.clone();
+        staged.insert(key.to_string(), encoded);
+        self.persist_atomic(&staged)?;
+        *guard = staged;
+        Ok(())
     }
 
     fn delete(&self, key: &str) -> Result<(), CoreError> {
@@ -239,9 +278,14 @@ impl CredentialStore for DpapiCredentialStore {
             .entries
             .lock()
             .map_err(|_| CoreError::credential("DPAPI 凭据存储锁不可用"))?;
-        if guard.remove(key).is_some() {
-            self.persist_atomic(&guard)?;
+        if !guard.contains_key(key) {
+            return Ok(());
         }
+        // CD-09：先在克隆副本暂存并经 write_file_atomic 落盘，仅在成功后提交内存态。
+        let mut staged = guard.clone();
+        staged.remove(key);
+        self.persist_atomic(&staged)?;
+        *guard = staged;
         Ok(())
     }
 }
@@ -598,6 +642,58 @@ mod tests {
         assert_eq!(
             reloaded_after_delete.load("bili_jct").unwrap().as_deref(),
             Some(fake_jct)
+        );
+    }
+
+    #[test]
+    fn cd01_undecryptable_envelope_backs_up_corrupt_file_and_clears_key() {
+        let tmp = TestTempDir::new("corrupt-dpapi");
+        let cred_path = tmp.0.join(CREDENTIALS_FILE_NAME);
+        let corrupt_payload = r#"{
+  "version": 1,
+  "entries": {
+    "SESSDATA": "dpapi:v1:dGFtcGVyZWQtY2lwaGVydGV4dC1ieXRlcw=="
+  }
+}"#;
+        fs::write(&cred_path, corrupt_payload).expect("write corrupt envelope");
+
+        let store = DpapiCredentialStore::open(&cred_path).expect("open store");
+        let err = store.load("SESSDATA").expect_err("tampered DPAPI must fail");
+        assert!(matches!(err, CoreError::Credential(_)));
+
+        // Backup credentials.dpapi.json.corrupt.* must exist with original payload.
+        let backup_found = fs::read_dir(&tmp.0)
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("credentials.dpapi.json.corrupt.")
+            });
+        assert!(backup_found, "CD-01: 不可解密凭据必须备份为 .corrupt.<ts>");
+
+        // Unreadable key was cleared so subsequent load returns Ok(None).
+        assert_eq!(store.load("SESSDATA").unwrap(), None);
+    }
+
+    #[test]
+    fn cd09_failed_persist_does_not_mutate_in_memory_entries() {
+        let tmp = TestTempDir::new("transactional-dpapi");
+        // Point store backing path at an existing directory so write_file_atomic fails on rename.
+        let dir_as_file = tmp.0.join("dir_blocking_save");
+        fs::create_dir_all(&dir_as_file).unwrap();
+
+        let store = DpapiCredentialStore {
+            path: dir_as_file,
+            entries: Mutex::new(BTreeMap::new()),
+            corrupt_backed_up: AtomicBool::new(false),
+        };
+        assert!(store.save("SESSDATA", "placeholder-fail-save").is_err());
+        assert_eq!(
+            store.load("SESSDATA").unwrap(),
+            None,
+            "CD-09: 落盘失败时内存凭据表不得被脏改"
         );
     }
 }

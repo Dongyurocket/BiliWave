@@ -120,20 +120,37 @@ class BiliWavePlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
-    private class QueueAwareForwardingPlayer(
+    internal class QueueAwareForwardingPlayer(
         player: Player,
     ) : ForwardingPlayer(player) {
+
+        private fun canSkipToNextItem(): Boolean {
+            if (mediaItemCount <= 0) return false
+            return if (repeatMode == Player.REPEAT_MODE_OFF) {
+                hasNextMediaItem()
+            } else {
+                mediaItemCount > 1
+            }
+        }
 
         override fun getAvailableCommands(): Player.Commands {
             val base = super.getAvailableCommands()
             if (mediaItemCount <= 0) return base
             val builder = base.buildUpon()
                 .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-            if (mediaItemCount > 1) {
+            if (repeatMode != Player.REPEAT_MODE_OFF || hasPreviousMediaItem()) {
+                builder.add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            } else {
+                builder.remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            }
+            if (canSkipToNextItem()) {
                 builder
                     .add(Player.COMMAND_SEEK_TO_NEXT)
                     .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            } else {
+                builder
+                    .remove(Player.COMMAND_SEEK_TO_NEXT)
+                    .remove(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
             }
             return builder.build()
         }
@@ -142,11 +159,12 @@ class BiliWavePlaybackService : MediaSessionService() {
             return when (command) {
                 Player.COMMAND_SEEK_TO_NEXT,
                 Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
-                -> mediaItemCount > 1 || super.isCommandAvailable(command)
+                -> canSkipToNextItem()
 
-                Player.COMMAND_SEEK_TO_PREVIOUS,
-                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
-                -> mediaItemCount > 0 || super.isCommandAvailable(command)
+                Player.COMMAND_SEEK_TO_PREVIOUS -> mediaItemCount > 0
+
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ->
+                    mediaItemCount > 0 && (repeatMode != Player.REPEAT_MODE_OFF || hasPreviousMediaItem())
 
                 else -> super.isCommandAvailable(command)
             }
@@ -158,6 +176,13 @@ class BiliWavePlaybackService : MediaSessionService() {
 
         override fun seekToNextMediaItem() {
             if (mediaItemCount <= 0) return
+            // AU-03: In ORDER_ONCE (`REPEAT_MODE_OFF`), Next on the last track must NOT wrap around.
+            if (repeatMode == Player.REPEAT_MODE_OFF) {
+                if (hasNextMediaItem()) {
+                    super.seekToNextMediaItem()
+                }
+                return
+            }
             if (repeatMode == Player.REPEAT_MODE_ONE && mediaItemCount > 1) {
                 val nextIndex = (currentMediaItemIndex + 1) % mediaItemCount
                 seekTo(nextIndex, 0L)
@@ -183,6 +208,15 @@ class BiliWavePlaybackService : MediaSessionService() {
 
         override fun seekToPreviousMediaItem() {
             if (mediaItemCount <= 0) return
+            // AU-03: In ORDER_ONCE (`REPEAT_MODE_OFF`), Prev on index 0 restarts track at 0L without wrapping.
+            if (repeatMode == Player.REPEAT_MODE_OFF) {
+                if (hasPreviousMediaItem()) {
+                    super.seekToPreviousMediaItem()
+                } else {
+                    seekTo(0L)
+                }
+                return
+            }
             if (repeatMode == Player.REPEAT_MODE_ONE && mediaItemCount > 1) {
                 val prevIndex = if (currentMediaItemIndex - 1 < 0) mediaItemCount - 1 else currentMediaItemIndex - 1
                 seekTo(prevIndex, 0L)

@@ -95,11 +95,16 @@ pub(crate) async fn qr_poll(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    if let Some(dede) = &dede {
+    {
         let result = {
             let mut store = lock_unpoison(&state.store);
-            store.document_mut().settings.dede_user_id = dede.clone();
-            store.save()
+            let next_dede = dede.clone().unwrap_or_default();
+            if store.document().settings.dede_user_id != next_dede {
+                store.document_mut().settings.dede_user_id = next_dede;
+                store.save()
+            } else {
+                Ok(())
+            }
         };
         if let Err(err) = result {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err));
@@ -120,7 +125,7 @@ pub(crate) async fn qr_poll(
                 None
             };
             if let Some(uid) = fallback_dede.as_deref() {
-                let _ = state.save_login_credentials("", None, Some(uid));
+                let _ = state.save_dede_user_id(uid);
             }
             let result = {
                 let mut store = lock_unpoison(&state.store);
@@ -200,9 +205,7 @@ pub(crate) async fn auth_cookie(
         let settings = &mut store.document_mut().settings;
         settings.sessdata.clear();
         settings.bili_jct.clear();
-        if let Some(dede) = &final_dede {
-            settings.dede_user_id = dede.clone();
-        }
+        settings.dede_user_id = final_dede.clone().unwrap_or_default();
         settings.user = Some(login.profile.to_value());
         store.save()
     };

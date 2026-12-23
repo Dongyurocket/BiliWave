@@ -15,11 +15,15 @@
           7. desktop/src-tauri/Cargo.toml ([package].version)
           8. desktop/src-tauri/tauri.conf.json (.version)
           9. android/app/build.gradle.kts (versionName + positive integer versionCode)
+         10. android/app/src/main/jniLibs/{arm64-v8a,x86_64}/libbiliwave_ffi.so
+             (embedded `biliwave-core <version> (UniFFI + rustls-tls)` marker; skip via -SkipNativeSo)
+         11. web/index.html (#aboutVersionBadge must be `--` or match canonical version)
       - Exits 0 if all manifests match; exits 1 with a drift summary otherwise.
 #>
 [CmdletBinding()]
 param(
     [string]$ExpectedVersion = "",
+    [switch]$SkipNativeSo,
     [switch]$Json
 )
 
@@ -68,6 +72,24 @@ $DesktopLockPath = Join-Path $RepoRoot "desktop\package-lock.json"
 $TauriCargoPath = Join-Path $RepoRoot "desktop\src-tauri\Cargo.toml"
 $TauriConfPath = Join-Path $RepoRoot "desktop\src-tauri\tauri.conf.json"
 $AndroidGradlePath = Join-Path $RepoRoot "android\app\build.gradle.kts"
+$WebIndexPath = Join-Path $RepoRoot "web\index.html"
+
+function Get-EmbeddedCoreVersionMarker {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $null
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -eq 0) {
+        return "<empty>"
+    }
+    $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+    $match = [regex]::Match($ascii, 'biliwave-core [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)? \(UniFFI \+ rustls-tls\)')
+    if ($match.Success) {
+        return $match.Value
+    }
+    return "<marker not found>"
+}
 
 $RootVersion = Get-TomlSectionKey -Path $RootCargoPath -Section "workspace.package" -Key "version"
 if ([string]::IsNullOrWhiteSpace($RootVersion)) {
@@ -180,6 +202,30 @@ if (Test-Path -LiteralPath $AndroidGradlePath) {
 Add-Check -File "android/app/build.gradle.kts" -Field "versionName" -Actual $AndroidVersionName -Expected $CanonicalVersion -Match ($AndroidVersionName -eq $CanonicalVersion)
 $VersionCodeOk = ($null -ne $AndroidVersionCode) -and ($AndroidVersionCode -ge 1)
 Add-Check -File "android/app/build.gradle.kts" -Field "versionCode" -Actual ([string]$AndroidVersionCode) -Expected ">= 1" -Match $VersionCodeOk
+
+# 10. Android jniLibs .so embedded core version markers (LD-16 / WA-11)
+if (-not $SkipNativeSo) {
+    $ExpectedSoMarker = "biliwave-core $CanonicalVersion (UniFFI + rustls-tls)"
+    foreach ($abi in @("arm64-v8a", "x86_64")) {
+        $soRel = "android/app/src/main/jniLibs/$abi/libbiliwave_ffi.so"
+        $soPath = Join-Path $RepoRoot ("android\app\src\main\jniLibs\{0}\libbiliwave_ffi.so" -f $abi)
+        $actualMarker = Get-EmbeddedCoreVersionMarker -Path $soPath
+        Add-Check -File $soRel -Field "embedded core version" -Actual $actualMarker -Expected $ExpectedSoMarker -Match ($actualMarker -eq $ExpectedSoMarker)
+    }
+}
+
+# 11. web/index.html #aboutVersionBadge placeholder / version alignment (WA-27)
+$AboutBadgeVal = $null
+$AboutBadgeOk = $false
+if (Test-Path -LiteralPath $WebIndexPath) {
+    $htmlRaw = Get-Content -LiteralPath $WebIndexPath -Raw -Encoding UTF8
+    $badgeMatch = [regex]::Match($htmlRaw, '<[^>]*\bid\s*=\s*"aboutVersionBadge"[^>]*>([^<]*)</[^>]+>')
+    if ($badgeMatch.Success) {
+        $AboutBadgeVal = $badgeMatch.Groups[1].Value.Trim()
+        $AboutBadgeOk = ($AboutBadgeVal -eq "--") -or ($AboutBadgeVal -eq $CanonicalVersion) -or ($AboutBadgeVal -eq ("v" + $CanonicalVersion))
+    }
+}
+Add-Check -File "web/index.html" -Field "#aboutVersionBadge" -Actual $AboutBadgeVal -Expected ("-- or v{0}" -f $CanonicalVersion) -Match $AboutBadgeOk
 
 $Drifted = @($Results | Where-Object { -not $_.ok })
 $AllOk = ($Drifted.Count -eq 0)

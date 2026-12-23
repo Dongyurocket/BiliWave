@@ -32,6 +32,10 @@ pub const BILI_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) App
 pub const BILI_REFERER: &str = "https://www.bilibili.com/";
 /// B 站请求默认 Origin。
 pub const BILI_ORIGIN: &str = "https://www.bilibili.com";
+/// B 站请求默认 Accept 头（模拟桌面浏览器 API 请求）。
+pub const BILI_ACCEPT: &str = "application/json, text/plain, */*";
+/// B 站请求默认 Accept-Language 头。
+pub const BILI_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
 
 /// 流地址缓存有效期（秒）：40 分钟，进程内有效。
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(2400);
@@ -39,6 +43,21 @@ const STREAM_CACHE_TTL: Duration = Duration::from_secs(2400);
 const STREAM_CACHE_MAX_ENTRIES: usize = 256;
 /// 多 UP 投稿聚合请求最大并发度。
 const MAX_CONCURRENT_UP_REQUESTS: usize = 4;
+/// SPI 真实 `buvid3`/`buvid4` 进程内缓存有效期（6 小时）。
+const BUVID_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+/// SPI 获取失败后的回退冷却时间（避免每次请求重复打失败的 SPI 接口）。
+const BUVID_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
+/// SPI 指纹拉取单次超时。
+const SPI_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// 「为你推荐」单轮请求超时（缩短弱网阻塞窗口）。
+const FOR_YOU_ROUND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Web 空间投稿接口所需风控指纹默认值（对齐桌面浏览器 WebGL 基础参数）。
+const DM_IMG_LIST_DEFAULT: &str = "[]";
+const DM_IMG_STR_DEFAULT: &str = "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ";
+const DM_COVER_IMG_STR_DEFAULT: &str = "QU5HTEUgKEdvb2dsZSwgVnVsa2FuIDEuMy4wIChTd2lmdFNoYWRlciBEZXZpY2UgKFN1Ynplcm8pICgweDAwMDBDMERFKSksIFN3aWZ0U2hhZGVyIGRyaXZlcg";
+const DM_IMG_INTER_DEFAULT: &str = r#"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#;
+const SPACE_WEB_LOCATION: &str = "1550101";
 
 /// 构造共享核心默认 `reqwest::Client`（纯 `rustls-tls`，含 10s 连接超时与 30s 读超时）。
 pub fn build_default_http_client() -> Result<reqwest::Client, CoreError> {
@@ -117,6 +136,8 @@ impl BiliHeaders {
             ("User-Agent", self.user_agent.as_str()),
             ("Referer", self.referer.as_str()),
             ("Origin", self.origin.as_str()),
+            ("Accept", BILI_ACCEPT),
+            ("Accept-Language", BILI_ACCEPT_LANGUAGE),
         ];
         if !self.cookie.is_empty() {
             pairs.push(("Cookie", self.cookie.as_str()));
@@ -136,31 +157,66 @@ impl fmt::Debug for BiliHeaders {
     }
 }
 
+/// 剥离 Cookie 字段中的 `\r`、`\n` 及所有控制字符，防止请求头注入或 `HeaderValue` 构造失败。
+fn sanitize_cookie_component(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// 按设置构造 B 站请求头（含 `buvid3`、`SESSDATA`、`bili_jct`、`DedeUserID` Cookie 拼接）。
 ///
-/// 若 `buvid3` 为空则临时生成 `uuid4 + "infoc"`（不修改入参设置）。
+/// 若 `buvid3` 为空则临时生成 `uuid4 + "infoc"`（不修改入参设置）；
+/// 所有 Cookie 字段值均会剔除 CR/LF 与控制字符。
 pub fn build_request_headers(settings: &Settings) -> BiliHeaders {
+    build_request_headers_with_buvids(settings, None, None, None)
+}
+
+fn build_request_headers_with_buvids(
+    settings: &Settings,
+    spi_buvid3: Option<&str>,
+    spi_buvid4: Option<&str>,
+    fallback_buvid3: Option<&str>,
+) -> BiliHeaders {
     let mut headers = BiliHeaders::default_headers();
     let mut cookies: Vec<String> = Vec::new();
-    let mut buvid3 = settings.buvid3.trim().to_string();
-    if buvid3.is_empty() {
-        buvid3 = format!("{}infoc", uuid::Uuid::new_v4());
-    }
+    let buvid3 = spi_buvid3
+        .map(sanitize_cookie_component)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let s = sanitize_cookie_component(&settings.buvid3);
+            if s.is_empty() { None } else { Some(s) }
+        })
+        .or_else(|| {
+            fallback_buvid3
+                .map(sanitize_cookie_component)
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| format!("{}infoc", uuid::Uuid::new_v4()));
     cookies.push(format!("buvid3={buvid3}"));
 
-    let sessdata = settings.sessdata.trim();
+    if let Some(buvid4) = spi_buvid4
+        .map(sanitize_cookie_component)
+        .filter(|v| !v.is_empty())
+    {
+        cookies.push(format!("buvid4={buvid4}"));
+    }
+
+    let sessdata = sanitize_cookie_component(&settings.sessdata);
     if !sessdata.is_empty() {
         if sessdata.contains('=') {
-            cookies.push(sessdata.to_string());
+            cookies.push(sessdata);
         } else {
             cookies.push(format!("SESSDATA={sessdata}"));
         }
     }
-    let bili_jct = settings.bili_jct.trim();
+    let bili_jct = sanitize_cookie_component(&settings.bili_jct);
     if !bili_jct.is_empty() {
         cookies.push(format!("bili_jct={bili_jct}"));
     }
-    let dede_user_id = settings.dede_user_id.trim();
+    let dede_user_id = sanitize_cookie_component(&settings.dede_user_id);
     if !dede_user_id.is_empty() {
         cookies.push(format!("DedeUserID={dede_user_id}"));
     }
@@ -235,24 +291,31 @@ impl QrLoginPoll {
         self.status == "success"
     }
 
-    /// 将成功结果写入设置（不落盘；调用方负责保存并清理流地址缓存）。
+    /// 将成功结果原子写入设置（不落盘；调用方负责保存并清理流地址缓存）。
+    ///
+    /// 始终替换全部 3 个凭据字段，新会话缺席 `bili_jct`/`dede_user_id` 时显式清空旧值。
     pub fn apply_to_settings(&self, settings: &mut Settings) -> bool {
         if !self.is_success() {
             return false;
         }
-        if let Some(sessdata) = &self.sessdata {
-            settings.sessdata = sessdata.clone();
-        }
-        if let Some(bili_jct) = &self.bili_jct {
-            if !bili_jct.is_empty() {
-                settings.bili_jct = bili_jct.clone();
-            }
-        }
-        if let Some(dede_user_id) = &self.dede_user_id {
-            if !dede_user_id.is_empty() {
-                settings.dede_user_id = dede_user_id.clone();
-            }
-        }
+        settings.sessdata = self
+            .sessdata
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        settings.bili_jct = self
+            .bili_jct
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        settings.dede_user_id = self
+            .dede_user_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
         true
     }
 
@@ -319,21 +382,25 @@ impl fmt::Debug for BiliCookieLogin {
 }
 
 impl BiliCookieLogin {
-    /// 将登录结果写入设置（不落盘；调用方负责保存并清理流地址缓存）。
+    /// 将登录结果原子写入设置（不落盘；调用方负责保存并清理流地址缓存）。
+    ///
+    /// 始终替换全部 3 个凭据字段，新会话缺席 `bili_jct` 时显式清空旧值。
     pub fn apply_to_settings(&self, settings: &mut Settings) {
-        settings.sessdata = self.sessdata.clone();
-        if let Some(bili_jct) = &self.bili_jct {
-            if !bili_jct.is_empty() {
-                settings.bili_jct = bili_jct.clone();
-            }
-        }
-        if let Some(dede_user_id) = &self.dede_user_id {
-            if !dede_user_id.is_empty() {
-                settings.dede_user_id = dede_user_id.clone();
-            }
-        } else if let Some(mid) = value_to_uid(&self.profile.mid) {
-            settings.dede_user_id = mid;
-        }
+        settings.sessdata = self.sessdata.trim().to_string();
+        settings.bili_jct = self
+            .bili_jct
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        settings.dede_user_id = self
+            .dede_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| value_to_uid(&self.profile.mid))
+            .unwrap_or_default();
         settings.user = Some(self.profile.to_value());
     }
 
@@ -374,10 +441,63 @@ struct CachedStreamEntry {
     fetched_at: Instant,
 }
 
+struct CachedBuvid {
+    buvid3: String,
+    buvid4: Option<String>,
+    fetched_at: Instant,
+    is_real: bool,
+}
+
+struct BuvidCache {
+    inner: std::sync::Mutex<Option<CachedBuvid>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl BuvidCache {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn get_valid(&self) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        let guard = self.inner.lock().ok()?;
+        let entry = guard.as_ref()?;
+        let ttl = if entry.is_real {
+            BUVID_CACHE_TTL
+        } else {
+            BUVID_FAIL_COOLDOWN
+        };
+        if entry.fetched_at.elapsed() >= ttl {
+            return None;
+        }
+        if entry.is_real {
+            Some((Some(entry.buvid3.clone()), entry.buvid4.clone(), None))
+        } else {
+            Some((None, None, Some(entry.buvid3.clone())))
+        }
+    }
+
+    fn store(&self, entry: CachedBuvid) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(entry);
+    }
+}
+
+struct UpBatchOutcome {
+    batches: Vec<Vec<BiliVideoItem>>,
+    succeeded: usize,
+    first_error: Option<CoreError>,
+}
+
 /// B 站协议客户端。
 ///
-/// 内部 `stream_url_cache` 与 `wbi_cache` **仅进程内有效**，不落盘、不跨进程共享；
-/// `Clone` 为轻量共享句柄（共用连接池、WBI 密钥缓存与流缓存）；
+/// 内部 `stream_url_cache`、`wbi_cache` 与 `buvid_cache` **仅进程内有效**，不落盘、不跨进程共享；
+/// `Clone` 为轻量共享句柄（共用连接池、WBI 密钥缓存、SPI 设备指纹缓存与流缓存）；
 /// 调试输出不包含任何 Cookie 或凭据明文。
 #[derive(Clone)]
 pub struct BiliClient {
@@ -385,6 +505,7 @@ pub struct BiliClient {
     endpoints: BiliEndpoints,
     wbi_cache: Arc<WbiKeyCache>,
     stream_url_cache: Arc<std::sync::Mutex<HashMap<String, CachedStreamEntry>>>,
+    buvid_cache: Arc<BuvidCache>,
 }
 
 impl fmt::Debug for BiliClient {
@@ -430,6 +551,7 @@ impl BiliClient {
             endpoints,
             wbi_cache,
             stream_url_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            buvid_cache: Arc::new(BuvidCache::new()),
         }
     }
 
@@ -482,15 +604,94 @@ impl BiliClient {
         }
     }
 
-    fn apply_headers(&self, request: reqwest::RequestBuilder, headers: &BiliHeaders) -> reqwest::RequestBuilder {
+    fn apply_headers(
+        &self,
+        request: reqwest::RequestBuilder,
+        headers: &BiliHeaders,
+    ) -> reqwest::RequestBuilder {
         let mut request = request
             .header(reqwest::header::USER_AGENT, &headers.user_agent)
             .header(reqwest::header::REFERER, &headers.referer)
-            .header(reqwest::header::ORIGIN, &headers.origin);
+            .header(reqwest::header::ORIGIN, &headers.origin)
+            .header(reqwest::header::ACCEPT, BILI_ACCEPT)
+            .header(reqwest::header::ACCEPT_LANGUAGE, BILI_ACCEPT_LANGUAGE);
         if !headers.cookie.is_empty() {
             request = request.header(reqwest::header::COOKIE, &headers.cookie);
         }
         request
+    }
+
+    /// 懒加载并单飞缓存 B 站 `/x/frontend/finger/spi` 颁发的真实 `buvid3`/`buvid4`。
+    ///
+    /// SPI 拉取失败时回退为进程内合成 `buvid3` 并进入短暂冷却，不阻塞业务请求。
+    async fn resolve_spi_buvids(&self) -> (Option<String>, Option<String>, Option<String>) {
+        if let Some(cached) = self.buvid_cache.get_valid() {
+            return cached;
+        }
+        let _guard = self.buvid_cache.refresh_lock.lock().await;
+        if let Some(cached) = self.buvid_cache.get_valid() {
+            return cached;
+        }
+        let url = api_url(&self.endpoints.api_base, "/x/frontend/finger/spi");
+        let base_headers = BiliHeaders::default_headers();
+        let fetched = async {
+            let response = self
+                .apply_headers(self.http.get(&url), &base_headers)
+                .timeout(SPI_REQUEST_TIMEOUT)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let payload: Value = response.json().await.ok()?;
+            if payload.get("code").map(|v| json_to_i64(Some(v))) != Some(0) {
+                return None;
+            }
+            let data = payload.get("data")?;
+            let b3 = data
+                .get("b_3")
+                .and_then(Value::as_str)
+                .map(sanitize_cookie_component)
+                .filter(|v| !v.is_empty())?;
+            let b4 = data
+                .get("b_4")
+                .and_then(Value::as_str)
+                .map(sanitize_cookie_component)
+                .filter(|v| !v.is_empty());
+            Some((b3, b4))
+        }
+        .await;
+
+        if let Some((b3, b4)) = fetched {
+            self.buvid_cache.store(CachedBuvid {
+                buvid3: b3.clone(),
+                buvid4: b4.clone(),
+                fetched_at: Instant::now(),
+                is_real: true,
+            });
+            (Some(b3), b4, None)
+        } else {
+            let synthetic = format!("{}infoc", uuid::Uuid::new_v4());
+            self.buvid_cache.store(CachedBuvid {
+                buvid3: synthetic.clone(),
+                buvid4: None,
+                fetched_at: Instant::now(),
+                is_real: false,
+            });
+            (None, None, Some(synthetic))
+        }
+    }
+
+    /// 构造带真实 SPI `buvid3`/`buvid4`（失败时回退）与控制字符清理的 B 站请求头。
+    async fn request_headers(&self, settings: &Settings) -> BiliHeaders {
+        let (spi_b3, spi_b4, fallback_b3) = self.resolve_spi_buvids().await;
+        build_request_headers_with_buvids(
+            settings,
+            spi_b3.as_deref(),
+            spi_b4.as_deref(),
+            fallback_b3.as_deref(),
+        )
     }
 
     async fn get_json(
@@ -508,7 +709,7 @@ impl BiliClient {
             let response = request
                 .send()
                 .await
-                .map_err(|err| CoreError::upstream(format!("HTTP 请求失败：{err}")))?;
+                .map_err(|err| format_reqwest_error("HTTP 请求失败", &err))?;
             let status = response.status();
             if status.as_u16() == 412 || status.as_u16() == 429 {
                 return Err(CoreError::upstream(format!(
@@ -590,7 +791,7 @@ impl BiliClient {
     /// 拉取并缓存 WBI mixin key（TTL 1800 秒，仅进程内有效；并发 miss 单飞去重）。
     pub async fn get_wbi_mixin_key(&self, settings: &Settings) -> Result<String, CoreError> {
         let url = api_url(&self.endpoints.api_base, "/x/web-interface/nav");
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         self.wbi_cache
             .get_or_refresh(|| async {
                 let payload = self.get_json(&url, &headers, None).await?;
@@ -634,11 +835,26 @@ impl BiliClient {
     }
 
     async fn expand_short_link(&self, short_url: &str) -> Option<String> {
-        let request = self.apply_headers(
-            self.http.get(short_url),
-            &BiliHeaders::default_headers(),
-        );
+        let no_redirect = no_redirect_http_client()?;
+        let request =
+            self.apply_headers(no_redirect.get(short_url), &BiliHeaders::default_headers());
         let response = request.send().await.ok()?;
+        if response.status().is_redirection() {
+            if let Some(loc) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                let resolved = url::Url::parse(short_url)
+                    .ok()
+                    .and_then(|base| base.join(loc).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| loc.to_string());
+                return Some(resolved);
+            }
+        }
         Some(response.url().to_string())
     }
 
@@ -673,7 +889,7 @@ impl BiliClient {
                 aid.unwrap_or(0)
             ),
         };
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         let payload = self.get_json(&url, &headers, None).await?;
         let code = payload.get("code").map(|value| json_to_i64(Some(value)));
         if code != Some(0) {
@@ -833,7 +1049,7 @@ impl BiliClient {
             ("fnver", "0".to_string()),
             ("fourk", "1".to_string()),
         ]);
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         let payload = self
             .get_wbi_json("/x/player/wbi/playurl", &params, &headers, settings)
             .await?;
@@ -1115,9 +1331,8 @@ impl BiliClient {
             &self.endpoints.passport_base,
             "/x/passport-login/web/qrcode/generate",
         );
-        let payload = self
-            .get_json(&url, &BiliHeaders::default_headers(), None)
-            .await?;
+        let headers = self.request_headers(&Settings::default()).await;
+        let payload = self.get_json(&url, &headers, None).await?;
         let code = payload.get("code").map(|value| json_to_i64(Some(value)));
         if code != Some(0) {
             return Err(CoreError::upstream("获取登录二维码失败".to_string()));
@@ -1143,7 +1358,7 @@ impl BiliClient {
         })
     }
 
-    /// 轮询扫码登录状态并从 Set-Cookie / 跳转 URL 提取登录字段。
+    /// 轮询扫码登录状态并从 Set-Cookie（优先）与跳转 URL 补缺提取登录字段。
     pub async fn poll_qr_login(&self, qr_key: &str) -> Result<QrLoginPoll, CoreError> {
         let qr_key = qr_key.trim();
         if qr_key.is_empty() {
@@ -1157,11 +1372,25 @@ impl BiliClient {
             ),
             python_quote(qr_key)
         );
-        let request = self.apply_headers(self.http.get(&url), &BiliHeaders::default_headers());
+        let headers = self.request_headers(&Settings::default()).await;
+        let request = self.apply_headers(self.http.get(&url), &headers);
         let response = request
             .send()
             .await
-            .map_err(|err| CoreError::upstream(format!("轮询登录状态失败：{err}")))?;
+            .map_err(|err| format_reqwest_error("轮询登录状态失败", &err))?;
+        let status = response.status();
+        if status.as_u16() == 412 || status.as_u16() == 429 {
+            return Err(CoreError::upstream(format!(
+                "上游触发限流或风控拦截 (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            return Err(CoreError::upstream(format!(
+                "轮询登录状态失败：上游返回异常状态 (HTTP {})",
+                status.as_u16()
+            )));
+        }
         let set_cookie_headers: Vec<String> = response
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
@@ -1218,27 +1447,41 @@ impl BiliClient {
             }
         }
 
+        // 优先从权威 Set-Cookie 响应头提取（原样保留 %2C / + 编码）。
         let mut extracted: BTreeMap<String, String> = BTreeMap::new();
         for header in &set_cookie_headers {
             if let Some((name, value)) = parse_set_cookie_pair(header) {
-                extracted.insert(name, value);
+                let clean = sanitize_cookie_component(&value);
+                if matches!(name.as_str(), "SESSDATA" | "bili_jct" | "DedeUserID")
+                    && !clean.is_empty()
+                {
+                    extracted.insert(name, clean);
+                }
             }
         }
+        // 仅用 data.url 原始查询串补齐 Set-Cookie 中缺失的字段，避免 query_pairs 解码破坏 %2C 与 +。
         if let Some(login_url) = data
             .get("url")
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         {
             if let Ok(parsed) = url::Url::parse(login_url) {
-                let mut query_seen: HashSet<String> = HashSet::new();
-                for (key, value) in parsed.query_pairs() {
-                    let key = key.into_owned();
-                    if matches!(key.as_str(), "SESSDATA" | "bili_jct" | "DedeUserID")
-                        && !value.is_empty()
-                        && !query_seen.contains(&key)
-                    {
-                        query_seen.insert(key.clone());
-                        extracted.insert(key, value.into_owned());
+                if let Some(raw_query) = parsed.query() {
+                    for pair in raw_query.split('&') {
+                        let Some((raw_key, raw_value)) = pair.split_once('=') else {
+                            continue;
+                        };
+                        let key = raw_key.trim();
+                        if !matches!(key, "SESSDATA" | "bili_jct" | "DedeUserID") {
+                            continue;
+                        }
+                        let mut value = sanitize_cookie_component(raw_value);
+                        if key == "SESSDATA" && value.contains(',') {
+                            value = value.replace(',', "%2C");
+                        }
+                        if !value.is_empty() {
+                            extracted.entry(key.to_string()).or_insert(value);
+                        }
                     }
                 }
             }
@@ -1280,7 +1523,7 @@ impl BiliClient {
             return Ok(None);
         }
         let url = api_url(&self.endpoints.api_base, "/x/web-interface/nav");
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         let payload = self.get_json(&url, &headers, None).await?;
         Ok(parse_nav_profile(&payload))
     }
@@ -1293,32 +1536,52 @@ impl BiliClient {
         let fields = super::extract_bili_cookie_fields(raw_input);
         let sessdata = fields
             .get("SESSDATA")
-            .map(|value| value.trim().to_string())
+            .map(|value| sanitize_cookie_component(value))
             .unwrap_or_default();
         if sessdata.is_empty() {
             return Err(CoreError::InvalidArgument(
                 "未识别到有效的 SESSDATA，请检查粘贴内容".to_string(),
             ));
         }
-        let mut cookie_parts = vec![format!("SESSDATA={sessdata}")];
-        if let Some(bili_jct) = fields.get("bili_jct").filter(|value| !value.is_empty()) {
-            cookie_parts.push(format!("bili_jct={bili_jct}"));
-        }
-        if let Some(dede) = fields.get("DedeUserID").filter(|value| !value.is_empty()) {
-            cookie_parts.push(format!("DedeUserID={dede}"));
-        }
-        let mut headers = BiliHeaders::default_headers();
-        headers.cookie = cookie_parts.join("; ");
+        let bili_jct = fields
+            .get("bili_jct")
+            .map(|value| sanitize_cookie_component(value))
+            .filter(|value| !value.is_empty());
+        let dede_user_id = fields
+            .get("DedeUserID")
+            .map(|value| sanitize_cookie_component(value))
+            .filter(|value| !value.is_empty());
+
+        let temp_settings = Settings {
+            sessdata: sessdata.clone(),
+            bili_jct: bili_jct.clone().unwrap_or_default(),
+            dede_user_id: dede_user_id.clone().unwrap_or_default(),
+            ..Settings::default()
+        };
+        let headers = self.request_headers(&temp_settings).await;
         let url = api_url(&self.endpoints.api_base, "/x/web-interface/nav");
         let response = self
             .apply_headers(self.http.get(&url), &headers)
             .send()
             .await
-            .map_err(|err| CoreError::upstream(format!("校验 B 站账号失败：{err}")))?;
+            .map_err(|err| format_reqwest_error("校验 B 站账号失败", &err))?;
+        let status = response.status();
+        if status.as_u16() == 412 || status.as_u16() == 429 {
+            return Err(CoreError::upstream(format!(
+                "上游触发限流或风控拦截 (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            return Err(CoreError::upstream(format!(
+                "校验 B 站账号失败：上游返回异常状态 (HTTP {})",
+                status.as_u16()
+            )));
+        }
         let payload: Value = response
             .json()
             .await
-            .map_err(|err| CoreError::upstream(format!("校验 B 站账号失败：{err}")))?;
+            .map_err(|err| CoreError::upstream(format!("校验 B 站账号失败：响应 JSON 解析错误 ({err})")))?;
         let code = payload.get("code").map(|value| json_to_i64(Some(value)));
         let is_login = payload
             .get("data")
@@ -1335,32 +1598,39 @@ impl BiliClient {
         self.clear_auth_caches();
         Ok(BiliCookieLogin {
             sessdata,
-            bili_jct: fields.get("bili_jct").cloned(),
-            dede_user_id: fields.get("DedeUserID").cloned(),
+            bili_jct,
+            dede_user_id,
             profile,
         })
     }
 
-    /// 登录状态视图（对齐 `/api/auth/status`，必要时刷新用户资料）。
+    /// 登录状态视图（对齐 `/api/auth/status`，必要时单次刷新用户资料并在过期时清理缓存用户）。
     pub async fn auth_status(&self, refresh: bool, settings: &mut Settings) -> Value {
         let has_cookie = !settings.sessdata.trim().is_empty();
-        let mut user = if refresh && has_cookie {
-            None
-        } else {
-            settings.user.clone()
-        };
-        if refresh && has_cookie {
-            if let Ok(Some(profile)) = self.fetch_user_profile(settings).await {
-                let value = profile.to_value();
-                settings.user = Some(value.clone());
-                user = Some(value);
-            }
+        if !has_cookie {
+            settings.user = None;
+            return json!({
+                "loggedIn": false,
+                "hasCookie": false,
+                "user": Value::Null,
+            });
         }
-        if has_cookie && user.is_none() {
-            if let Ok(Some(profile)) = self.fetch_user_profile(settings).await {
-                let value = profile.to_value();
-                settings.user = Some(value.clone());
-                user = Some(value);
+        let mut user = settings.user.clone();
+        if refresh || user.is_none() {
+            match self.fetch_user_profile(settings).await {
+                Ok(Some(profile)) => {
+                    let value = profile.to_value();
+                    settings.user = Some(value.clone());
+                    user = Some(value);
+                }
+                Ok(None) => {
+                    // Cookie 已失效（例如 /nav 返回 -101 或 isLogin=false），清理过期缓存用户。
+                    settings.user = None;
+                    user = None;
+                }
+                Err(_) => {
+                    // 瞬态网络或上游异常：保留既有缓存用户，避免离线时误判退出登录。
+                }
             }
         }
         json!({
@@ -1387,10 +1657,11 @@ impl BiliClient {
             ("page", page.to_string()),
             ("page_size", page_size.to_string()),
         ]);
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         let payload = self
             .get_wbi_json("/x/web-interface/wbi/search/type", &params, &headers, settings)
             .await?;
+        check_bili_api_code(&payload, "搜索 B 站音乐失败")?;
         let raw_list: Vec<Value> = json_get(&payload, &["data", "result"])
             .and_then(Value::as_array)
             .cloned()
@@ -1429,7 +1700,7 @@ impl BiliClient {
         Ok(items)
     }
 
-    /// WBI UP 主投稿搜索（对齐 `server.py::wbi_space_videos`）。
+    /// WBI UP 主投稿搜索（对齐 `server.py::wbi_space_videos` 并补充 Web 防风控参数）。
     pub async fn wbi_space_videos(
         &self,
         mid: i64,
@@ -1445,16 +1716,25 @@ impl BiliClient {
             ("ps", page_size.to_string()),
             ("pn", page.to_string()),
             ("order", order.to_string()),
+            ("platform", "web".to_string()),
+            ("web_location", SPACE_WEB_LOCATION.to_string()),
+            ("dm_img_list", DM_IMG_LIST_DEFAULT.to_string()),
+            ("dm_img_str", DM_IMG_STR_DEFAULT.to_string()),
+            ("dm_cover_img_str", DM_COVER_IMG_STR_DEFAULT.to_string()),
+            ("dm_img_inter", DM_IMG_INTER_DEFAULT.to_string()),
         ];
         if !keyword.is_empty() {
             param_items.push(("keyword", keyword.to_string()));
         }
         let params = string_params(&param_items);
-        let headers = build_request_headers(settings)
+        let headers = self
+            .request_headers(settings)
+            .await
             .with_referer(format!("https://space.bilibili.com/{mid}/video"));
         let payload = self
             .get_wbi_json("/x/space/wbi/arc/search", &params, &headers, settings)
             .await?;
+        check_bili_api_code(&payload, "获取 UP 主投稿失败")?;
         let vlist: Vec<Value> = json_get(&payload, &["data", "list", "vlist"])
             .and_then(Value::as_array)
             .cloned()
@@ -1495,7 +1775,7 @@ impl BiliClient {
         Ok(items)
     }
 
-    /// 有限并发抓取多 UP 投稿列表，按输入顺序返回结果（并发度上限 4）。
+    /// 有限并发抓取多 UP 投稿列表，按输入顺序返回结果并保留首个错误（并发度上限 4）。
     async fn fetch_up_batches_concurrent(
         &self,
         targets: &[crate::library::PriorityUp],
@@ -1504,9 +1784,13 @@ impl BiliClient {
         order: &str,
         page_size: i64,
         settings: &Settings,
-    ) -> Vec<Vec<BiliVideoItem>> {
+    ) -> UpBatchOutcome {
         if targets.is_empty() {
-            return Vec::new();
+            return UpBatchOutcome {
+                batches: Vec::new(),
+                succeeded: 0,
+                first_error: None,
+            };
         }
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UP_REQUESTS));
         let mut join_set = JoinSet::new();
@@ -1518,23 +1802,44 @@ impl BiliClient {
             let keyword = keyword.to_string();
             let order = order.to_string();
             join_set.spawn(async move {
-                let _permit = sem.acquire_owned().await.ok()?;
-                let batch = client
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (
+                        idx,
+                        Err(CoreError::upstream("并发请求信号量已关闭".to_string())),
+                    );
+                };
+                let res = client
                     .wbi_space_videos(mid, &keyword, page, &order, page_size, true, &settings)
-                    .await
-                    .ok()?;
-                Some((idx, batch))
+                    .await;
+                (idx, res)
             });
         }
         let mut ordered: Vec<Option<Vec<BiliVideoItem>>> = vec![None; targets.len()];
+        let mut errors: Vec<Option<CoreError>> = (0..targets.len()).map(|_| None).collect();
+        let mut succeeded = 0usize;
         while let Some(joined) = join_set.join_next().await {
-            if let Ok(Some((idx, batch))) = joined {
-                if let Some(slot) = ordered.get_mut(idx) {
-                    *slot = Some(batch);
+            if let Ok((idx, res)) = joined {
+                match res {
+                    Ok(batch) => {
+                        succeeded += 1;
+                        if let Some(slot) = ordered.get_mut(idx) {
+                            *slot = Some(batch);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(slot) = errors.get_mut(idx) {
+                            *slot = Some(err);
+                        }
+                    }
                 }
             }
         }
-        ordered.into_iter().flatten().collect()
+        let first_error = errors.into_iter().flatten().next();
+        UpBatchOutcome {
+            batches: ordered.into_iter().flatten().collect(),
+            succeeded,
+            first_error,
+        }
     }
 
     /// 推荐流（覆盖 `ups/priority_ups`、`for_you`、`hires`、`vocal/cover`、`mix/playlist` 模式）。
@@ -1580,9 +1885,16 @@ impl BiliClient {
                     }
                 };
                 let per_up = if targets.len() == 1 { 18 } else { 10 };
-                let clean_batches: Vec<Vec<BiliVideoItem>> = self
+                let up_outcome = self
                     .fetch_up_batches_concurrent(&targets, "", page, order, per_up, settings)
-                    .await
+                    .await;
+                if !targets.is_empty() && up_outcome.succeeded == 0 {
+                    if let Some(err) = up_outcome.first_error {
+                        return Err(err);
+                    }
+                }
+                let clean_batches: Vec<Vec<BiliVideoItem>> = up_outcome
+                    .batches
                     .into_iter()
                     .map(|batch| {
                         batch
@@ -1667,15 +1979,34 @@ impl BiliClient {
                 }
             }
             _ => {
-                let headers = build_request_headers(settings)
+                let headers = self
+                    .request_headers(settings)
+                    .await
                     .with_referer("https://www.bilibili.com/c/music/");
+                let mut had_round_error = false;
                 for sub_offset in 0..4 {
                     let display_id = (page - 1) * 4 + 1 + sub_offset;
                     let url = format!(
                         "{}?display_id={display_id}&request_cnt=20&from_region=1003",
                         api_url(api, "/x/web-interface/region/feed/rcmd")
                     );
-                    let payload = self.get_json(&url, &headers, None).await?;
+                    let payload_res = self
+                        .get_json(&url, &headers, Some(FOR_YOU_ROUND_TIMEOUT))
+                        .await
+                        .and_then(|payload| {
+                            check_bili_api_code(&payload, "获取推荐音乐失败")?;
+                            Ok(payload)
+                        });
+                    let payload = match payload_res {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            if sub_offset == 0 || items.is_empty() {
+                                return Err(err);
+                            }
+                            had_round_error = true;
+                            break;
+                        }
+                    };
                     let archives: Vec<Value> = json_get(&payload, &["data", "archives"])
                         .and_then(Value::as_array)
                         .cloned()
@@ -1743,18 +2074,27 @@ impl BiliClient {
                         break;
                     }
                 }
-                if items.len() < 8 {
-                    let raw = self
+                if !had_round_error && items.len() < 8 {
+                    match self
                         .wbi_search_music("好听的单曲 翻唱 完整版", page, "totalrank", 24, settings)
-                        .await?;
-                    for item in raw {
-                        if !seen_bv.contains(&item.bvid)
-                            && is_pure_music_item(&item.title, item.duration, false)
-                        {
-                            seen_bv.insert(item.bvid.clone());
-                            items.push(item);
-                            if items.len() >= 16 {
-                                break;
+                        .await
+                    {
+                        Ok(raw) => {
+                            for item in raw {
+                                if !seen_bv.contains(&item.bvid)
+                                    && is_pure_music_item(&item.title, item.duration, false)
+                                {
+                                    seen_bv.insert(item.bvid.clone());
+                                    items.push(item);
+                                    if items.len() >= 16 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if items.is_empty() {
+                                return Err(err);
                             }
                         }
                     }
@@ -1777,7 +2117,7 @@ impl BiliClient {
     pub async fn fetch_up_card_name(&self, mid: i64, settings: &Settings) -> String {
         let base = self.endpoints.api_base.trim_end_matches('/').to_string();
         let url = format!("{base}/x/web-interface/card?mid={mid}");
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         let request = self
             .apply_headers(self.http.get(&url), &headers)
             .timeout(Duration::from_secs(10));
@@ -1828,15 +2168,14 @@ impl BiliClient {
             .collect();
         let up_order = if order == "pubdate" { "pubdate" } else { "click" };
 
-        let (raw_up_batches, global_res) = tokio::join!(
+        let (up_outcome, global_result) = tokio::join!(
             self.fetch_up_batches_concurrent(&ups, q, page, up_order, 12, settings),
-            async {
-                self.wbi_search_music(q, page, order, 24, settings)
-                    .await
-                    .unwrap_or_default()
-            }
+            self.wbi_search_music(q, page, order, 24, settings)
         );
-        let up_batches: Vec<Vec<BiliVideoItem>> = raw_up_batches
+        let up_succeeded = up_outcome.succeeded;
+        let up_first_error = up_outcome.first_error;
+        let up_batches: Vec<Vec<BiliVideoItem>> = up_outcome
+            .batches
             .into_iter()
             .map(|batch| {
                 batch
@@ -1845,6 +2184,10 @@ impl BiliClient {
                     .collect()
             })
             .collect();
+        let (global_res, global_error) = match global_result {
+            Ok(items) => (items, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
 
         let mut merged: Vec<BiliVideoItem> = Vec::new();
         let mut seen_bv: HashSet<String> = HashSet::new();
@@ -1894,6 +2237,11 @@ impl BiliClient {
                 });
             }
         }
+        if merged.is_empty() && global_error.is_some() && (ups.is_empty() || up_succeeded == 0) {
+            return Err(global_error
+                .or(up_first_error)
+                .unwrap_or_else(|| CoreError::upstream("搜索 B 站音乐失败".to_string())));
+        }
         Ok(SearchResult {
             query: q.to_string(),
             page,
@@ -1928,7 +2276,7 @@ impl BiliClient {
             ),
             python_quote(&uid)
         );
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         let payload = self.get_json(&url, &headers, None).await?;
         if payload.get("code").map(|value| json_to_i64(Some(value))) != Some(0) {
             let message = payload
@@ -1976,7 +2324,7 @@ impl BiliClient {
             python_quote(media_id),
             page
         );
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         let payload = self.get_json(&url, &headers, None).await?;
         if payload.get("code").map(|value| json_to_i64(Some(value))) != Some(0) {
             let message = payload
@@ -2051,7 +2399,7 @@ impl BiliClient {
             ));
         }
         let bvid = track.bvid.clone();
-        let headers = build_request_headers(settings);
+        let headers = self.request_headers(settings).await;
         let view_url = format!(
             "{}?bvid={}",
             api_url(&self.endpoints.api_base, "/x/web-interface/view"),
@@ -2104,6 +2452,53 @@ impl BiliClient {
             chapters,
         })
     }
+}
+
+fn no_redirect_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> CoreError {
+    let tag = if err.is_timeout() {
+        "network timeout (请求超时)"
+    } else if err.is_connect() {
+        "network connect failed (网络连接失败)"
+    } else {
+        "network error (网络请求异常)"
+    };
+    CoreError::upstream(format!("{prefix} [{tag}]：{err}"))
+}
+
+fn check_bili_api_code(payload: &Value, default_msg: &str) -> Result<(), CoreError> {
+    let code = payload.get("code").map(|value| json_to_i64(Some(value)));
+    if code == Some(0) {
+        return Ok(());
+    }
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(default_msg);
+    let detail = match code {
+        Some(-352) | Some(-412) => format!(
+            "{message} (code={})，请先登录 B 站账号或稍后重试",
+            code.unwrap()
+        ),
+        Some(-799) => format!("{message} (code=-799)，请求过于频繁，请稍后重试"),
+        Some(c) => format!("{message} (code={c})"),
+        None => default_msg.to_string(),
+    };
+    Err(CoreError::upstream(detail))
 }
 
 fn accept_quality_values(data_obj: &Value) -> Vec<Value> {
@@ -2483,7 +2878,11 @@ mod tests {
         assert_eq!(parsed.bvid.as_deref(), Some("BV1xx411c7mD"));
         assert_eq!(parsed.page, Some(2));
         assert_eq!(server.count_path("/short"), 1);
-        assert_eq!(server.count_path("/video/BV1xx411c7mD/"), 1);
+        assert_eq!(
+            server.count_path("/video/BV1xx411c7mD/"),
+            0,
+            "Policy::none() 仅读取 Location 头，不得下载目标 HTML 页面"
+        );
 
         // 非短链输入按本地规则解析。
         let local = client.extract_bvid_and_page("BV1xx411c7mD").await;
@@ -2901,13 +3300,13 @@ mod tests {
         assert!(success.is_success());
         assert_eq!(success.message, "登录成功");
         assert_eq!(success.sessdata.as_deref(), Some("placeholder-sess"));
-        // 跳转 URL 中同名参数覆盖 Set-Cookie 值。
-        assert_eq!(success.bili_jct.as_deref(), Some("placeholder-jct"));
+        // 权威 Set-Cookie 优先，不被跳转 URL 同名参数覆写。
+        assert_eq!(success.bili_jct.as_deref(), Some("placeholder-jct-cookie"));
         assert_eq!(success.dede_user_id.as_deref(), Some("777"));
         let mut settings = Settings::default();
         assert!(success.apply_to_settings(&mut settings));
         assert_eq!(settings.sessdata, "placeholder-sess");
-        assert_eq!(settings.bili_jct, "placeholder-jct");
+        assert_eq!(settings.bili_jct, "placeholder-jct-cookie");
         assert_eq!(settings.dede_user_id, "777");
         let poll_requests = server
             .requests()
@@ -3564,5 +3963,378 @@ mod tests {
         );
         // 6 个 UP 并发抓取共享单飞 WBI 密钥缓存，/nav 仅请求 1 次。
         assert_eq!(server.count_path("/bili/x/web-interface/nav"), 1);
+    }
+
+    #[test]
+    fn build_request_headers_sanitizes_crlf_and_includes_standard_browser_headers() {
+        let dirty = Settings {
+            buvid3: "bad\r\nbuvid\ninfoc".to_string(),
+            sessdata: "sess\r\nX-Injected: 1\0val".to_string(),
+            bili_jct: "jct\r\nval".to_string(),
+            dede_user_id: "123\n456".to_string(),
+            ..Settings::default()
+        };
+        let headers = build_request_headers(&dirty);
+        assert!(!headers.cookie.contains('\r'));
+        assert!(!headers.cookie.contains('\n'));
+        assert!(!headers.cookie.contains('\0'));
+        assert!(headers.cookie.contains("buvid3=badbuvidinfoc"));
+        assert!(headers.cookie.contains("SESSDATA=sessX-Injected: 1val"));
+        assert!(headers.cookie.contains("bili_jct=jctval"));
+        assert!(headers.cookie.contains("DedeUserID=123456"));
+
+        let pairs = headers.header_pairs();
+        assert!(pairs
+            .iter()
+            .any(|(k, v)| *k == "Accept" && *v == BILI_ACCEPT));
+        assert!(pairs
+            .iter()
+            .any(|(k, v)| *k == "Accept-Language" && *v == BILI_ACCEPT_LANGUAGE));
+    }
+
+    #[test]
+    fn account_switch_apply_to_settings_clears_missing_bili_jct_and_dede_user_id() {
+        let mut settings = test_settings();
+        let qr_new = QrLoginPoll {
+            status: "success".to_string(),
+            message: "登录成功".to_string(),
+            sessdata: Some("new-placeholder-sess".to_string()),
+            bili_jct: None,
+            dede_user_id: None,
+        };
+        assert!(qr_new.apply_to_settings(&mut settings));
+        assert_eq!(settings.sessdata, "new-placeholder-sess");
+        assert!(settings.bili_jct.is_empty());
+        assert!(settings.dede_user_id.is_empty());
+
+        settings.bili_jct = "stale-jct".to_string();
+        settings.dede_user_id = "999999".to_string();
+        let cookie_new = BiliCookieLogin {
+            sessdata: "cookie-placeholder-sess".to_string(),
+            bili_jct: None,
+            dede_user_id: None,
+            profile: BiliUserProfile {
+                mid: json!(223344),
+                uname: "新号".to_string(),
+                face: "https://i0.hdslb.com/new.jpg".to_string(),
+                vip_status: 0,
+                vip_label: String::new(),
+                level: 3,
+            },
+        };
+        cookie_new.apply_to_settings(&mut settings);
+        assert_eq!(settings.sessdata, "cookie-placeholder-sess");
+        assert!(settings.bili_jct.is_empty());
+        assert_eq!(settings.dede_user_id, "223344");
+    }
+
+    #[tokio::test]
+    async fn poll_qr_login_preserves_set_cookie_encoding_and_checks_http_status_and_buvid3() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/frontend/finger/spi" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"b_3": "REAL-SPI-B3-INFOC", "b_4": "REAL-SPI-B4-TOKEN"}
+            })),
+            "/passport/x/passport-login/web/qrcode/poll" => {
+                let key = req.query_param("qrcode_key").unwrap_or_default();
+                match key.as_str() {
+                    "preserve" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "code": 0,
+                            "url": "https://passport.biligame.com/crossDomain?SESSDATA=corrupted_from_url&bili_jct=url-jct&DedeUserID=888"
+                        }
+                    }))
+                    .with_header(
+                        "Set-Cookie",
+                        "SESSDATA=part1%2Cpart2+part3%2B4; Path=/; HttpOnly",
+                    ),
+                    "url_only" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "code": 0,
+                            "url": "https://passport.biligame.com/crossDomain?SESSDATA=raw1%2Craw2+plus,comma&bili_jct=jct-url&DedeUserID=999"
+                        }
+                    })),
+                    "risk412" => MockResponse::text(412, "<html>412 Precondition Failed</html>"),
+                    _ => MockResponse::text(500, "err"),
+                }
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+
+        // 1. Set-Cookie 中的 SESSDATA 完整保留 %2C 与 +，仅由 data.url 补齐缺失的 bili_jct / DedeUserID。
+        let res = client.poll_qr_login("preserve").await.unwrap();
+        assert!(res.is_success());
+        assert_eq!(res.sessdata.as_deref(), Some("part1%2Cpart2+part3%2B4"));
+        assert_eq!(res.bili_jct.as_deref(), Some("url-jct"));
+        assert_eq!(res.dede_user_id.as_deref(), Some("888"));
+
+        // 2. 仅 data.url 存在时保留 %2C 与 +，并将未编码 `,` 转为 `%2C`。
+        let url_only = client.poll_qr_login("url_only").await.unwrap();
+        assert!(url_only.is_success());
+        assert_eq!(
+            url_only.sessdata.as_deref(),
+            Some("raw1%2Craw2+plus%2Ccomma")
+        );
+
+        // 3. 非 2xx HTTP 状态码（如 412 HTML）在 .json() 前拦截并返回清晰风控错误。
+        let err = client.poll_qr_login("risk412").await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("412"), "unexpected error: {msg}");
+
+        // 4. 请求携带 SPI buvid3/buvid4 与标准浏览器头。
+        let poll_req = server
+            .requests()
+            .into_iter()
+            .find(|r| r.path_only == "/passport/x/passport-login/web/qrcode/poll")
+            .unwrap();
+        let cookie = poll_req.header("Cookie").unwrap_or("");
+        assert!(cookie.contains("buvid3=REAL-SPI-B3-INFOC"));
+        assert!(cookie.contains("buvid4=REAL-SPI-B4-TOKEN"));
+        assert_eq!(poll_req.header("Accept"), Some(BILI_ACCEPT));
+        assert_eq!(poll_req.header("Accept-Language"), Some(BILI_ACCEPT_LANGUAGE));
+    }
+
+    #[tokio::test]
+    async fn verify_cookie_login_sends_buvid3_checks_http_status_and_tags_network_errors() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/frontend/finger/spi" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"b_3": "SPI-VERIFY-B3", "b_4": "SPI-VERIFY-B4"}
+            })),
+            "/bili/x/web-interface/nav" => {
+                let cookie = req.header("Cookie").unwrap_or("");
+                if cookie.contains("SESSDATA=trigger-412") {
+                    MockResponse::text(412, "<html>blocked</html>")
+                } else {
+                    MockResponse::json(nav_payload())
+                }
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+
+        let err412 = client
+            .verify_cookie_login("SESSDATA=trigger-412")
+            .await
+            .unwrap_err();
+        assert!(err412.to_string().contains("412"));
+
+        let ok = client
+            .verify_cookie_login("SESSDATA=placeholder-ok")
+            .await
+            .unwrap();
+        assert_eq!(ok.profile.uname, "测试用户");
+        let nav_req = server
+            .requests()
+            .into_iter()
+            .find(|r| r.path_only == "/bili/x/web-interface/nav")
+            .unwrap();
+        assert!(nav_req
+            .header("Cookie")
+            .unwrap_or("")
+            .contains("buvid3=SPI-VERIFY-B3"));
+
+        // 连接拒绝应携带可区分的 network/connect 标记（不含 cookie 字样）。
+        let dead_client = BiliClient::with_endpoints(BiliEndpoints::new(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+        ))
+        .unwrap();
+        let net_err = dead_client
+            .verify_cookie_login("SESSDATA=placeholder-offline")
+            .await
+            .unwrap_err();
+        let lower = net_err.to_string().to_lowercase();
+        assert!(
+            lower.contains("network") && lower.contains("connect"),
+            "network error should include distinguishable markers: {lower}"
+        );
+        assert!(
+            !lower.contains("cookie"),
+            "network error must not trigger auth rejection heuristic: {lower}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spi_buvid_and_space_dm_params_are_injected_and_cached() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/frontend/finger/spi" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"b_3": "SPI-B3-XYZinfoc", "b_4": "SPI-B4-ABC"}
+            })),
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/space/wbi/arc/search" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"list": {"vlist": [{
+                    "bvid": "BV1spi00000001",
+                    "title": "测试曲目",
+                    "author": "UP",
+                    "length": "3:30",
+                    "play": 100
+                }]}}
+            })),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = Settings::default();
+
+        let items = client
+            .wbi_space_videos(9666167, "", 1, "click", 10, true, &settings)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        let _ = client
+            .wbi_space_videos(9666167, "", 2, "click", 10, true, &settings)
+            .await
+            .unwrap();
+
+        // SPI 仅调用 1 次并缓存。
+        assert_eq!(server.count_path("/bili/x/frontend/finger/spi"), 1);
+        let space_req = server
+            .requests()
+            .into_iter()
+            .find(|r| r.path_only == "/bili/x/space/wbi/arc/search")
+            .unwrap();
+        let cookie = space_req.header("Cookie").unwrap_or("");
+        assert!(cookie.contains("buvid3=SPI-B3-XYZinfoc"));
+        assert!(cookie.contains("buvid4=SPI-B4-ABC"));
+        assert_eq!(space_req.query_param("platform").as_deref(), Some("web"));
+        assert_eq!(
+            space_req.query_param("web_location").as_deref(),
+            Some(SPACE_WEB_LOCATION)
+        );
+        assert!(space_req.query_param("dm_img_list").is_some());
+        assert!(space_req.query_param("dm_img_str").is_some());
+        assert!(space_req.query_param("dm_cover_img_str").is_some());
+        assert!(space_req.query_param("dm_img_inter").is_some());
+        assert!(space_req.query_param("w_rid").is_some());
+    }
+
+    #[tokio::test]
+    async fn risk_control_errors_propagate_in_discover_search_and_for_you_bails_early() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/space/wbi/arc/search" => {
+                MockResponse::json(json!({"code": -352, "message": "风控校验失败"}))
+            }
+            "/bili/x/web-interface/wbi/search/type" => {
+                MockResponse::json(json!({"code": -412, "message": "请求被拦截"}))
+            }
+            "/bili/x/web-interface/region/feed/rcmd" => {
+                MockResponse::json(json!({"code": -352, "message": "风控校验失败"}))
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let mut settings = test_settings();
+        settings.priority_ups = vec![
+            crate::library::PriorityUp { mid: 1, name: "UP1".to_string(), tag: "t".to_string() },
+            crate::library::PriorityUp { mid: 2, name: "UP2".to_string(), tag: "t".to_string() },
+        ];
+
+        // 1. 精选 UP 全失败时传播 -352 错误（不再返回 Ok([])）。
+        let ups_err = client
+            .fetch_recommend("ups", 1, "all", "click", &settings)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(ups_err.contains("-352"), "ups err: {ups_err}");
+        assert!(ups_err.contains("登录"), "ups err should suggest login: {ups_err}");
+
+        // 2. 搜索全部子请求失败时传播错误（不再返回 Ok([])）。
+        let search_err = client
+            .search_music("晴天", 1, "totalrank", &settings)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            search_err.contains("-412") || search_err.contains("-352"),
+            "search err: {search_err}"
+        );
+
+        // 3. for_you 首轮返回 -352 时立即早停（仅请求 1 轮 rcmd，不跑满 4 轮）。
+        let before_rcmd = server.count_path("/bili/x/web-interface/region/feed/rcmd");
+        let for_you_err = client
+            .fetch_recommend("for_you", 1, "all", "click", &settings)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(for_you_err.contains("-352"), "for_you err: {for_you_err}");
+        assert_eq!(
+            server.count_path("/bili/x/web-interface/region/feed/rcmd"),
+            before_rcmd + 1,
+            "for_you 首轮风控失败应立即早停"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_status_refresh_calls_nav_once_clears_expired_and_keeps_cache_on_network_err() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // mode: 0 = expired (-101), 1 = network/500 error, 2 = valid
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_for_mock = Arc::clone(&mode);
+        let server = MockServer::start(move |req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => match mode_for_mock.load(Ordering::SeqCst) {
+                0 => MockResponse::json(json!({"code": -101, "message": "账号未登录", "data": {"isLogin": false}})),
+                1 => MockResponse::text(502, "bad gateway"),
+                _ => MockResponse::json(nav_payload()),
+            },
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+
+        let mut settings = test_settings();
+        settings.user = Some(json!({"mid": 123456, "uname": "旧缓存用户"}));
+
+        // 1. Cookie 过期（-101）：refresh=true 仅请求 1 次 /nav，且清空 settings.user。
+        let expired = client.auth_status(true, &mut settings).await;
+        assert_eq!(server.count_path("/bili/x/web-interface/nav"), 1);
+        assert_eq!(expired["loggedIn"], Value::Bool(false));
+        assert_eq!(expired["hasCookie"], Value::Bool(true));
+        assert_eq!(expired["user"], Value::Null);
+        assert!(settings.user.is_none());
+
+        // 2. 有效态刷新恢复 settings.user。
+        mode.store(2, Ordering::SeqCst);
+        let valid = client.auth_status(true, &mut settings).await;
+        assert_eq!(server.count_path("/bili/x/web-interface/nav"), 2);
+        assert_eq!(valid["loggedIn"], Value::Bool(true));
+        assert_eq!(valid["user"]["uname"], json!("测试用户"));
+        assert!(settings.user.is_some());
+
+        // 3. 瞬态上游异常：refresh=true 保留既有缓存用户。
+        mode.store(1, Ordering::SeqCst);
+        let transient = client.auth_status(true, &mut settings).await;
+        assert_eq!(transient["loggedIn"], Value::Bool(true));
+        assert_eq!(transient["user"]["uname"], json!("测试用户"));
+        assert!(settings.user.is_some());
     }
 }

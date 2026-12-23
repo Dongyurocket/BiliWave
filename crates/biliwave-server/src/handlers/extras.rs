@@ -1,8 +1,9 @@
 //! 杂项路由处理器：图片代理、外部链接打开、链接解析、收藏夹与优先级 UP。
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use biliwave_core::bilibili::{BILI_ORIGIN, BILI_REFERER, BILI_USER_AGENT};
 use biliwave_core::CoreError;
 use futures_util::StreamExt;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{json, Value};
 use url::Url;
 
@@ -45,12 +47,16 @@ fn host_matches_allowed(host: &str, allowed: &str) -> bool {
     }
 }
 
-/// 判断 IP 是否属于回环、私网、链路本地（含云元数据 `169.254.169.254`）、保留或组播地址。
+/// 判断 IP 是否属于回环、私网、链路本地（含云元数据 `169.254.169.254`）、保留、NAT64 或组播地址（`CD-03`）。
 pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
-            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_this_network = octets[0] == 0; // 0.0.0.0/8
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10
+            let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0; // 192.0.0.0/24
+            let is_benchmarking = octets[0] == 198 && (octets[1] & 0xfe) == 18; // 198.18.0.0/15
+            let is_reserved_future = octets[0] >= 240; // 240.0.0.0/4 (incl. broadcast)
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -58,21 +64,104 @@ pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
+                || is_this_network
                 || is_cgnat
+                || is_ietf_protocol
+                || is_benchmarking
+                || is_reserved_future
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_forbidden_ip(IpAddr::V4(mapped));
             }
             let segments = v6.segments();
-            let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
-            let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+            // IPv4-compatible ::/96 (also covers :: and ::1)
+            let is_ipv4_compat = segments[0..6] == [0, 0, 0, 0, 0, 0];
+            // NAT64 well-known prefix 64:ff9b::/96 & local-use 64:ff9b:1::/48
+            let is_nat64 = segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && ((segments[2..6] == [0, 0, 0, 0]) || segments[2] == 0x0001);
+            let is_unique_local = (segments[0] & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (segments[0] & 0xffc0) == 0xfe80; // fe80::/10
+            let is_site_local = (segments[0] & 0xffc0) == 0xfec0; // fec0::/10
+            let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8; // 2001:db8::/32
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                || is_ipv4_compat
+                || is_nat64
                 || is_unique_local
                 || is_link_local
+                || is_site_local
+                || is_documentation
         }
+    }
+}
+
+/// 连接期强制校验解析结果 IP 的自定义 DNS 解析器，消除 DNS 重绑定 TOCTOU（`CD-03`）。
+pub(crate) struct SafeDnsResolver {
+    allowed_insecure_hosts: Vec<String>,
+    allow_insecure_for_tests: bool,
+}
+
+impl SafeDnsResolver {
+    pub(crate) fn new(
+        allowed_insecure_hosts: Vec<String>,
+        allow_insecure_for_tests: bool,
+    ) -> Self {
+        Self {
+            allowed_insecure_hosts,
+            allow_insecure_for_tests,
+        }
+    }
+
+    fn is_test_bypass_host(&self, raw_host: &str) -> bool {
+        if !self.allow_insecure_for_tests {
+            return false;
+        }
+        let normalized = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let host_for_ip = normalized
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&normalized);
+        self.allowed_insecure_hosts.iter().any(|allowed| {
+            host_matches_allowed(&normalized, allowed)
+                || host_matches_allowed(host_for_ip, allowed)
+        })
+    }
+}
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let bypass = self.is_test_bypass_host(&host);
+        Box::pin(async move {
+            let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !bypass && (normalized == "localhost" || normalized.ends_with(".localhost")) {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "禁止访问本机或内网地址",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "DNS 未返回任何有效地址",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !bypass && addrs.iter().any(|addr| is_forbidden_ip(addr.ip())) {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "禁止访问本机或内网地址",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
     }
 }
 
@@ -84,7 +173,7 @@ fn validate_image_content_type(raw: Option<&str>) -> Option<String> {
     Some(mime)
 }
 
-async fn validate_image_target(
+pub(crate) async fn validate_image_target(
     state: &AppState,
     url: &Url,
     require_hdslb_allowlist: bool,
@@ -106,16 +195,16 @@ async fn validate_image_target(
         .any(|allowed| host_matches_allowed(&raw_host, allowed) || host_matches_allowed(host_for_ip, allowed));
     let bypass_for_test = state.img_proxy_allow_insecure_for_tests && is_test_allowed;
 
-    if require_hdslb_allowlist {
-        if !is_hdslb && !is_test_allowed {
-            return Err(error_response(StatusCode::FORBIDDEN, "不允许代理该图片域名"));
-        }
-        if url.scheme() != "https" && !bypass_for_test {
-            return Err(error_response(
-                StatusCode::FORBIDDEN,
-                "图片代理仅允许 HTTPS 链接",
-            ));
-        }
+    if require_hdslb_allowlist && !is_hdslb && !is_test_allowed {
+        return Err(error_response(StatusCode::FORBIDDEN, "不允许代理该图片域名"));
+    }
+
+    // 生产环境下 /api/img_proxy、/api/cover/{id} 与外部媒体代理一律强制 HTTPS（CD-03）。
+    if url.scheme() != "https" && !bypass_for_test {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "仅允许 HTTPS 代理链接",
+        ));
     }
 
     if !bypass_for_test {
@@ -153,6 +242,72 @@ async fn validate_image_target(
         }
     }
     Ok(())
+}
+
+/// 校验外部媒体代理目标（`ytdlp` `directUrl` 与每跳重定向目标）：强制 HTTPS + 非私网 IP（`CD-03`）。
+pub(crate) async fn validate_external_media_target(
+    state: &AppState,
+    url: &Url,
+) -> Result<(), Response> {
+    validate_image_target(state, url, false).await
+}
+
+/// 针对 `HEAD /api/cover/{id}` 的未命中快速探测：不下载正文、不写盘，仅验证目标并透传响应头（`CD-16(b)`）。
+pub(crate) async fn head_safe_image(
+    state: &AppState,
+    url: &Url,
+    require_hdslb_allowlist: bool,
+) -> Result<(String, Option<String>), Response> {
+    validate_image_target(state, url, require_hdslb_allowlist).await?;
+
+    let request = state
+        .image_http
+        .head(url.as_str())
+        .header(reqwest::header::USER_AGENT, BILI_USER_AGENT)
+        .header(reqwest::header::REFERER, BILI_REFERER)
+        .header(reqwest::header::ORIGIN, BILI_ORIGIN)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    let response = request
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY.into_response())?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(error_response(StatusCode::FORBIDDEN, "禁止图片代理重定向"));
+    }
+    if status.as_u16() != 200 {
+        return Err(StatusCode::from_u16(status.as_u16())
+            .map(|code| code.into_response())
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()));
+    }
+
+    let raw_content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok());
+    let Some(content_type) = validate_image_content_type(raw_content_type) else {
+        return Err(error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "上游响应不是有效的图片类型",
+        ));
+    };
+
+    let content_length = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    if let Some(len) = content_length.as_deref().and_then(|t| t.parse::<u64>().ok()) {
+        if len > MAX_IMAGE_PROXY_BYTES as u64 {
+            return Err(error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "图片体积超过 10 MB 限制",
+            ));
+        }
+    }
+
+    Ok((content_type, content_length))
 }
 
 /// 安全拉取上游图片（防 SSRF、禁重定向、15s 超时、10 MB 上限与 `image/*` 严格校验）。
@@ -292,8 +447,44 @@ fn value_to_duration(value: Option<&Value>) -> i64 {
     }
 }
 
-/// 校验外部 `yt-dlp` 路径是否为合法可执行文件且非 `.bat`/`.cmd` 脚本（`C-P0-1` / `C-P2-3`）。
+/// 校验外部 `yt-dlp` 路径（`CD-06` / `DEC-4`）：
+/// 仅允许本地非 UNC 绝对路径，拒绝 `.bat`/`.cmd` 与目录穿越，要求主文件名为 `yt-dlp`（忽略大小写；Windows 仅允许 `.exe`）。
 pub(crate) fn validate_ytdlp_executable(path: &Path) -> Result<PathBuf, YtdlpError> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || raw.chars().any(|ch| ch.is_control()) {
+        return Err(YtdlpError::Failed("yt-dlp 路径包含非法控制字符".to_string()));
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err(YtdlpError::Failed(
+            "安全限制：禁止配置 UNC 或网络共享路径作为 yt-dlp 可执行文件".to_string(),
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(YtdlpError::Failed(
+            "安全限制：yt-dlp 路径必须是本地绝对路径".to_string(),
+        ));
+    }
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(YtdlpError::Failed(
+                    "安全限制：yt-dlp 路径禁止包含目录穿越片段 `..`".to_string(),
+                ));
+            }
+            #[cfg(windows)]
+            Component::Prefix(prefix) => {
+                use std::path::Prefix;
+                if !matches!(prefix.kind(), Prefix::Disk(_)) {
+                    return Err(YtdlpError::Failed(
+                        "安全限制：禁止配置 UNC、设备或非本地盘符路径作为 yt-dlp 可执行文件"
+                            .to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -301,20 +492,33 @@ pub(crate) fn validate_ytdlp_executable(path: &Path) -> Result<PathBuf, YtdlpErr
         .unwrap_or_default();
     if matches!(extension.as_str(), "cmd" | "bat") {
         return Err(YtdlpError::Failed(
-            "安全限制：禁止通过 cmd 执行 .bat/.cmd 脚本，请配置可执行文件".to_string(),
+            "安全限制：禁止通过 cmd 执行 .bat/.cmd 脚本，请配置 yt-dlp 可执行文件".to_string(),
         ));
     }
-    if !path.is_file() {
-        return Err(YtdlpError::Unavailable);
-    }
+
     #[cfg(target_os = "windows")]
     {
         if extension != "exe" {
             return Err(YtdlpError::Failed(
-                "安全限制：Windows 仅允许配置 .exe 可执行文件".to_string(),
+                "安全限制：Windows 仅允许配置 yt-dlp.exe 可执行文件".to_string(),
             ));
         }
     }
+
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !stem.eq_ignore_ascii_case("yt-dlp") {
+        return Err(YtdlpError::Failed(
+            "安全限制：仅允许配置名为 yt-dlp（Windows 为 yt-dlp.exe）的可执行文件".to_string(),
+        ));
+    }
+
+    if !path.is_file() {
+        return Err(YtdlpError::Unavailable);
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -326,6 +530,22 @@ pub(crate) fn validate_ytdlp_executable(path: &Path) -> Result<PathBuf, YtdlpErr
         }
     }
     Ok(path.to_path_buf())
+}
+
+/// 在 `PATCH /api/settings` 写入前校验 `ytDlpPath`（`CD-06`）：
+/// 空串视为清除；非空路径必须通过本地绝对路径 + 非 UNC + `yt-dlp` 文件名校验且文件存在。
+pub(crate) fn validate_ytdlp_setting_path(raw: &str) -> Result<Option<PathBuf>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match validate_ytdlp_executable(Path::new(trimmed)) {
+        Ok(valid) => Ok(Some(valid)),
+        Err(YtdlpError::Unavailable) => {
+            Err("配置的 yt-dlp 可执行文件不存在或不是普通文件".to_string())
+        }
+        Err(YtdlpError::Failed(message)) => Err(message),
+    }
 }
 
 /// 解析当前有效的 `yt-dlp` 路径：优先读取 `Settings.extra["ytDlpPath"]`，再回退 `ServerConfig.yt_dlp_path`（`C-P2-3`）。
@@ -381,6 +601,7 @@ pub(crate) async fn resolve_via_ytdlp(
             "--skip-download",
             "--no-playlist",
             "--no-warnings",
+            "--",
             url,
         ]);
     let child = command
@@ -554,5 +775,48 @@ pub(crate) async fn fav_items(
         }
         Err(CoreError::Upstream(message)) => error_response(StatusCode::BAD_GATEWAY, message),
         Err(err) => core_error_response(&err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_forbidden_ip_blocks_reserved_nat64_compat_and_allows_public() {
+        for forbidden in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::1",
+            "64:ff9b::7f00:1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = forbidden.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "expected forbidden IP: {forbidden}");
+        }
+
+        for allowed in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_forbidden_ip(ip), "expected allowed public IP: {allowed}");
+        }
     }
 }

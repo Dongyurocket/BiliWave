@@ -17,7 +17,8 @@ mod client;
 pub use client::{
     build_default_http_client, build_request_headers, clear_login_settings, render_qr_svg,
     BiliClient, BiliCookieLogin, BiliEndpoints, BiliHeaders, BiliUserProfile, QrLoginPoll,
-    QrLoginResponse, BILI_ORIGIN, BILI_REFERER, BILI_USER_AGENT,
+    QrLoginResponse, BILI_ACCEPT, BILI_ACCEPT_LANGUAGE, BILI_ORIGIN, BILI_REFERER,
+    BILI_USER_AGENT,
 };
 
 /// B 站 DASH 音频清晰度优先顺序（Hi-Res / Dolby / 192k / 132k / 64k）。
@@ -605,7 +606,7 @@ pub fn parse_description_chapters(description: &str, total_duration: i64) -> Vec
     chapters
 }
 
-/// 章节解析总入口：优先官方 `view_points`，不足 2 章时回退并追加简介时间戳。
+/// 章节解析总入口：优先官方 `view_points`，不足 2 章时以简介时间戳替换，并按起始时间升序排列。
 pub fn parse_chapters(
     view_points: &[Value],
     description: &str,
@@ -613,8 +614,12 @@ pub fn parse_chapters(
 ) -> Vec<Chapter> {
     let mut chapters = parse_view_point_chapters(view_points);
     if chapters.len() < 2 && !description.is_empty() {
-        chapters.extend(parse_description_chapters(description, total_duration));
+        let desc_chapters = parse_description_chapters(description, total_duration);
+        if !desc_chapters.is_empty() {
+            chapters = desc_chapters;
+        }
     }
+    chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
     chapters
 }
 
@@ -850,15 +855,22 @@ mod tests {
             ]
         );
 
-        // 官方章节不足 2 个时追加简介章节。
-        let combined = parse_chapters(&view_points[..1], desc, 4000);
-        assert_eq!(combined.len(), 4);
-        assert_eq!(combined[0].title, "开场");
-        assert_eq!(combined[1].title, "第一首");
+        // 官方章节不足 2 个时以简介章节替换（不与单条 view_point 混排），并按起始时间排序。
+        let replaced = parse_chapters(&view_points[..1], desc, 4000);
+        assert_eq!(replaced.len(), 3);
+        assert_eq!(replaced[0].title, "第一首");
+        assert_eq!(replaced[1].title, "第二首");
+        assert_eq!(replaced[2].title, "第三首");
 
-        // 官方章节充足时不使用简介。
-        let official_only = parse_chapters(&view_points, desc, 4000);
+        // 官方章节充足但乱序时按起始时间升序排列，且不使用简介。
+        let unsorted_view_points = vec![
+            json!({"type": 2, "from": 65.0, "to": 125.5, "content": "第二首"}),
+            json!({"type": 2, "from": 0.0, "to": 65.0, "content": " 开场 "}),
+        ];
+        let official_only = parse_chapters(&unsorted_view_points, desc, 4000);
         assert_eq!(official_only.len(), 2);
+        assert_eq!(official_only[0].title, "开场");
+        assert_eq!(official_only[1].title, "第二首");
 
         // 简介不足章节时由调用方报错，纯函数返回少于 2 条。
         assert!(parse_chapters(&[], "无时间行", 100).is_empty());

@@ -1,7 +1,7 @@
 //! 媒体相关路由处理器：封面、清晰度、视频流代理与音频流（本地/缓存/在线 Range）。
 
 use std::collections::HashMap;
-use std::path::Path as FsPath;
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -21,7 +21,10 @@ use tokio_util::sync::CancellationToken;
 const FILE_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 use crate::config::validate_http_url;
-use crate::handlers::extras::{fetch_safe_image, resolve_via_ytdlp, YtdlpError};
+use crate::handlers::extras::{
+    fetch_safe_image, head_safe_image, resolve_via_ytdlp, validate_external_media_target,
+    YtdlpError,
+};
 use crate::handlers::{
     core_error_message, error_response, is_safe_track_id, json_response,
 };
@@ -34,7 +37,7 @@ enum RangeOutcome {
     Unsatisfiable,
 }
 
-/// 解析单个 `Range: bytes=...` 区间（多段请求仅取第一段）。
+/// 解析单个 `Range: bytes=...` 区间（多段请求仅取第一段，单位大小写不敏感，`CD-17(d)`）。
 fn parse_range_header(value: Option<&str>, size: u64) -> RangeOutcome {
     let Some(value) = value else {
         return RangeOutcome::Full;
@@ -43,10 +46,13 @@ fn parse_range_header(value: Option<&str>, size: u64) -> RangeOutcome {
     if value.is_empty() {
         return RangeOutcome::Full;
     }
-    let Some(spec) = value.strip_prefix("bytes=") else {
+    let Some((unit, spec)) = value.split_once('=') else {
         // 非 bytes 单位按规范忽略 Range，返回完整内容。
         return RangeOutcome::Full;
     };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return RangeOutcome::Full;
+    }
     let first = spec.split(',').next().unwrap_or("").trim();
     if first.is_empty() {
         return RangeOutcome::Unsatisfiable;
@@ -210,7 +216,112 @@ async fn file_response(
 }
 
 fn is_retryable_upstream_status(status: reqwest::StatusCode) -> bool {
-    status.as_u16() == 403 || status.as_u16() == 410 || status.is_server_error()
+    matches!(status.as_u16(), 403 | 404 | 410) || status.is_server_error()
+}
+
+/// 安全拉取 `ytdlp` 外部直链流：每跳强制校验 HTTPS + 非私网 IP + 自定义防重绑定 DNS 解析器（`CD-03`）。
+async fn send_external_media_with_safe_redirects(
+    state: &AppState,
+    initial_url: &str,
+    headers: &BiliHeaders,
+    range: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(String, reqwest::Response), Response> {
+    const MAX_HOPS: usize = 5;
+    let mut current = validate_http_url(initial_url)
+        .ok_or_else(|| error_response(StatusCode::FORBIDDEN, "无效的外部媒体直链"))?;
+    for hop in 0..=MAX_HOPS {
+        if cancel.is_cancelled() {
+            return Err((StatusCode::BAD_GATEWAY, "Stream error: 服务正在关闭").into_response());
+        }
+        validate_external_media_target(state, &current).await?;
+        let mut request = apply_bili_headers(
+            state
+                .external_media_http
+                .get(current.as_str())
+                .header(reqwest::header::ACCEPT_ENCODING, "identity"),
+            headers,
+        );
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range);
+        }
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err((StatusCode::BAD_GATEWAY, "Stream error: 服务正在关闭").into_response());
+            }
+            result = request.send() => result.map_err(|err| {
+                (StatusCode::BAD_GATEWAY, format!("Stream error: {err}")).into_response()
+            })?,
+        };
+        if response.status().is_redirection() {
+            if hop >= MAX_HOPS {
+                return Err(error_response(StatusCode::FORBIDDEN, "外部媒体重定向次数过多"));
+            }
+            let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return Err(error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "外部媒体重定向缺少 Location",
+                ));
+            };
+            let next = current
+                .join(location)
+                .ok()
+                .and_then(|u| validate_http_url(u.as_str()))
+                .ok_or_else(|| error_response(StatusCode::FORBIDDEN, "外部媒体重定向目标无效"))?;
+            current = next;
+            continue;
+        }
+        return Ok((current.to_string(), response));
+    }
+    Err(error_response(StatusCode::FORBIDDEN, "外部媒体重定向次数过多"))
+}
+
+/// 纯词法校验 `candidate` 是否位于受管目录内（不探测目标文件是否存在，消除存在性侧信道，`CD-15`）。
+fn is_lexically_within_dir(candidate: &FsPath, managed_dir: &FsPath) -> bool {
+    let Ok(canon_dir) = std::fs::canonicalize(managed_dir) else {
+        return false;
+    };
+    let base = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(candidate),
+            Err(_) => return false,
+        }
+    };
+    let mut normalized = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return false;
+                }
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let dir_str = canon_dir.to_string_lossy();
+    let clean_dir = dir_str.strip_prefix(r"\\?\").unwrap_or(&dir_str);
+    let norm_str = normalized.to_string_lossy();
+    let clean_norm = norm_str.strip_prefix(r"\\?\").unwrap_or(&norm_str);
+    #[cfg(windows)]
+    {
+        let d = clean_dir.to_ascii_lowercase();
+        let n = clean_norm.to_ascii_lowercase();
+        n == d || n.starts_with(&format!("{d}\\")) || n.starts_with(&format!("{d}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        FsPath::new(clean_norm).starts_with(FsPath::new(clean_dir))
+    }
 }
 
 /// 依次尝试主链接与 `backup_urls`；遇网络错误或 403/410/5xx 自动切换下一候选，响应 `cancel` 立即中止。
@@ -332,9 +443,16 @@ fn get_track(state: &Arc<AppState>, id: &str) -> Option<Track> {
     store.get_track(id).cloned()
 }
 
-/// 更新曲目 cid 并保存（忽略保存失败，与基线一致）。
+/// 更新曲目 cid 并保存（先只读确认变更再调 `document_mut()`，避免无变更置脏，`CD-05`）。
 fn update_track_cid(state: &Arc<AppState>, id: &str, cid: i64) {
     let mut store = lock_unpoison(&state.store);
+    let needs_update = store
+        .get_track(id)
+        .map(|track| track.cid != cid)
+        .unwrap_or(false);
+    if !needs_update {
+        return;
+    }
     if let Some(track) = store
         .document_mut()
         .tracks
@@ -346,7 +464,8 @@ fn update_track_cid(state: &Arc<AppState>, id: &str, cid: i64) {
     }
 }
 
-/// `GET /api/cover/{id}`：优先命中本地封面缓存，未命中则代理拉取并原子落盘。
+/// `GET/HEAD /api/cover/{id}`：优先命中本地封面缓存，未命中则代理拉取并原子落盘；
+/// `HEAD` 未命中时不下载正文、不落盘，仅校验目标并透传响应头（`CD-16(b)`）。
 pub(crate) async fn cover(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -379,6 +498,31 @@ pub(crate) async fn cover(
     let Some(parsed) = validate_http_url(&cover_url) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
+    if method == Method::HEAD {
+        let (content_type, content_length) = match head_safe_image(&state, &parsed, false).await {
+            Ok(result) => result,
+            Err(response) => return response,
+        };
+        let mut response = Response::new(Body::empty());
+        let headers = response.headers_mut();
+        if let Ok(value) = HeaderValue::from_str(&content_type) {
+            headers.insert(header::CONTENT_TYPE, value);
+        }
+        if let Some(len) = content_length {
+            if let Ok(value) = HeaderValue::from_str(&len) {
+                headers.insert(header::CONTENT_LENGTH, value);
+            }
+        }
+        headers.insert(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+        return response;
+    }
     let (bytes, content_type) = match fetch_safe_image(&state, &parsed, false).await {
         Ok(result) => result,
         Err(response) => return response,
@@ -693,7 +837,7 @@ pub(crate) async fn stream(
     let head_only = method == Method::HEAD;
     let range_header = header_string(&headers, header::RANGE);
 
-    // 1. 本地导入音频（强制 canonicalize 并限制在受管 local_audio_dir 目录内，防越界读取）
+    // 1. 本地导入音频（先验受管目录边界再决定 403/404，消除受管目录外文件存在性探测，`CD-15`）
     if track.source == "local" {
         let Some(local_path) = track
             .local_path
@@ -702,11 +846,10 @@ pub(crate) async fn stream(
         else {
             return (StatusCode::NOT_FOUND, "Local file missing").into_response();
         };
-        let path = FsPath::new(local_path);
-        if !path.is_file() {
-            return (StatusCode::NOT_FOUND, "Local file missing").into_response();
-        }
         let Some(safe_path) = resolve_managed_local_path(local_path, &state.local_audio_dir) else {
+            if is_lexically_within_dir(FsPath::new(local_path), &state.local_audio_dir) {
+                return (StatusCode::NOT_FOUND, "Local file missing").into_response();
+            }
             return error_response(StatusCode::FORBIDDEN, "本地音频路径越界，已拒绝读取");
         };
         return file_response(
@@ -720,6 +863,10 @@ pub(crate) async fn stream(
     }
 
     let effective = state.effective_settings();
+    let has_explicit_qn = params
+        .get("qn")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
     let target_qn = match params.get("qn").map(|value| value.trim()) {
         Some(value) if !value.is_empty() => value.parse::<i64>().unwrap_or(0),
         _ => effective.preferred_qn,
@@ -737,7 +884,8 @@ pub(crate) async fn stream(
         None
     };
 
-    // 大会员缓存升级检查（仅 GET 执行，HEAD 不触发上游解析）：已有非 hires 缓存时尝试升级为 Hi-Res FLAC。
+    // 大会员缓存升级检查（仅 GET 执行，HEAD 不触发上游解析）：
+    // CD-11：绝不在 `.hires.m4a` 下载成功前删除现有 `.m4a`，低档副本留待新缓存原子落盘后再清理。
     if !head_only {
         if let Some(cached_path) = cached_audio.clone() {
             if track.source == "bilibili"
@@ -756,7 +904,6 @@ pub(crate) async fn stream(
                         .await
                     {
                         if info.ext == ".hires.m4a" {
-                            let _ = tokio::fs::remove_file(&cached_path).await;
                             cached_audio = None;
                         }
                     }
@@ -900,18 +1047,27 @@ pub(crate) async fn stream(
                 }
             };
 
-            if !info.quality.is_empty() && track.quality.as_deref() != Some(info.quality.as_str())
+            // CD-16(c) & CD-05：仅默认画质播放（非临时 `?qn=` 覆写）且确认有变更时才写回 `track.quality`。
+            if !has_explicit_qn
+                && !info.quality.is_empty()
+                && track.quality.as_deref() != Some(info.quality.as_str())
             {
                 let mut store = lock_unpoison(&state.store);
-                if let Some(stored) = store
-                    .document_mut()
-                    .tracks
-                    .iter_mut()
-                    .find(|stored| stored.id == id)
-                {
-                    stored.quality = Some(info.quality.clone());
+                let needs_update = store
+                    .get_track(&id)
+                    .map(|stored| stored.quality.as_deref() != Some(info.quality.as_str()))
+                    .unwrap_or(false);
+                if needs_update && !store.is_degraded_from_corrupt() {
+                    if let Some(stored) = store
+                        .document_mut()
+                        .tracks
+                        .iter_mut()
+                        .find(|stored| stored.id == id)
+                    {
+                        stored.quality = Some(info.quality.clone());
+                    }
+                    let _ = store.save();
                 }
-                let _ = store.save();
             }
             let quality_label = if !info.quality.is_empty() {
                 info.quality.clone()
@@ -955,9 +1111,9 @@ pub(crate) async fn stream(
                 }
             };
             let up_headers = base_bili_headers();
-            let (winning_url, upstream) = match send_upstream_candidates(
+            let (winning_url, upstream) = match send_external_media_with_safe_redirects(
                 &state,
-                &[direct.as_str()],
+                &direct,
                 &up_headers,
                 range_header.as_deref(),
                 &cancel,
@@ -965,10 +1121,7 @@ pub(crate) async fn stream(
             .await
             {
                 Ok(result) => result,
-                Err(err) => {
-                    return (StatusCode::BAD_GATEWAY, format!("Stream error: {err}"))
-                        .into_response()
-                }
+                Err(response) => return response,
             };
             (
                 winning_url,

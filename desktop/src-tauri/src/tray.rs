@@ -5,8 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use biliwave_core::{write_file_atomic, LibraryDocument};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, CloseRequestApi, Emitter, Manager, Runtime, Window, Wry};
@@ -79,37 +78,6 @@ pub fn load_desktop_prefs(library_file: &Path) -> DesktopPrefs {
 /// Convenience reader for `settings.closeToTray` (defaults to `true` when missing).
 pub fn load_close_to_tray_from_library(library_file: &Path) -> bool {
     load_desktop_prefs(library_file).close_to_tray
-}
-
-/// Atomically updates `settings.closeToTray` inside `library.json` while preserving all
-/// existing tracks, playlists, and settings fields.
-pub fn persist_close_to_tray_to_library(library_file: &Path, enabled: bool) -> Result<(), String> {
-    let mut doc: Value = match fs::read_to_string(library_file) {
-        Ok(raw) => serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| {
-            serde_json::to_value(LibraryDocument::default()).unwrap_or_else(|_| Value::Object(Map::new()))
-        }),
-        Err(_) => serde_json::to_value(LibraryDocument::default())
-            .unwrap_or_else(|_| Value::Object(Map::new())),
-    };
-
-    if !doc.is_object() {
-        doc = serde_json::to_value(LibraryDocument::default())
-            .unwrap_or_else(|_| Value::Object(Map::new()));
-    }
-
-    let root = doc.as_object_mut().ok_or_else(|| "invalid library document".to_string())?;
-    let settings = root
-        .entry("settings".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !settings.is_object() {
-        *settings = Value::Object(Map::new());
-    }
-    if let Some(settings_map) = settings.as_object_mut() {
-        settings_map.insert("closeToTray".to_string(), Value::Bool(enabled));
-    }
-
-    let serialized = serde_json::to_string_pretty(&doc).map_err(|err| err.to_string())?;
-    write_file_atomic(library_file, serialized.as_bytes()).map_err(|err| err.to_string())
 }
 
 /// Runtime state governing close-to-tray behavior and first-time tray hint (ADR-004 D3).
@@ -499,43 +467,6 @@ mod tests {
         assert!(load_close_to_tray_from_library(&missing));
         assert!(!load_desktop_prefs(&missing).tray_hint_shown);
         assert!(load_desktop_prefs(&missing).global_shortcuts_enabled);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn persist_and_reload_close_to_tray_preserves_existing_library_fields() {
-        let dir = unique_temp_dir("persist");
-        let lib_file = dir.join("library.json");
-        fs::write(
-            &lib_file,
-            r#"{
-              "version": 1,
-              "tracks": [{"id": "trk_1", "title": "Song"}],
-              "playlists": [],
-              "settings": {
-                "volume": 0.65,
-                "trayHintShown": true,
-                "globalShortcutsEnabled": false
-              }
-            }"#,
-        )
-        .expect("seed library.json");
-
-        persist_close_to_tray_to_library(&lib_file, false).expect("persist false");
-        let prefs = load_desktop_prefs(&lib_file);
-        assert!(!prefs.close_to_tray);
-        assert!(prefs.tray_hint_shown);
-        assert!(!prefs.global_shortcuts_enabled);
-
-        // Verify unrelated fields stayed intact.
-        let reloaded: Value =
-            serde_json::from_str(&fs::read_to_string(&lib_file).unwrap()).unwrap();
-        assert_eq!(reloaded["tracks"][0]["id"], "trk_1");
-        assert_eq!(reloaded["settings"]["volume"], 0.65);
-
-        persist_close_to_tray_to_library(&lib_file, true).expect("persist true");
-        assert!(load_close_to_tray_from_library(&lib_file));
 
         let _ = fs::remove_dir_all(&dir);
     }

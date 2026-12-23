@@ -24,11 +24,17 @@ const ALLOWED_LOCAL_EXTENSIONS: [&str; 7] = [
     ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".webm",
 ];
 
-/// `GET /api/health`：服务健康检查（`DEC-02`：保留 `version: "1.0.0"` 兼容冻结契约，新增 `appVersion` 与 `capabilities`）。
+/// `GET /api/health`：服务健康检查（`DEC-02`：保留 `version: "1.0.0"` 兼容冻结契约，新增 `appVersion`、`capabilities` 与损坏降级状态 `CD-05`）。
 pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
-    let tracks = {
+    let (tracks, degraded_from_corrupt, corrupt_backup_path) = {
         let store = lock_unpoison(&state.store);
-        store.tracks().len()
+        (
+            store.tracks().len(),
+            store.is_degraded_from_corrupt(),
+            store
+                .corrupt_backup_path()
+                .map(|path| path.to_string_lossy().to_string()),
+        )
     };
     let yt_dlp_configured = crate::handlers::extras::is_ytdlp_configured(&state);
     json_response(json!({
@@ -37,6 +43,8 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
         "version": "1.0.0",
         "appVersion": env!("CARGO_PKG_VERSION"),
         "tracks": tracks,
+        "degradedFromCorrupt": degraded_from_corrupt,
+        "corruptBackupPath": corrupt_backup_path,
         "capabilities": {
             "whisperTranscribe": false,
             "ytDlpConfigured": yt_dlp_configured,
@@ -44,11 +52,18 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
     }))
 }
 
-/// `GET /api/library`：返回脱敏设置、曲目（带缓存状态）与歌单。
+/// `GET /api/library`：返回脱敏设置、曲目（带缓存状态）、歌单与损坏降级保护状态（`CD-05`）。
 pub(crate) async fn get_library(State(state): State<Arc<AppState>>) -> Response {
-    let (tracks, playlists) = {
+    let (tracks, playlists, degraded_from_corrupt, corrupt_backup_path) = {
         let store = lock_unpoison(&state.store);
-        (store.tracks().to_vec(), store.playlists().to_vec())
+        (
+            store.tracks().to_vec(),
+            store.playlists().to_vec(),
+            store.is_degraded_from_corrupt(),
+            store
+                .corrupt_backup_path()
+                .map(|path| path.to_string_lossy().to_string()),
+        )
     };
     let enriched: Vec<EnrichedTrack> = tracks.iter().map(|track| state.enrich_track(track)).collect();
     let settings = state.settings_view();
@@ -58,6 +73,8 @@ pub(crate) async fn get_library(State(state): State<Arc<AppState>>) -> Response 
         "playlists": playlists,
         "settings": settings,
         "cache": cache,
+        "degradedFromCorrupt": degraded_from_corrupt,
+        "corruptBackupPath": corrupt_backup_path,
     }))
 }
 
@@ -424,11 +441,14 @@ pub(crate) async fn upload_local(
     if !pending_tracks.is_empty() {
         let save_result = {
             let mut store = lock_unpoison(&state.store);
+            let was_dirty = store.is_dirty();
             let added_ids: HashSet<String> =
                 pending_tracks.iter().map(|track| track.id.clone()).collect();
-            for track in &pending_tracks {
-                store.document_mut().tracks.insert(0, track.clone());
-            }
+            // 使用 splice(0..0, ..) 保持多文件上传原顺序 [A, B, C]，并在落盘失败回滚时恢复原始脏标记（CD-15）。
+            store
+                .document_mut()
+                .tracks
+                .splice(0..0, pending_tracks.iter().cloned());
             match store.save() {
                 Ok(()) => Ok(()),
                 Err(err) => {
@@ -436,6 +456,7 @@ pub(crate) async fn upload_local(
                         .document_mut()
                         .tracks
                         .retain(|track| !added_ids.contains(&track.id));
+                    store.set_dirty(was_dirty);
                     Err(err)
                 }
             }
@@ -507,24 +528,40 @@ pub(crate) async fn clean_names(
     let changed = {
         let mut store = lock_unpoison(&state.store);
         if let Some(ids) = &ids {
-            let mut changed = 0usize;
-            for track in store.document_mut().tracks.iter_mut() {
-                if !ids.contains(&track.id) {
-                    continue;
-                }
-                let (new_title, new_artist) = smart_clean_meta(&track.title, &track.artist);
-                if !new_title.is_empty()
-                    && (new_title != track.title
-                        || (!new_artist.is_empty() && new_artist != track.artist))
-                {
-                    track.title = new_title;
-                    if !new_artist.is_empty() {
-                        track.artist = new_artist;
+            // 先只读计算需要修改的条目，确认有真实变更后再调 document_mut()，避免无变更置脏（CD-05）。
+            let updates: Vec<(usize, String, Option<String>)> = store
+                .tracks()
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, track)| {
+                    if !ids.contains(&track.id) {
+                        return None;
                     }
-                    changed += 1;
-                }
-            }
+                    let (new_title, new_artist) = smart_clean_meta(&track.title, &track.artist);
+                    if !new_title.is_empty()
+                        && (new_title != track.title
+                            || (!new_artist.is_empty() && new_artist != track.artist))
+                    {
+                        let artist_update = if !new_artist.is_empty() {
+                            Some(new_artist)
+                        } else {
+                            None
+                        };
+                        Some((idx, new_title, artist_update))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let changed = updates.len();
             if changed > 0 {
+                let tracks_mut = &mut store.document_mut().tracks;
+                for (idx, new_title, new_artist) in updates {
+                    tracks_mut[idx].title = new_title;
+                    if let Some(artist) = new_artist {
+                        tracks_mut[idx].artist = artist;
+                    }
+                }
                 if let Err(err) = store.save() {
                     return core_error_response(&err);
                 }
@@ -586,36 +623,71 @@ pub(crate) async fn split_chapters(
 }
 
 /// `DELETE /api/tracks/{id}`：删除曲目、清理歌单引用与缓存/本地文件。
+///
+/// - 确认曲目存在前绝不调用 `document_mut()`（`CD-05`）；
+/// - 取消在途后台下载并在 `LibraryStore` 锁外于 `spawn_blocking` + `enforce_lock` 下清理文件（`CD-10`）。
 pub(crate) async fn delete_track(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let stats = {
+    let (removed_track, active_cache_keys) = {
         let mut store = lock_unpoison(&state.store);
-        // 双重防线（C-P1-1）：若本地曲目的 local_path 经 canonicalize 后不在受管 local_audio_dir 内，
-        // 先剥离该路径再删除曲目，确保绝不触碰受管目录外的任何文件。
-        if let Some(track) = store
-            .document_mut()
-            .tracks
-            .iter_mut()
-            .find(|track| track.id == id)
-        {
-            if let Some(local) = track.local_path.as_deref() {
-                if biliwave_core::resolve_managed_local_path(local, &state.local_audio_dir)
-                    .is_none()
-                {
-                    track.local_path = None;
-                }
-            }
+        let Some(index) = store.tracks().iter().position(|track| track.id == id) else {
+            return error_response(StatusCode::NOT_FOUND, "曲目不存在");
+        };
+        if store.is_degraded_from_corrupt() {
+            return core_error_response(&CoreError::InvalidArgument(
+                "曲库文件损坏，已进入只读保护模式以防覆盖原数据，请先恢复备份或在界面确认重建后再保存"
+                    .to_string(),
+            ));
         }
-        match store.delete_track(&id, &state.cache) {
-            Ok(stats) => stats,
-            Err(CoreError::NotFound(_)) => {
-                return error_response(StatusCode::NOT_FOUND, "曲目不存在")
-            }
-            Err(err) => return core_error_response(&err),
+        let prev_doc = store.document().clone();
+        let was_dirty = store.is_dirty();
+        let doc = store.document_mut();
+        let track = doc.tracks.remove(index);
+        for playlist in &mut doc.playlists {
+            playlist.track_ids.retain(|tid| tid != &id);
         }
+        if let Err(err) = store.save() {
+            *store.document_mut() = prev_doc;
+            store.set_dirty(was_dirty);
+            return core_error_response(&err);
+        }
+        let active_keys = store.active_cache_keys();
+        (track, active_keys)
     };
+
+    // 取消该曲目可能的在途后台下载，防止删曲后落盘孤儿缓存（CD-10）。
+    state.invalidate_cache_downloads();
+
+    let local_path = if removed_track.source == "local" {
+        removed_track
+            .local_path
+            .as_deref()
+            .filter(|local| {
+                biliwave_core::resolve_managed_local_path(local, &state.local_audio_dir).is_some()
+            })
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    let _enforce_guard = state.cache_tasks.enforce_lock.lock().await;
+    let cache = state.cache.clone();
+    let track_id = removed_track.id;
+    let cache_key = removed_track.cache_key;
+    let stats = tokio::task::spawn_blocking(move || {
+        cache.cleanup_track_files_with_refcheck(
+            &track_id,
+            cache_key.as_deref(),
+            local_path.as_deref(),
+            &active_cache_keys,
+        );
+        cache.compute_cache_stats()
+    })
+    .await
+    .unwrap_or_else(|_| state.cache.compute_cache_stats());
+
     json_response(json!({ "ok": true, "cache": stats }))
 }
 
@@ -701,8 +773,11 @@ fn apply_credential_update(
     }
 }
 
-/// `PATCH /api/settings`：先校验并提交设置补丁，再原子同步凭据存储，避免非法补丁脏写凭据（`C-P1-4`）；
-/// 传入空 `sessdata` 时同步清空 `settings.user` 并失效认证缓存（`C-P1-6`）。
+/// `PATCH /api/settings`：
+/// - 校验 `ytDlpPath`（本地非 UNC 绝对路径 + `yt-dlp` 文件名，`CD-06`）；
+/// - 支持 `acknowledgeCorruptLibrary: true` 显式解锁损坏降级保护态（`CD-05` / `DEC-4`，不新增 HTTP 路由）；
+/// - 仅在 `Mutex<LibraryStore>` 内提交设置文档，缓存限额淘汰在释放锁后于 `spawn_blocking` + `enforce_lock` 下执行（`CD-10`）；
+/// - 传入空 `sessdata` 时同步清空 `settings.user` 并失效认证缓存（`C-P1-6`）。
 pub(crate) async fn patch_settings(
     State(state): State<Arc<AppState>>,
     body: Bytes,
@@ -712,6 +787,52 @@ pub(crate) async fn patch_settings(
         Err(response) => return response,
     };
     let mut patch_map = map;
+
+    // 特殊一次性确认标志：用户确认从损坏降级态以空曲库继续并解锁保存（不写入 settings.extra）。
+    let acknowledge_corrupt = match patch_map.remove("acknowledgeCorruptLibrary") {
+        Some(Value::Bool(flag)) => flag,
+        Some(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "字段 `acknowledgeCorruptLibrary` 必须是布尔值",
+            )
+        }
+        None => false,
+    };
+
+    // CD-06：校验 ytDlpPath（空串或 null 视为清除，否则强制本地非 UNC 绝对路径 + yt-dlp 文件名）。
+    let mut clear_ytdlp_path = false;
+    if let Some(ytdlp_val) = patch_map.get("ytDlpPath").cloned() {
+        match ytdlp_val {
+            Value::Null => {
+                patch_map.remove("ytDlpPath");
+                clear_ytdlp_path = true;
+            }
+            Value::String(raw) => {
+                match crate::handlers::extras::validate_ytdlp_setting_path(&raw) {
+                    Ok(None) => {
+                        patch_map.remove("ytDlpPath");
+                        clear_ytdlp_path = true;
+                    }
+                    Ok(Some(valid)) => {
+                        patch_map.insert(
+                            "ytDlpPath".to_string(),
+                            Value::String(valid.to_string_lossy().to_string()),
+                        );
+                    }
+                    Err(message) => {
+                        return error_response(StatusCode::BAD_REQUEST, message);
+                    }
+                }
+            }
+            _ => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "字段 `ytDlpPath` 必须是字符串或 null",
+                );
+            }
+        }
+    }
 
     let sessdata_patch = patch_map.remove("sessdata").map(|value| {
         let text = credential_value_as_string(&value);
@@ -733,13 +854,31 @@ pub(crate) async fn patch_settings(
     }
 
     // 先快照当前设置并校验/应用非敏感补丁，失败时凭据存储零副作用。
-    let (prev_settings, cache) = {
+    let (prev_settings, max_cache_mb, degraded_from_corrupt) = {
         let mut store = lock_unpoison(&state.store);
-        let prev_settings = store.settings().clone();
-        match store.patch_settings(Value::Object(patch_map), &state.cache) {
-            Ok(result) => (prev_settings, result.cache),
-            Err(err) => return core_error_response(&err),
+        if acknowledge_corrupt {
+            if let Err(err) = store.acknowledge_corrupt_reset() {
+                return core_error_response(&err);
+            }
         }
+        let prev_settings = store.settings().clone();
+        if clear_ytdlp_path && store.settings().extra.contains_key("ytDlpPath") {
+            store.document_mut().settings.extra.remove("ytDlpPath");
+        }
+        let max_cache_mb = if !patch_map.is_empty() || clear_ytdlp_path {
+            match store.patch_settings_document(Value::Object(patch_map)) {
+                Ok((_, mc)) => mc,
+                Err(err) => {
+                    if clear_ytdlp_path {
+                        store.document_mut().settings = prev_settings;
+                    }
+                    return core_error_response(&err);
+                }
+            }
+        } else {
+            None
+        };
+        (prev_settings, max_cache_mb, store.is_degraded_from_corrupt())
     };
 
     let prev_sess = if sessdata_patch.is_some() {
@@ -794,12 +933,41 @@ pub(crate) async fn patch_settings(
         state.bili.clear_auth_caches();
     }
 
+    // CD-10：在释放 LibraryStore 锁后，经 enforce_lock + spawn_blocking 执行磁盘缓存淘汰与统计。
+    let cache = if let Some(mc) = max_cache_mb {
+        if mc == 0 {
+            state.invalidate_cache_downloads();
+        }
+        let _enforce_guard = state.cache_tasks.enforce_lock.lock().await;
+        let cache_mgr = state.cache.clone();
+        tokio::task::spawn_blocking(move || {
+            cache_mgr.enforce_cache_limit(mc);
+            cache_mgr.compute_cache_stats()
+        })
+        .await
+        .unwrap_or_else(|_| state.cache.compute_cache_stats())
+    } else {
+        let cache_mgr = state.cache.clone();
+        tokio::task::spawn_blocking(move || cache_mgr.compute_cache_stats())
+            .await
+            .unwrap_or_else(|_| state.cache.compute_cache_stats())
+    };
+
     let settings = state.settings_view();
-    json_response(json!({ "settings": settings, "cache": cache }))
+    json_response(json!({
+        "settings": settings,
+        "cache": cache,
+        "degradedFromCorrupt": degraded_from_corrupt,
+    }))
 }
 
-/// `POST /api/cache/clear`：清空音频缓存（含 `.part`）。
+/// `POST /api/cache/clear`：取消在途下载后在 `spawn_blocking` + `enforce_lock` 下清空音频缓存（`CD-10`）。
 pub(crate) async fn cache_clear(State(state): State<Arc<AppState>>) -> Response {
-    let cache = state.cache.clear_audio_cache();
+    state.invalidate_cache_downloads();
+    let _enforce_guard = state.cache_tasks.enforce_lock.lock().await;
+    let cache_mgr = state.cache.clone();
+    let cache = tokio::task::spawn_blocking(move || cache_mgr.clear_audio_cache())
+        .await
+        .unwrap_or_else(|_| state.cache.compute_cache_stats());
     json_response(json!({ "ok": true, "cache": cache }))
 }
