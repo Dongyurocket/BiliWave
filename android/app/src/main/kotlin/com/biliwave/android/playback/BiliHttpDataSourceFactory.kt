@@ -3,12 +3,17 @@ package com.biliwave.android.playback
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
+import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.HttpUtil
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSink
@@ -26,10 +31,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
 import java.io.IOException
+import java.io.InputStream
 import java.io.InterruptedIOException
 import java.net.URI
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.TimeUnit
 
 /**
  * Custom internal URI scheme for Media3 Timeline entries (`biliwave://track/{trackId}`),
@@ -194,6 +206,15 @@ object StreamResolutionRegistry {
     }
     private val forceRefreshPending = mutableSetOf<String>()
     private val listeners = CopyOnWriteArraySet<Listener>()
+    /**
+     * Secondary index `SimpleCache key -> canonical trackId` (`L-04`).
+     *
+     * Chapter slices and shared-cache tracks have `track.cacheKey != track.id`, so deriving the
+     * track ID by stripping the `bw_track_` prefix produced the shared key and lost every
+     * `backupUrls` / per-stream header entry. The index is populated both when a stream is
+     * resolved (where the real `DataSpec.key` is known) and when a MediaItem is built.
+     */
+    private val trackIdByCacheKey = HashMap<String, String>()
 
     fun addListener(listener: Listener) {
         listeners += listener
@@ -203,10 +224,16 @@ object StreamResolutionRegistry {
         listeners -= listener
     }
 
-    fun put(trackId: String, stream: ResolvedStream) {
+    fun put(trackId: String, stream: ResolvedStream, cacheKey: String? = null) {
         synchronized(lock) {
             resolvedByTrack[trackId] = stream
             forceRefreshPending.remove(trackId)
+            registerCacheKeyLocked(cacheKey, trackId)
+            registerCacheKeyLocked(MediaCacheManager.cacheKeyForTrackId(trackId), trackId)
+            if (trackIdByCacheKey.size > MAX_ENTRIES * 4) {
+                val liveIds = resolvedByTrack.keys
+                trackIdByCacheKey.entries.removeAll { it.value !in liveIds }
+            }
         }
         if (stream.headers.isNotEmpty()) {
             StreamHeaderRegistry.register(stream.url, stream.headers, trackId = trackId)
@@ -221,6 +248,25 @@ object StreamResolutionRegistry {
 
     fun getBackupUrls(trackId: String): List<String> = synchronized(lock) {
         resolvedByTrack[trackId]?.backupUrls.orEmpty()
+    }
+
+    /** Associates an arbitrary `SimpleCache` key with its canonical track ID (`L-04`). */
+    fun registerCacheKey(cacheKey: String?, trackId: String) {
+        if (cacheKey.isNullOrBlank() || trackId.isBlank()) return
+        synchronized(lock) { registerCacheKeyLocked(cacheKey, trackId) }
+    }
+
+    fun resolveTrackIdForKey(cacheKey: String?): String? {
+        if (cacheKey.isNullOrBlank()) return null
+        return synchronized(lock) { trackIdByCacheKey[cacheKey] }
+    }
+
+    /** Backup CDN URLs keyed by the real `SimpleCache` key (never assumptions about ID shape). */
+    fun getBackupUrlsForKey(cacheKey: String?): List<String> {
+        val trackId = resolveTrackIdForKey(cacheKey)
+            ?: cacheKey?.removePrefix(MediaCacheManager.CACHE_KEY_PREFIX)?.takeIf { it.isNotBlank() }
+            ?: return emptyList()
+        return getBackupUrls(trackId)
     }
 
     fun getValid(trackId: String, nowEpochSec: Long = System.currentTimeMillis() / 1000L): ResolvedStream? {
@@ -239,6 +285,7 @@ object StreamResolutionRegistry {
         synchronized(lock) {
             resolvedByTrack.remove(trackId)
             forceRefreshPending.add(trackId)
+            removeCacheKeysLocked(trackId)
         }
     }
 
@@ -252,6 +299,7 @@ object StreamResolutionRegistry {
         synchronized(lock) {
             resolvedByTrack.remove(trackId)
             forceRefreshPending.remove(trackId)
+            removeCacheKeysLocked(trackId)
         }
     }
 
@@ -259,7 +307,17 @@ object StreamResolutionRegistry {
         synchronized(lock) {
             resolvedByTrack.clear()
             forceRefreshPending.clear()
+            trackIdByCacheKey.clear()
         }
+    }
+
+    private fun registerCacheKeyLocked(cacheKey: String?, trackId: String) {
+        if (cacheKey.isNullOrBlank() || trackId.isBlank()) return
+        trackIdByCacheKey[cacheKey] = trackId
+    }
+
+    private fun removeCacheKeysLocked(trackId: String) {
+        trackIdByCacheKey.entries.removeAll { it.value == trackId }
     }
 }
 
@@ -277,37 +335,58 @@ class BiliHttpDataSourceFactory(
     private val gatewayProvider: () -> BiliWaveCoreGateway,
     private val cacheManager: MediaCacheManager,
     private val onCacheUpdated: (() -> Unit)? = null,
+    private val onCacheKeyUpdated: ((String) -> Unit)? = null,
+    private val streamingHttpClient: OkHttpClient = sharedStreamingOkHttpClient,
 ) : DataSource.Factory {
 
     private val appContext = context.applicationContext
     private val statsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val statsRefreshLock = Any()
+    private val pendingCacheKeys = linkedSetOf<String>()
     private var pendingStatsRefreshJob: Job? = null
 
-    private fun scheduleCacheStatsRefresh() {
+    /**
+     * Batch V6 §6.3: incremental single-key cache check replacing full-directory scans on every
+     * seek `close()`. Only triggers `cacheManager.refreshStats()` when a dirty key newly transitions
+     * to fully cached on disk, eliminating repeated `SimpleCache.keys` / `listFiles()` scans during
+     * scrubbing or seeking inside already-cached tracks.
+     */
+    private fun scheduleIncrementalCacheCheck(cacheKey: String) {
+        if (cacheKey.isBlank()) return
         synchronized(statsRefreshLock) {
+            pendingCacheKeys.add(cacheKey)
             pendingStatsRefreshJob?.cancel()
             pendingStatsRefreshJob = statsScope.launch {
                 delay(CACHE_STATS_DEBOUNCE_MS)
+                val keysToCheck = synchronized(statsRefreshLock) {
+                    val snapshot = pendingCacheKeys.toList()
+                    pendingCacheKeys.clear()
+                    snapshot
+                }
+                if (keysToCheck.isEmpty()) return@launch
                 runCatching {
-                    cacheManager.refreshStats()
-                    onCacheUpdated?.invoke()
+                    val knownFullKeys = cacheManager.cachedKeys.value
+                    val newlyCompletedKeys = keysToCheck.filter { key ->
+                        shouldRefreshFullCacheStats(
+                            cacheKey = key,
+                            knownFullyCachedKeys = knownFullKeys,
+                            isKeyFullyCachedOnDisk = { cacheManager.isKeyCachedOnDisk(it) },
+                        )
+                    }
+                    if (newlyCompletedKeys.isNotEmpty()) {
+                        cacheManager.refreshStats()
+                        newlyCompletedKeys.forEach { key -> onCacheKeyUpdated?.invoke(key) }
+                        onCacheUpdated?.invoke()
+                    }
                 }
             }
         }
     }
 
-    private val httpFactory: DefaultHttpDataSource.Factory = DefaultHttpDataSource.Factory()
-        .setUserAgent(BiliHeaderConstants.DEFAULT_USER_AGENT)
-        .setAllowCrossProtocolRedirects(true)
-        .setConnectTimeoutMs(15_000)
-        .setReadTimeoutMs(20_000)
-        .setDefaultRequestProperties(BiliHeaderConstants.defaultStreamHeaders())
-
     private val localDataSourceFactory = DefaultDataSource.Factory(appContext)
 
     private val streamingHttpFactory: DataSource.Factory = DataSource.Factory {
-        val perStreamHttp = PerStreamHeaderHttpDataSource(httpFactory)
+        val perStreamHttp = PerStreamHeaderHttpDataSource(streamingHttpClient)
         DefaultDataSource.Factory(appContext, DataSource.Factory { perStreamHttp }).createDataSource()
     }
 
@@ -326,8 +405,9 @@ class BiliHttpDataSourceFactory(
                 val resolved = cached ?: runBlockingWithResolveTimeout(STREAM_RESOLVE_TIMEOUT_MS) {
                     gatewayProvider().resolveAudioStream(trackId, forceRefresh = shouldForceRefresh)
                 }.also { fresh ->
-                    StreamResolutionRegistry.put(trackId, fresh)
+                    StreamResolutionRegistry.put(trackId, fresh, cacheKey = dataSpec.key)
                 }
+                StreamResolutionRegistry.registerCacheKey(dataSpec.key, trackId)
 
                 if (resolved.url.isBlank()) {
                     throw IOException("解析到空音频流地址")
@@ -367,8 +447,9 @@ class BiliHttpDataSourceFactory(
                         forceRefresh = shouldForceRefresh,
                     )
                 }.also { fresh ->
-                    StreamResolutionRegistry.put(previewId, fresh)
+                    StreamResolutionRegistry.put(previewId, fresh, cacheKey = dataSpec.key)
                 }
+                StreamResolutionRegistry.registerCacheKey(dataSpec.key, previewId)
                 if (resolved.url.isBlank()) {
                     throw IOException("解析到空音频流地址")
                 }
@@ -381,15 +462,12 @@ class BiliHttpDataSourceFactory(
     )
 
     override fun createDataSource(): DataSource {
-        val cacheSource = buildCacheDataSource()
-        val localSource = localDataSourceFactory.createDataSource()
-        val previewSource = previewResolvingFactory.createDataSource()
         return RoutingDataSource(
-            localSource = localSource,
-            cachedOnlineSource = cacheSource,
-            previewOnlineSource = previewSource,
+            localSourceFactory = { localDataSourceFactory.createDataSource() },
+            cachedOnlineSourceFactory = { buildCacheDataSource() },
+            previewOnlineSourceFactory = { previewResolvingFactory.createDataSource() },
             isAutoCacheEnabled = { cacheManager.isAutoCacheEnabled() },
-            onClosedAfterOnlineRead = { scheduleCacheStatsRefresh() },
+            onClosedAfterOnlineRead = { cacheKey -> scheduleIncrementalCacheCheck(cacheKey) },
         )
     }
 
@@ -415,76 +493,109 @@ class BiliHttpDataSourceFactory(
     /**
      * Routes `file://` and `content://` directly to local storage while sending `biliwave://`
      * and `http(s)://` through [CacheDataSource] -> [ResolvingDataSource].
+     *
+     * Batch V6 §6.3: all delegate DataSources are created lazily on first use so opening an online
+     * stream never allocates local/preview sources, and `close()` forwards only the opened `cacheKey`
+     * for single-key incremental cache checks.
      */
-    private class RoutingDataSource(
-        private val localSource: DataSource,
-        private val cachedOnlineSource: DataSource,
-        private val previewOnlineSource: DataSource,
+    internal class RoutingDataSource(
+        private val localSourceFactory: () -> DataSource,
+        private val cachedOnlineSourceFactory: () -> DataSource,
+        private val previewOnlineSourceFactory: () -> DataSource,
         private val isAutoCacheEnabled: () -> Boolean,
-        private val onClosedAfterOnlineRead: () -> Unit,
+        private val onClosedAfterOnlineRead: (cacheKey: String) -> Unit,
     ) : DataSource {
 
-        private var activeSource: DataSource = cachedOnlineSource
-        private var openedOnline: Boolean = false
         private val transferListeners = mutableListOf<TransferListener>()
+        private val initializedSources = mutableListOf<DataSource>()
+
+        private val localSource: DataSource by lazy(LazyThreadSafetyMode.NONE) {
+            attachTransferListeners(localSourceFactory())
+        }
+        private val cachedOnlineSource: DataSource by lazy(LazyThreadSafetyMode.NONE) {
+            attachTransferListeners(cachedOnlineSourceFactory())
+        }
+        private val previewOnlineSource: DataSource by lazy(LazyThreadSafetyMode.NONE) {
+            attachTransferListeners(previewOnlineSourceFactory())
+        }
+
+        private var activeSource: DataSource? = null
+        private var openedCacheKey: String? = null
+
+        private fun attachTransferListeners(source: DataSource): DataSource {
+            transferListeners.forEach { source.addTransferListener(it) }
+            initializedSources += source
+            return source
+        }
 
         override fun addTransferListener(transferListener: TransferListener) {
             transferListeners += transferListener
-            localSource.addTransferListener(transferListener)
-            cachedOnlineSource.addTransferListener(transferListener)
-            previewOnlineSource.addTransferListener(transferListener)
+            initializedSources.forEach { it.addTransferListener(transferListener) }
         }
 
         override fun open(dataSpec: DataSpec): Long {
             val scheme = dataSpec.uri.scheme?.lowercase()
             val isDirectLocal = scheme == "file" || scheme == "content"
             val isPreview = BiliWaveStreamUri.isPreviewUri(dataSpec.uri)
-            activeSource = when {
+            val target = when {
                 isDirectLocal -> localSource
                 isPreview -> previewOnlineSource
                 else -> cachedOnlineSource
             }
-            // AU-08: Only trigger debounced cache stats refresh when a cacheable online track opened.
-            openedOnline = !isDirectLocal && !isPreview && isAutoCacheEnabled()
-            return activeSource.open(dataSpec)
+            activeSource = target
+            // AU-08 / Batch V6: capture the exact cache key for single-key incremental checks.
+            openedCacheKey = if (!isDirectLocal && !isPreview && isAutoCacheEnabled()) {
+                dataSpec.key?.takeIf { it.isNotBlank() }
+                    ?: BiliWaveStreamUri.extractTrackId(dataSpec.uri)
+                        ?.let { MediaCacheManager.cacheKeyForTrackId(it) }
+            } else {
+                null
+            }
+            return target.open(dataSpec)
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-            activeSource.read(buffer, offset, length)
+            activeSource?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
 
-        override fun getUri(): Uri? = activeSource.uri
+        override fun getUri(): Uri? = activeSource?.uri
 
-        override fun getResponseHeaders(): Map<String, List<String>> = activeSource.responseHeaders
+        override fun getResponseHeaders(): Map<String, List<String>> =
+            activeSource?.responseHeaders ?: emptyMap()
 
         override fun close() {
-            val notify = openedOnline
-            openedOnline = false
+            val closedKey = openedCacheKey
+            openedCacheKey = null
             try {
-                activeSource.close()
+                activeSource?.close()
             } finally {
-                if (notify) {
-                    runCatching { onClosedAfterOnlineRead() }
+                if (!closedKey.isNullOrBlank()) {
+                    runCatching { onClosedAfterOnlineRead(closedKey) }
                 }
             }
         }
     }
 
     private class PerStreamHeaderHttpDataSource(
-        private val delegateFactory: DefaultHttpDataSource.Factory,
+        private val callFactory: Call.Factory,
     ) : DataSource {
 
-        private var activeSource: DefaultHttpDataSource = delegateFactory.createDataSource()
+        private var activeSource: OkHttpStreamDataSource? = null
         private val transferListeners = mutableListOf<TransferListener>()
 
         override fun addTransferListener(transferListener: TransferListener) {
             transferListeners += transferListener
-            activeSource.addTransferListener(transferListener)
+            activeSource?.addTransferListener(transferListener)
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val trackId = dataSpec.key?.removePrefix(MediaCacheManager.CACHE_KEY_PREFIX)
+            // L-04: resolve the canonical track ID through the cacheKey index so chapter slices
+            // (`cacheKey != trackId`) still get their backups & per-stream headers.
+            val cacheKey = dataSpec.key
+            val trackId = StreamResolutionRegistry.resolveTrackIdForKey(cacheKey)
+                ?: cacheKey?.removePrefix(MediaCacheManager.CACHE_KEY_PREFIX)?.takeIf { it.isNotBlank() }
             val primaryUrl = dataSpec.uri.toString()
-            val backupUrls = trackId?.let { StreamResolutionRegistry.getBackupUrls(it) }.orEmpty()
+            val backupUrls = StreamResolutionRegistry.getBackupUrlsForKey(cacheKey)
+                .ifEmpty { trackId?.let { StreamResolutionRegistry.getBackupUrls(it) }.orEmpty() }
             return openWithBackupFallback(primaryUrl, backupUrls) { candidateUrl ->
                 val candidateSpec = if (candidateUrl == primaryUrl) {
                     dataSpec
@@ -492,7 +603,7 @@ class BiliHttpDataSourceFactory(
                     dataSpec.buildUpon().setUri(Uri.parse(candidateUrl)).build()
                 }
                 val headers = StreamHeaderRegistry.resolveForUrl(candidateUrl, trackId = trackId)
-                val source = delegateFactory.createDataSource()
+                val source = OkHttpStreamDataSource(callFactory)
                 headers.forEach { (key, value) ->
                     source.setRequestProperty(key, value)
                 }
@@ -509,14 +620,232 @@ class BiliHttpDataSourceFactory(
         }
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-            activeSource.read(buffer, offset, length)
+            activeSource?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
 
-        override fun getUri(): Uri? = activeSource.uri
+        override fun getUri(): Uri? = activeSource?.uri
 
-        override fun getResponseHeaders(): Map<String, List<String>> = activeSource.responseHeaders
+        override fun getResponseHeaders(): Map<String, List<String>> =
+            activeSource?.responseHeaders ?: emptyMap()
 
         override fun close() {
-            activeSource.close()
+            activeSource?.close()
+            activeSource = null
+        }
+    }
+
+    /**
+     * Lightweight Media3 [HttpDataSource] backed by a shared HTTP/2 [OkHttpClient] connection pool
+     * (`Batch V6 §6.3`), eliminating per-stream `HttpURLConnection` TLS handshakes without pulling
+     * an extra uncached `media3-datasource-okhttp` Maven artifact.
+     */
+    private class OkHttpStreamDataSource(
+        private val callFactory: Call.Factory,
+    ) : BaseDataSource(/* isNetwork = */ true), HttpDataSource {
+
+        private val requestProperties = LinkedHashMap<String, String>(
+            BiliHeaderConstants.defaultStreamHeaders(),
+        )
+        private var dataSpec: DataSpec? = null
+        private var response: Response? = null
+        private var responseInputStream: InputStream? = null
+        private var opened: Boolean = false
+        private var bytesToRead: Long = C.LENGTH_UNSET.toLong()
+        private var bytesRead: Long = 0L
+
+        override fun setRequestProperty(name: String, value: String) {
+            requestProperties[name] = value
+        }
+
+        override fun clearRequestProperty(name: String) {
+            requestProperties.remove(name)
+        }
+
+        override fun clearAllRequestProperties() {
+            requestProperties.clear()
+        }
+
+        override fun getResponseCode(): Int = response?.code ?: -1
+
+        override fun getResponseHeaders(): Map<String, List<String>> =
+            response?.headers?.toMultimap() ?: emptyMap()
+
+        override fun getUri(): Uri? =
+            response?.request?.url?.toString()?.let { Uri.parse(it) } ?: dataSpec?.uri
+
+        override fun open(dataSpec: DataSpec): Long {
+            this.dataSpec = dataSpec
+            bytesRead = 0L
+            bytesToRead = 0L
+            transferInitializing(dataSpec)
+
+            val request = buildOkHttpRequest(dataSpec)
+            val execResponse = try {
+                callFactory.newCall(request).execute()
+            } catch (e: IOException) {
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    e,
+                    dataSpec,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                )
+            }
+            response = execResponse
+            val responseCode = execResponse.code
+            val headers = execResponse.headers.toMultimap()
+
+            if (!execResponse.isSuccessful) {
+                if (responseCode == 416) {
+                    val documentSize = HttpUtil.getDocumentSize(execResponse.header("Content-Range"))
+                    if (dataSpec.position == documentSize) {
+                        opened = true
+                        transferStarted(dataSpec)
+                        return if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else 0L
+                    }
+                    closeConnectionQuietly()
+                    throw HttpDataSource.InvalidResponseCodeException(
+                        responseCode,
+                        execResponse.message,
+                        DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE),
+                        headers,
+                        dataSpec,
+                        Util.EMPTY_BYTE_ARRAY,
+                    )
+                }
+                val errorBody = runCatching { execResponse.body?.bytes() }.getOrNull() ?: Util.EMPTY_BYTE_ARRAY
+                closeConnectionQuietly()
+                throw HttpDataSource.InvalidResponseCodeException(
+                    responseCode,
+                    execResponse.message,
+                    null,
+                    headers,
+                    dataSpec,
+                    errorBody,
+                )
+            }
+
+            val bytesToSkip = if (responseCode == 200 && dataSpec.position != 0L) {
+                dataSpec.position
+            } else {
+                0L
+            }
+            bytesToRead = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                dataSpec.length
+            } else {
+                val contentLength = execResponse.body?.contentLength() ?: C.LENGTH_UNSET.toLong()
+                if (contentLength != C.LENGTH_UNSET.toLong()) {
+                    (contentLength - bytesToSkip).coerceAtLeast(0L)
+                } else {
+                    C.LENGTH_UNSET.toLong()
+                }
+            }
+            responseInputStream = execResponse.body?.byteStream()
+            opened = true
+            transferStarted(dataSpec)
+
+            if (bytesToSkip > 0L) {
+                try {
+                    skipFully(bytesToSkip, dataSpec)
+                } catch (e: HttpDataSource.HttpDataSourceException) {
+                    closeConnectionQuietly()
+                    throw e
+                } catch (e: IOException) {
+                    closeConnectionQuietly()
+                    throw HttpDataSource.HttpDataSourceException.createForIOException(
+                        e,
+                        dataSpec,
+                        HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                    )
+                }
+            }
+            return bytesToRead
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, readLength: Int): Int {
+            if (readLength == 0) return 0
+            val spec = dataSpec ?: return C.RESULT_END_OF_INPUT
+            val effectiveReadLength = if (bytesToRead != C.LENGTH_UNSET.toLong()) {
+                val bytesRemaining = bytesToRead - bytesRead
+                if (bytesRemaining <= 0L) return C.RESULT_END_OF_INPUT
+                minOf(readLength.toLong(), bytesRemaining).toInt()
+            } else {
+                readLength
+            }
+            val stream = responseInputStream ?: return C.RESULT_END_OF_INPUT
+            val read = try {
+                stream.read(buffer, offset, effectiveReadLength)
+            } catch (e: IOException) {
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    e,
+                    spec,
+                    HttpDataSource.HttpDataSourceException.TYPE_READ,
+                )
+            }
+            if (read == -1) return C.RESULT_END_OF_INPUT
+            bytesRead += read
+            bytesTransferred(read)
+            return read
+        }
+
+        override fun close() {
+            if (opened) {
+                opened = false
+                transferEnded()
+                closeConnectionQuietly()
+            } else {
+                closeConnectionQuietly()
+            }
+            dataSpec = null
+        }
+
+        private fun buildOkHttpRequest(dataSpec: DataSpec): Request {
+            val builder = Request.Builder().url(dataSpec.uri.toString())
+            val mergedHeaders = LinkedHashMap<String, String>(requestProperties.size + dataSpec.httpRequestHeaders.size)
+            mergedHeaders.putAll(requestProperties)
+            mergedHeaders.putAll(dataSpec.httpRequestHeaders)
+            mergedHeaders.forEach { (key, value) ->
+                builder.header(key, value)
+            }
+            HttpUtil.buildRangeRequestHeader(dataSpec.position, dataSpec.length)?.let { range ->
+                builder.header("Range", range)
+            }
+            if (!dataSpec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP)) {
+                builder.header("Accept-Encoding", "identity")
+            }
+            when (dataSpec.httpMethod) {
+                DataSpec.HTTP_METHOD_HEAD -> builder.head()
+                else -> builder.get()
+            }
+            return builder.build()
+        }
+
+        private fun skipFully(bytesToSkip: Long, spec: DataSpec) {
+            var remaining = bytesToSkip
+            val skipBuffer = ByteArray(4096)
+            val stream = responseInputStream ?: throw HttpDataSource.HttpDataSourceException(
+                spec,
+                PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+            )
+            while (remaining > 0L) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedIOException()
+                }
+                val read = stream.read(skipBuffer, 0, minOf(remaining, skipBuffer.size.toLong()).toInt())
+                if (read == -1) {
+                    throw HttpDataSource.HttpDataSourceException(
+                        spec,
+                        PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                        HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+                    )
+                }
+                remaining -= read
+            }
+        }
+
+        private fun closeConnectionQuietly() {
+            runCatching { responseInputStream?.close() }
+            responseInputStream = null
+            runCatching { response?.close() }
+            response = null
         }
     }
 
@@ -524,6 +853,35 @@ class BiliHttpDataSourceFactory(
         const val STREAM_RESOLVE_TIMEOUT_MS = 15_000L
         private const val CACHE_STATS_DEBOUNCE_MS = 350L
         private val BACKUP_FALLBACK_HTTP_CODES = setOf(403, 404, 410)
+
+        /**
+         * Process-shared HTTP/2 [OkHttpClient] connection pool reused across all audio streams
+         * (`Batch V6 §6.3`), avoiding per-track TCP + TLS setup overhead on Bilibili CDN nodes.
+         */
+        internal val sharedStreamingOkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+        }
+
+        /**
+         * Pure decision predicate for single-key incremental cache updates (`Batch V6 §6.3`):
+         * returns `true` ONLY when [cacheKey] is non-blank, not yet recorded in [knownFullyCachedKeys],
+         * and is now fully cached on disk.
+         */
+        internal fun shouldRefreshFullCacheStats(
+            cacheKey: String?,
+            knownFullyCachedKeys: Set<String>,
+            isKeyFullyCachedOnDisk: (String) -> Boolean,
+        ): Boolean {
+            if (cacheKey.isNullOrBlank()) return false
+            if (knownFullyCachedKeys.contains(cacheKey)) return false
+            return isKeyFullyCachedOnDisk(cacheKey)
+        }
 
         /**
          * Bounded blocking stream resolution (`AU-08`) mapping timeout/cancellation to

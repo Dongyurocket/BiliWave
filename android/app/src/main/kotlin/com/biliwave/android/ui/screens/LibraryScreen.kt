@@ -1,8 +1,11 @@
 package com.biliwave.android.ui.screens
 
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -12,20 +15,21 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,8 +40,11 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -45,13 +52,13 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Link
@@ -66,13 +73,11 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -80,6 +85,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
@@ -98,14 +104,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.biliwave.android.core.CollectionProgress
 import com.biliwave.android.core.LibraryCollectionGrouper
 import com.biliwave.android.core.LibraryCollectionItem
@@ -113,32 +122,36 @@ import com.biliwave.android.core.LibraryCollectionKind
 import com.biliwave.android.core.LibraryDisplayEntry
 import com.biliwave.android.core.LibraryFilterTab
 import com.biliwave.android.core.ResolvedBiliCandidate
+import com.biliwave.android.core.ShareUrlExtractor
 import com.biliwave.android.core.TrackItem
+import com.biliwave.android.playback.BiliImageHeaders
 import com.biliwave.android.playback.PlaybackProgressState
-import androidx.activity.compose.BackHandler
-import androidx.compose.material3.ButtonDefaults
-import com.biliwave.android.ui.MainTab
 import com.biliwave.android.ui.BiliWaveUiState
 import com.biliwave.android.ui.BiliWaveViewModel
 import com.biliwave.android.ui.LibrarySortOrder
+import com.biliwave.android.ui.MainTab
 import com.biliwave.android.ui.components.AddToPlaylistDialog
 import com.biliwave.android.ui.components.ArtworkThumb
 import com.biliwave.android.ui.components.BiliWaveBatchAction
 import com.biliwave.android.ui.components.BiliWaveBatchBar
 import com.biliwave.android.ui.components.BiliWaveCircleIconButton
+import com.biliwave.android.ui.components.BiliWaveDestructiveButton
 import com.biliwave.android.ui.components.BiliWaveDialog
 import com.biliwave.android.ui.components.BiliWaveEmptyState
 import com.biliwave.android.ui.components.BiliWaveFilterChip
 import com.biliwave.android.ui.components.BiliWaveModalSheet
 import com.biliwave.android.ui.components.BiliWaveMultiSelectTopBar
 import com.biliwave.android.ui.components.BiliWavePlayPillButton
+import com.biliwave.android.ui.components.BiliWavePrimaryButton
 import com.biliwave.android.ui.components.BiliWaveSearchBar
+import com.biliwave.android.ui.components.BiliWaveSecondaryButton
 import com.biliwave.android.ui.components.BiliWaveSwipeActionRow
 import com.biliwave.android.ui.components.BiliWaveTopBar
 import com.biliwave.android.ui.components.BiliWaveTrackRow
 import com.biliwave.android.ui.components.DrawerMetaBadge
 import com.biliwave.android.ui.components.DrawerQuickActionTile
 import com.biliwave.android.ui.components.DrawerSheetActionRow
+import com.biliwave.android.ui.components.LocalSwipeRowCoordinator
 import com.biliwave.android.ui.components.SoftCardContainer
 import com.biliwave.android.ui.components.SwipeAction
 import com.biliwave.android.ui.components.TrimEditorDialog
@@ -147,12 +160,15 @@ import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveSpacing
 import com.biliwave.android.ui.theme.BiliWaveTextStyles
 import com.biliwave.android.ui.theme.BiliWaveTheme
+import com.biliwave.android.ui.theme.rememberBiliWaveHaptics
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
- * Pure rotation-safety decision helper for [ImportBilibiliDialog] (`AU-17`):
+ * Pure rotation-safety decision helper for [ImportMusicBottomSheet] / [ImportBilibiliDialog] (`AU-17`):
  * resets selection & custom album title ONLY when a brand-new resolve session completes
  * (`resolveSessionId != lastAppliedSessionId`), preserving user edits across configuration changes.
  */
@@ -161,6 +177,107 @@ internal fun shouldResetImportDialogState(
     lastAppliedSessionId: Long,
     hasCandidates: Boolean,
 ): Boolean = hasCandidates && resolveSessionId != lastAppliedSessionId
+
+/** Pure clipboard Bilibili URL detector backed by [ShareUrlExtractor]. */
+internal fun detectClipboardBiliUrl(clipboardText: String?): String? =
+    ShareUrlExtractor.extract(clipboardText)
+
+/** Pure visibility predicate for the dismissible clipboard quick-import banner. */
+internal fun shouldShowClipboardBanner(
+    detectedUrl: String?,
+    dismissedUrl: String?,
+    multiSelectMode: Boolean,
+): Boolean = !multiSelectMode && !detectedUrl.isNullOrBlank() && detectedUrl != dismissedUrl
+
+/**
+ * Formats a single-track subtitle with resume progress placed FIRST so long artist names
+ * never push or truncate the resume position off-screen.
+ */
+internal fun buildSingleTrackSubtitle(
+    track: TrackItem,
+    trackProgress: CollectionProgress?,
+): String = buildString {
+    if (trackProgress != null && !trackProgress.completed && trackProgress.lastPositionMs > 0L) {
+        append("续播 ")
+        append(formatMs(trackProgress.lastPositionMs))
+        append(" · ")
+    }
+    append(track.artist)
+    if (track.duration > 0L) {
+        append(" · ")
+        append(formatMs(track.duration * 1000L))
+    }
+    if (!track.quality.isNullOrBlank() && track.quality.contains("Hi-Res", ignoreCase = true)) {
+        append(" · Hi-Res")
+    }
+}
+
+/**
+ * On-demand index lookup for locating the active or resumed episode inside a collection detail
+ * sheet (`§6.1` — replaces per-frame `locateIndexMap` allocations in Composition).
+ */
+internal fun resolveCollectionLocateIndex(
+    parts: List<TrackItem>,
+    currentTrackId: String?,
+    progress: CollectionProgress?,
+): Int {
+    if (parts.isEmpty()) return -1
+    if (!currentTrackId.isNullOrBlank()) {
+        val currentIdx = parts.indexOfFirst { it.id == currentTrackId }
+        if (currentIdx >= 0) return currentIdx
+    }
+    val resumedId = progress?.lastTrackId
+    if (!resumedId.isNullOrBlank()) {
+        val resumedIdx = parts.indexOfFirst { it.id == resumedId }
+        if (resumedIdx >= 0) return resumedIdx
+    }
+    return -1
+}
+
+internal data class CleanNamePreviewItem(
+    val trackId: String,
+    val oldTitle: String,
+    val newTitle: String,
+    val oldArtist: String,
+    val newArtist: String,
+)
+
+/** Computes affected tracks and example diffs for the「智能洗歌名」preview dialog. */
+internal fun computeCleanNamePreviews(tracks: List<TrackItem>): List<CleanNamePreviewItem> {
+    return tracks.mapNotNull { track ->
+        val (cleanTitle, cleanArtist) = BiliWaveViewModel.smartExtractMeta(track.title, track.artist)
+        val titleChanged = cleanTitle.isNotBlank() && cleanTitle != track.title.trim()
+        val artistChanged = cleanArtist.isNotBlank() && cleanArtist != track.artist.trim()
+        if (!titleChanged && !artistChanged) {
+            null
+        } else {
+            CleanNamePreviewItem(
+                trackId = track.id,
+                oldTitle = track.title,
+                newTitle = if (titleChanged) cleanTitle else track.title,
+                oldArtist = track.artist,
+                newArtist = if (artistChanged) cleanArtist else track.artist,
+            )
+        }
+    }
+}
+
+private fun readClipboardBiliUrl(context: Context): String? = runCatching {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        ?: return@runCatching null
+    if (!clipboard.hasPrimaryClip()) return@runCatching null
+    val desc = clipboard.primaryClipDescription
+    if (desc != null &&
+        !desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) &&
+        !desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+    ) {
+        return@runCatching null
+    }
+    val clip = clipboard.primaryClip ?: return@runCatching null
+    if (clip.itemCount <= 0) return@runCatching null
+    val text = clip.getItemAt(0)?.coerceToText(context)?.toString()
+    detectClipboardBiliUrl(text)
+}.getOrNull()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -202,12 +319,25 @@ fun LibraryScreen(
     onSyncCollectionParts: (LibraryCollectionItem) -> Unit = {},
     onSelectionModeChanged: (Boolean) -> Unit = {},
     progressStateFlow: StateFlow<PlaybackProgressState>? = null,
+    collectionProgressFlow: StateFlow<Map<String, CollectionProgress>>? = null,
     pendingExpandCollectionKey: String? = null,
     onConsumePendingExpandCollectionKey: () -> Unit = {},
+    isAudioPlaying: Boolean = isPlaying,
+    activeCollectionKey: String? = null,
+    onActiveCollectionKeyChange: ((String?) -> Unit)? = null,
+    onQuickImportClipboardUrl: ((String) -> Unit)? = null,
 ) {
     val palette = BiliWaveTheme.colors
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val swipeCoordinator = LocalSwipeRowCoordinator.current
+    val haptics = rememberBiliWaveHaptics()
+    val emptyProgressFlow = remember { MutableStateFlow<Map<String, CollectionProgress>>(emptyMap()) }
+    val collectionProgressMap by (collectionProgressFlow ?: emptyProgressFlow).collectAsStateWithLifecycle()
+
+    val trackCoverSizePx = with(density) { 48.dp.roundToPx().coerceAtLeast(1) }
+    val sheetCoverSizePx = with(density) { 52.dp.roundToPx().coerceAtLeast(1) }
 
     val hasAnyCollections = remember(state.tracks) {
         LibraryCollectionGrouper.hasAnyCollections(state.tracks)
@@ -239,9 +369,6 @@ fun LibraryScreen(
         )
     }
 
-    var manuallyCollapsedSearchKeys by rememberSaveable(state.librarySearchQuery) {
-        mutableStateOf(emptyList<String>())
-    }
     var showAllMatchedCollectionKeys by rememberSaveable(state.librarySearchQuery) {
         mutableStateOf(emptyList<String>())
     }
@@ -258,9 +385,10 @@ fun LibraryScreen(
         }
     }
     fun progressFor(key: String): CollectionProgress? {
-        val progress = state.collectionProgressMap[key] ?: return null
+        val progress = collectionProgressMap[key] ?: return null
         return chapterNumbers[progress.lastTrackId]?.let { progress.copy(lastPage = it) } ?: progress
     }
+
     val displayEntries = remember(filteredEntries, members, showAllMatchedCollectionKeys, state.reversedCollectionKeys) {
         filteredEntries.map { entry ->
             if (entry !is LibraryDisplayEntry.Collection || entry.collection.key !in showAllMatchedCollectionKeys) {
@@ -268,7 +396,9 @@ fun LibraryScreen(
             } else {
                 val col = entry.collection
                 val full = LibraryCollectionGrouper.sortCollectionTracks(
-                    members[col.key] ?: col.tracks, col.kind, reversed = col.key in state.reversedCollectionKeys,
+                    members[col.key] ?: col.tracks,
+                    col.kind,
+                    reversed = col.key in state.reversedCollectionKeys,
                 )
                 LibraryDisplayEntry.Collection(col.copy(tracks = full, showingMatchedOnly = false))
             }
@@ -287,15 +417,40 @@ fun LibraryScreen(
         displayEntries.filterIsInstance<LibraryDisplayEntry.Collection>()
             .associate { it.collection.key to it.collection }
     }
+    fun resolveCollection(key: String): LibraryCollectionItem? {
+        collectionByKey[key]?.let { return it }
+        val groupTracks = members[key]?.takeIf { it.size >= 2 } ?: return null
+        return LibraryCollectionGrouper.findCollectionForTrack(
+            allTracks = state.tracks,
+            track = groupTracks.first(),
+            reversedCollectionKeys = state.reversedCollectionKeys,
+        )
+    }
 
     var searchBarExpanded by rememberSaveable { mutableStateOf(false) }
-    var showImportMenu by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
     var showOrganizeMenu by remember { mutableStateOf(false) }
+    var showCleanNamesConfirm by rememberSaveable { mutableStateOf(false) }
 
-    // Single-open accordion state (`DEC-2`); search auto-expansion overrides cleanly.
-    var expandedCollectionKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var partSearchActiveForKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var partSearchQuery by rememberSaveable { mutableStateOf("") }
+    // D-04 Option A: independent Collection Detail sheet state (controlled or internal).
+    var internalActiveCollectionKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val openedCollectionKey = if (onActiveCollectionKeyChange != null) {
+        activeCollectionKey
+    } else {
+        internalActiveCollectionKey
+    }
+    val setOpenedCollectionKey: (String?) -> Unit = { next ->
+        if (onActiveCollectionKeyChange != null) {
+            onActiveCollectionKeyChange(next)
+        } else {
+            internalActiveCollectionKey = next
+        }
+    }
+
+    // Clipboard quick-import is intentionally read only when the user explicitly opens
+    // ImportMusicBottomSheet (avoids triggering Android 12+ "pasted from your clipboard" toast on app launch).
+    var detectedClipboardUrl by remember { mutableStateOf<String?>(null) }
+    var dismissedClipboardUrl by rememberSaveable { mutableStateOf<String?>(null) }
 
     // AU-17: Persist dialog target IDs via rememberSaveable so dialogs survive rotation cleanly.
     var trackPendingDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -327,23 +482,15 @@ fun LibraryScreen(
         showBatchDeleteConfirm = false
     }
 
-    LaunchedEffect(state.selectedTab) {
-        if (state.selectedTab != MainTab.LIBRARY) exitMultiSelect()
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) {
+            swipeCoordinator.resetAll()
+        }
     }
-    BackHandler(
-        state.selectedTab == MainTab.LIBRARY &&
-            (multiSelectMode || partSearchActiveForKey != null || searchBarExpanded || state.librarySearchQuery.isNotEmpty()),
-    ) {
-        when {
-            multiSelectMode -> exitMultiSelect()
-            partSearchActiveForKey != null -> {
-                partSearchActiveForKey = null
-                partSearchQuery = ""
-            }
-            else -> {
-                onUpdateLibrarySearch("")
-                searchBarExpanded = false
-            }
+    LaunchedEffect(state.selectedTab) {
+        if (state.selectedTab != MainTab.LIBRARY) {
+            exitMultiSelect()
+            if (openedCollectionKey != null) setOpenedCollectionKey(null)
         }
     }
     LaunchedEffect(state.librarySearchQuery) {
@@ -354,9 +501,14 @@ fun LibraryScreen(
     LaunchedEffect(pendingExpandCollectionKey) {
         val key = pendingExpandCollectionKey
         if (!key.isNullOrBlank()) {
-            expandedCollectionKey = key
-            manuallyCollapsedSearchKeys = manuallyCollapsedSearchKeys - key
+            setOpenedCollectionKey(key)
             onConsumePendingExpandCollectionKey()
+        }
+    }
+    LaunchedEffect(openedCollectionKey, state.tracks) {
+        val key = openedCollectionKey ?: return@LaunchedEffect
+        if (state.tracks.isNotEmpty() && resolveCollection(key) == null) {
+            setOpenedCollectionKey(null)
         }
     }
     LaunchedEffect(visibleTracks) {
@@ -372,6 +524,25 @@ fun LibraryScreen(
     LaunchedEffect(multiSelectMode) { onSelectionModeChanged(multiSelectMode) }
     DisposableEffect(Unit) {
         onDispose { onSelectionModeChanged(false) }
+    }
+
+    // Layered BackHandler priority: search/filter < collection detail < multi-select.
+    BackHandler(
+        enabled = state.selectedTab == MainTab.LIBRARY &&
+            (searchBarExpanded || state.librarySearchQuery.isNotEmpty()),
+    ) {
+        onUpdateLibrarySearch("")
+        searchBarExpanded = false
+    }
+    BackHandler(
+        enabled = state.selectedTab == MainTab.LIBRARY && openedCollectionKey != null,
+    ) {
+        setOpenedCollectionKey(null)
+    }
+    BackHandler(
+        enabled = state.selectedTab == MainTab.LIBRARY && multiSelectMode,
+    ) {
+        exitMultiSelect()
     }
 
     val localAudioPicker = rememberLauncherForActivityResult(
@@ -460,42 +631,19 @@ fun LibraryScreen(
                     )
                 }
 
-                Box {
-                    IconButton(
-                        onClick = { showImportMenu = true },
-                        modifier = Modifier.size(48.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "导入音乐",
-                            tint = palette.textPrimary,
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = showImportMenu,
-                        onDismissRequest = { showImportMenu = false },
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("粘贴 B 站链接 / 多 P 合集") },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = {
-                                showImportMenu = false
-                                onOpenImportDialog()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("导入本地音频文件") },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = {
-                                showImportMenu = false
-                                localAudioPicker.launch(arrayOf("audio/*"))
-                            },
-                        )
-                    }
+                // 3.0 2-step import: '+' directly opens unified ImportMusicBottomSheet (no DropdownMenu).
+                IconButton(
+                    onClick = {
+                        haptics.crispClick()
+                        onOpenImportDialog()
+                    },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "导入音乐",
+                        tint = palette.textPrimary,
+                    )
                 }
 
                 Box {
@@ -504,8 +652,8 @@ fun LibraryScreen(
                         modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.MoreHoriz,
-                            contentDescription = "排序与整理",
+                            imageVector = Icons.Rounded.MoreVert,
+                            contentDescription = "整理曲库",
                             tint = palette.textSecondary,
                         )
                     }
@@ -513,35 +661,6 @@ fun LibraryScreen(
                         expanded = showOrganizeMenu,
                         onDismissRequest = { showOrganizeMenu = false },
                     ) {
-                        LibrarySortOrder.entries.forEach { order ->
-                            val selected = order == state.librarySortOrder
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = "排序 · ${order.labelZh}",
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) palette.brandPrimary else palette.textPrimary,
-                                    )
-                                },
-                                trailingIcon = if (selected) {
-                                    {
-                                        Icon(
-                                            Icons.Rounded.Check,
-                                            contentDescription = null,
-                                            tint = palette.brandPrimary,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
-                                } else {
-                                    null
-                                },
-                                onClick = {
-                                    showOrganizeMenu = false
-                                    onSelectLibrarySortOrder(order)
-                                },
-                            )
-                        }
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                         DropdownMenuItem(
                             text = { Text("多选整理") },
                             leadingIcon = {
@@ -562,7 +681,18 @@ fun LibraryScreen(
                             enabled = state.tracks.isNotEmpty(),
                             onClick = {
                                 showOrganizeMenu = false
-                                onCleanNames()
+                                showCleanNamesConfirm = true
+                            },
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        DropdownMenuItem(
+                            text = { Text("导入手机本地音频") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                showOrganizeMenu = false
+                                localAudioPicker.launch(arrayOf("audio/*"))
                             },
                         )
                     }
@@ -570,7 +700,6 @@ fun LibraryScreen(
             }
         }
 
-        // Collapsible unified BiliWaveSearchBar
         AnimatedVisibility(
             visible = searchBarExpanded,
             enter = expandVertically() + fadeIn(),
@@ -592,13 +721,29 @@ fun LibraryScreen(
         }
 
         if (state.tracks.isEmpty()) {
+            val clipboardUrl = detectedClipboardUrl
+            if (shouldShowClipboardBanner(clipboardUrl, dismissedClipboardUrl, multiSelectMode)) {
+                ClipboardQuickImportBanner(
+                    url = clipboardUrl!!,
+                    onQuickImport = {
+                        dismissedClipboardUrl = clipboardUrl
+                        if (onQuickImportClipboardUrl != null) {
+                            onQuickImportClipboardUrl(clipboardUrl)
+                        } else {
+                            onOpenImportDialog()
+                        }
+                    },
+                    onDismiss = { dismissedClipboardUrl = clipboardUrl },
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
             BiliWaveEmptyState(
                 icon = Icons.Rounded.LibraryMusic,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 title = "曲库还是空的",
-                subtitle = "粘贴 B 站视频 / 多 P 有声书链接，或导入本地音频开始聆听",
+                subtitle = "粘贴 B 站视频 / 多 P 合集链接，或导入手机本地音频开始聆听",
                 primaryActionLabel = "导入 B 站链接",
                 primaryActionIcon = Icons.Rounded.Link,
                 onPrimaryAction = onOpenImportDialog,
@@ -607,87 +752,135 @@ fun LibraryScreen(
                 onSecondaryAction = { localAudioPicker.launch(arrayOf("audio/*")) },
             )
         } else {
-            val locateIndexMap = remember(
-                displayEntries,
-                expandedCollectionKey,
-                manuallyCollapsedSearchKeys,
-                partSearchActiveForKey,
-                partSearchQuery,
-                showAllMatchedCollectionKeys,
-                state.tracks,
-                state.reversedCollectionKeys,
+            val showClipboard = shouldShowClipboardBanner(
+                detectedUrl = detectedClipboardUrl,
+                dismissedUrl = dismissedClipboardUrl,
+                multiSelectMode = multiSelectMode,
+            )
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                val map = HashMap<String, Int>()
-                var cursor = 1
-                displayEntries.forEach { entry ->
-                    when (entry) {
-                        is LibraryDisplayEntry.SingleTrack -> {
-                            map[entry.track.id] = cursor
-                            cursor += 1
+                // Layer 1: Full-width single-row filter chips (32dp visual / 44dp touch target).
+                item(key = "library_filter_row", contentType = "filter_row") {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        items(
+                            items = filterTabs,
+                            key = { it.name },
+                            contentType = { "filter_chip" },
+                        ) { tab ->
+                            BiliWaveFilterChip(
+                                text = tab.labelZh,
+                                selected = effectiveFilterTab == tab,
+                                onClick = {
+                                    haptics.microTick()
+                                    onSelectFilterTab(tab)
+                                },
+                            )
                         }
-                        is LibraryDisplayEntry.Collection -> {
-                            val col = entry.collection
-                            map[col.key] = cursor
-                            cursor += 1
-                            val isExpanded = (col.autoExpandedBySearch &&
-                                col.key !in manuallyCollapsedSearchKeys) ||
-                                expandedCollectionKey == col.key
-                            if (isExpanded) {
-                                cursor += 1
-                                val effectiveParts = resolveVisiblePartsForCollection(
-                                    collection = col,
-                                    chapterNumbers = chapterNumbers,
-                                    partQuery = if (partSearchActiveForKey == col.key) partSearchQuery else "",
+                    }
+                }
+
+                // Layer 2: Play controls on left, explicit Sort pill on right (zero bare Surface(onClick)).
+                item(key = "library_action_sort_row", contentType = "action_sort_row") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (visibleTracks.isNotEmpty() && !multiSelectMode) {
+                                BiliWavePlayPillButton(
+                                    text = "播放全部",
+                                    onClick = {
+                                        haptics.crispClick()
+                                        onPlayAllVisible()
+                                    },
                                 )
-                                if (effectiveParts.isEmpty()) cursor += 1
-                                effectiveParts.forEach { part ->
-                                    map["${col.key}::${part.id}"] = cursor
-                                    cursor += 1
+                                BiliWaveCircleIconButton(
+                                    icon = Icons.Rounded.Shuffle,
+                                    contentDescription = "随机播放",
+                                    onClick = {
+                                        haptics.crispClick()
+                                        onShuffleAllVisible()
+                                    },
+                                    sizeDp = 32,
+                                )
+                            }
+                        }
+
+                        Box {
+                            CompactSortPill(
+                                label = state.librarySortOrder.labelZh,
+                                onClick = { showSortMenu = true },
+                            )
+                            DropdownMenu(
+                                expanded = showSortMenu,
+                                onDismissRequest = { showSortMenu = false },
+                            ) {
+                                LibrarySortOrder.entries.forEach { order ->
+                                    val selected = order == state.librarySortOrder
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = order.labelZh,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selected) palette.brandPrimary else palette.textPrimary,
+                                            )
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = palette.brandPrimary,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            showSortMenu = false
+                                            haptics.microTick()
+                                            onSelectLibrarySortOrder(order)
+                                        },
+                                    )
                                 }
                             }
                         }
                     }
                 }
-                map
-            }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(top = 6.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                item(key = "library_filter_play_strip", contentType = "filter_strip") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        LazyRow(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            items(filterTabs, key = { it.name }) { tab ->
-                                BiliWaveFilterChip(
-                                    text = tab.labelZh,
-                                    selected = effectiveFilterTab == tab,
-                                    onClick = { onSelectFilterTab(tab) },
-                                )
-                            }
-                        }
-
-                        if (visibleTracks.isNotEmpty() && !multiSelectMode) {
-                            BiliWavePlayPillButton(onClick = onPlayAllVisible)
-                            BiliWaveCircleIconButton(
-                                icon = Icons.Rounded.Shuffle,
-                                contentDescription = "随机播放",
-                                onClick = onShuffleAllVisible,
-                                sizeDp = 34,
-                            )
-                        }
+                // Dismissible 1-line clipboard Bilibili link quick-import strip.
+                if (showClipboard) {
+                    val url = detectedClipboardUrl!!
+                    item(key = "library_clipboard_banner", contentType = "clipboard_banner") {
+                        ClipboardQuickImportBanner(
+                            url = url,
+                            onQuickImport = {
+                                dismissedClipboardUrl = url
+                                if (onQuickImportClipboardUrl != null) {
+                                    onQuickImportClipboardUrl(url)
+                                } else {
+                                    onOpenImportDialog()
+                                }
+                            },
+                            onDismiss = { dismissedClipboardUrl = url },
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
                     }
                 }
 
@@ -702,16 +895,28 @@ fun LibraryScreen(
                         }
                         val emptySub = when {
                             effectiveFilterTab == LibraryFilterTab.CACHED -> "开启「边播边缓存」后，播放过的曲目将自动支持离线收听"
-                            state.librarySearchQuery.isNotBlank() -> "可尝试搜索合集书名、UP 主或 BV 号"
+                            state.librarySearchQuery.isNotBlank() -> "可尝试搜索合集名称、UP 主或 BV 号"
                             else -> ""
                         }
+                        val canClearFilter = effectiveFilterTab != LibraryFilterTab.ALL ||
+                            state.librarySearchQuery.isNotBlank()
                         BiliWaveEmptyState(
                             icon = Icons.Rounded.LibraryMusic,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 64.dp),
+                                .padding(top = 56.dp),
                             title = emptyTitle,
                             subtitle = emptySub,
+                            secondaryActionLabel = if (canClearFilter) "清空筛选" else null,
+                            onSecondaryAction = if (canClearFilter) {
+                                {
+                                    onUpdateLibrarySearch("")
+                                    searchBarExpanded = false
+                                    onSelectFilterTab(LibraryFilterTab.ALL)
+                                }
+                            } else {
+                                null
+                            },
                         )
                     }
                 } else {
@@ -724,20 +929,16 @@ fun LibraryScreen(
                                     contentType = "single_track",
                                 ) {
                                     val isCached = BiliWaveViewModel.isTrackCachedForUi(track, state.cachedTrackKeys)
-                                    val trackProgress = state.collectionProgressMap["track:${track.id}"]
-                                    val metaText = buildString {
-                                        append(track.artist)
-                                        if (track.duration > 0L) {
-                                            append(" · ")
-                                            append(formatMs(track.duration * 1000L))
-                                        }
-                                        if (trackProgress != null && !trackProgress.completed && trackProgress.lastPositionMs > 0L) {
-                                            append(" · 续播 ")
-                                            append(formatMs(trackProgress.lastPositionMs))
-                                        }
-                                        if (!track.quality.isNullOrBlank() && track.quality.contains("Hi-Res", ignoreCase = true)) {
-                                            append(" · Hi-Res")
-                                        }
+                                    val trackProgress = collectionProgressMap["track:${track.id}"]
+                                    val metaText = remember(track.artist, track.duration, track.quality, trackProgress) {
+                                        buildSingleTrackSubtitle(track, trackProgress)
+                                    }
+                                    val resizedCover = remember(track.cover, trackCoverSizePx) {
+                                        BiliImageHeaders.normalizeImageUrl(
+                                            track.cover,
+                                            trackCoverSizePx,
+                                            trackCoverSizePx,
+                                        )
                                     }
                                     SwipeableLibraryTrackItem(
                                         rowKey = "library_${track.id}",
@@ -749,8 +950,9 @@ fun LibraryScreen(
                                         BiliWaveTrackRow(
                                             title = track.title,
                                             subtitle = metaText,
-                                            coverUrl = track.cover,
+                                            coverUrl = resizedCover,
                                             isPlayingCurrent = track.id == currentTrackId,
+                                            isAudioPlaying = isAudioPlaying,
                                             isCached = isCached || !track.localPath.isNullOrBlank(),
                                             isFavorite = track.favorite,
                                             selectionMode = multiSelectMode,
@@ -763,7 +965,11 @@ fun LibraryScreen(
                                                 }
                                             },
                                             onClick = { onPlayTrack(track) },
-                                            onLongClick = { drawerTrackId = track.id },
+                                            // 3.0 role division: long-press directly enters multi-select & selects track.
+                                            onLongClick = {
+                                                selectedTrackIdList = listOf(track.id)
+                                                multiSelectMode = true
+                                            },
                                             onMoreClick = { drawerTrackId = track.id },
                                         )
                                     }
@@ -773,44 +979,15 @@ fun LibraryScreen(
                             is LibraryDisplayEntry.Collection -> {
                                 val col = entry.collection
                                 val progress = progressFor(col.key)
-                                val isReversed = col.key in state.reversedCollectionKeys
-                                val isExpanded = (col.autoExpandedBySearch &&
-                                    col.key !in manuallyCollapsedSearchKeys) ||
-                                    expandedCollectionKey == col.key
                                 val isPlayingInCollection = trackById[currentTrackId]?.let {
                                     LibraryCollectionGrouper.groupKeyForTrack(it) == col.key
                                 } == true
-
                                 val allColTrackIds = col.tracks.map { it.id }.toSet()
                                 val selectedInCol = allColTrackIds.count { it in selectedTrackIds }
                                 val selectionState = when {
                                     selectedInCol == 0 -> ToggleableState.Off
                                     selectedInCol == allColTrackIds.size -> ToggleableState.On
                                     else -> ToggleableState.Indeterminate
-                                }
-
-                                val toggleExpand: () -> Unit = {
-                                    if (isExpanded) {
-                                        if (col.autoExpandedBySearch) {
-                                            manuallyCollapsedSearchKeys =
-                                                manuallyCollapsedSearchKeys + col.key
-                                        }
-                                        if (expandedCollectionKey == col.key) {
-                                            expandedCollectionKey = null
-                                        }
-                                        if (partSearchActiveForKey == col.key) {
-                                            partSearchActiveForKey = null
-                                            partSearchQuery = ""
-                                        }
-                                    } else {
-                                        manuallyCollapsedSearchKeys =
-                                            manuallyCollapsedSearchKeys - col.key
-                                        expandedCollectionKey = col.key
-                                        if (partSearchActiveForKey != col.key) {
-                                            partSearchActiveForKey = null
-                                            partSearchQuery = ""
-                                        }
-                                    }
                                 }
 
                                 item(
@@ -820,8 +997,8 @@ fun LibraryScreen(
                                     CollectionHeaderCard(
                                         collection = col,
                                         progress = progress,
-                                        expanded = isExpanded,
-                                        isPlayingInside = isPlayingInCollection && isPlaying,
+                                        isActiveDetail = openedCollectionKey == col.key,
+                                        isPlayingInside = isPlayingInCollection && isAudioPlaying,
                                         selectionMode = multiSelectMode,
                                         selectionState = selectionState,
                                         onToggleSelectCollection = {
@@ -831,132 +1008,17 @@ fun LibraryScreen(
                                                 (selectedTrackIdList + allColTrackIds).distinct()
                                             }
                                         },
-                                        onToggleExpand = toggleExpand,
+                                        onOpenDetail = { setOpenedCollectionKey(col.key) },
                                         onQuickResume = {
+                                            haptics.crispClick()
                                             if (isPlayingInCollection) onTogglePlayPause()
                                             else onPlayCollection(col, true, null)
                                         },
-                                        onMore = { drawerCollectionKey = col.key },
+                                        onLongPressSelect = {
+                                            selectedTrackIdList = allColTrackIds.toList()
+                                            multiSelectMode = true
+                                        },
                                     )
-                                }
-
-                                if (isExpanded) {
-                                    val forceShowAll = col.key in showAllMatchedCollectionKeys
-                                    val activePartQuery = if (partSearchActiveForKey == col.key) partSearchQuery else ""
-                                    val visibleParts = resolveVisiblePartsForCollection(
-                                        collection = col,
-                                        chapterNumbers = chapterNumbers,
-                                        partQuery = activePartQuery,
-                                    )
-                                    val locateTargetId = currentTrackId?.takeIf { id ->
-                                        visibleParts.any { it.id == id }
-                                    } ?: progress?.lastTrackId?.takeIf { id ->
-                                        visibleParts.any { it.id == id }
-                                    }
-
-                                    item(
-                                        key = "col_controls_${col.key}",
-                                        contentType = "collection_controls",
-                                    ) {
-                                        CollectionExpandedControls(
-                                            collection = col,
-                                            progress = progress,
-                                            chapterNumbers = chapterNumbers,
-                                            isReversed = isReversed,
-                                            showPartSearchToggle = col.totalCountInLibrary >= 15 || col.tracks.size >= 15,
-                                            partSearchActive = partSearchActiveForKey == col.key,
-                                            partSearchQuery = activePartQuery,
-                                            showingMatchedOnly = col.showingMatchedOnly && !forceShowAll,
-                                            canLocate = locateTargetId != null,
-                                            onResumeOrPlay = { onPlayCollection(col, true, null) },
-                                            onToggleReverse = { onToggleCollectionReverseOrder(col.key) },
-                                            onLocate = {
-                                                val targetIdx = locateTargetId?.let { locateIndexMap["${col.key}::$it"] }
-                                                if (targetIdx != null) {
-                                                    scope.launch {
-                                                        listState.animateScrollToItem(
-                                                            index = (targetIdx - 1).coerceAtLeast(0),
-                                                        )
-                                                    }
-                                                }
-                                            },
-                                            onTogglePartSearch = {
-                                                if (partSearchActiveForKey == col.key) {
-                                                    partSearchActiveForKey = null
-                                                    partSearchQuery = ""
-                                                } else {
-                                                    partSearchActiveForKey = col.key
-                                                    partSearchQuery = ""
-                                                }
-                                            },
-                                            onPartSearchChange = { partSearchQuery = it },
-                                            onShowAllParts = {
-                                                showAllMatchedCollectionKeys = showAllMatchedCollectionKeys + col.key
-                                            },
-                                            onMore = { drawerCollectionKey = col.key },
-                                        )
-                                    }
-
-                                    if (visibleParts.isEmpty()) {
-                                        item(key = "empty_parts_${col.key}", contentType = "empty_parts") {
-                                            Text("未找到匹配分 P", Modifier.padding(16.dp), color = palette.textSecondary)
-                                        }
-                                    }
-                                    itemsIndexed(
-                                        items = visibleParts,
-                                        key = { _, part -> "col_part_${col.key}_${part.id}" },
-                                        contentType = { _, _ -> "collection_part" },
-                                    ) { _, part ->
-                                        val isCached = BiliWaveViewModel.isTrackCachedForUi(part, state.cachedTrackKeys)
-                                        val partProgressFraction = if (
-                                            progress != null &&
-                                            !progress.completed &&
-                                            progress.lastTrackId == part.id &&
-                                            progress.lastPositionMs > 0L
-                                        ) {
-                                            val dur = progress.lastDurationMs.takeIf { it > 0L }
-                                                ?: (part.duration * 1000L).coerceAtLeast(1L)
-                                            (progress.lastPositionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                                        } else {
-                                            null
-                                        }
-                                        SwipeableLibraryTrackItem(
-                                            rowKey = "library_part_${col.key}_${part.id}",
-                                            enabled = !multiSelectMode,
-                                            onSwipeActive = onSwipeActive,
-                                            onPlayNext = { onPlayNext(part) },
-                                            onRequestDelete = { trackPendingDeleteId = part.id },
-                                            modifier = Modifier.padding(start = 12.dp),
-                                        ) {
-                                            CollectionPartRow(
-                                                part = part,
-                                                displayIndex = chapterNumbers[part.id] ?: part.page,
-                                                kind = col.kind,
-                                                isPlayingCurrent = part.id == currentTrackId,
-                                                isCached = isCached,
-                                                resumeFraction = partProgressFraction,
-                                                resumePositionMs = if (partProgressFraction != null) progress?.lastPositionMs else null,
-                                                selectionMode = multiSelectMode,
-                                                selected = part.id in selectedTrackIds,
-                                                onToggleSelect = {
-                                                    selectedTrackIdList = if (part.id in selectedTrackIds) {
-                                                        selectedTrackIdList - part.id
-                                                    } else {
-                                                        selectedTrackIdList + part.id
-                                                    }
-                                                },
-                                                onPlay = {
-                                                    onPlayCollection(
-                                                        col,
-                                                        false,
-                                                        part,
-                                                    )
-                                                },
-                                                onLongPress = { drawerTrackId = part.id },
-                                                onMore = { drawerTrackId = part.id },
-                                            )
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -1007,7 +1069,61 @@ fun LibraryScreen(
         }
     }
 
+    // --- Independent Full-Height Collection Detail ModalBottomSheet (D-04 = Option A) ---
+    openedCollectionKey?.let { resolveCollection(it) }?.let { activeCol ->
+        val colProgress = progressFor(activeCol.key)
+        val isReversed = activeCol.key in state.reversedCollectionKeys
+        val isPlayingInCollection = trackById[currentTrackId]?.let {
+            LibraryCollectionGrouper.groupKeyForTrack(it) == activeCol.key
+        } == true
+        val forceShowAll = activeCol.key in showAllMatchedCollectionKeys
+
+        CollectionDetailBottomSheet(
+            collection = activeCol,
+            progress = colProgress,
+            chapterNumbers = chapterNumbers,
+            cachedTrackKeys = state.cachedTrackKeys,
+            currentTrackId = currentTrackId,
+            isPlayingInside = isPlayingInCollection && isAudioPlaying,
+            isPlayingInCollection = isPlayingInCollection,
+            isAudioPlaying = isAudioPlaying,
+            isReversed = isReversed,
+            showingMatchedOnly = activeCol.showingMatchedOnly && !forceShowAll,
+            onDismiss = { setOpenedCollectionKey(null) },
+            onTogglePlayPause = onTogglePlayPause,
+            onPlayCollection = onPlayCollection,
+            onToggleReverse = { onToggleCollectionReverseOrder(activeCol.key) },
+            onSyncParts = { onSyncCollectionParts(activeCol) },
+            onShowAllParts = {
+                showAllMatchedCollectionKeys = showAllMatchedCollectionKeys + activeCol.key
+            },
+            onOpenCollectionMenu = { drawerCollectionKey = activeCol.key },
+            onPlayNext = onPlayNext,
+            onRequestDeleteTrack = { trackPendingDeleteId = it.id },
+            onOpenTrackMenu = { drawerTrackId = it.id },
+            onLongPressTrackMultiSelect = { part ->
+                setOpenedCollectionKey(null)
+                selectedTrackIdList = listOf(part.id)
+                multiSelectMode = true
+            },
+            onSwipeActive = onSwipeActive,
+        )
+    }
+
     // --- Dialogs & Bottom Sheets (resolved from rememberSaveable IDs for AU-17 rotation safety) ---
+
+    if (showCleanNamesConfirm) {
+        val previews = remember(state.tracks) { computeCleanNamePreviews(state.tracks) }
+        CleanTrackNamesConfirmDialog(
+            totalTrackCount = state.tracks.size,
+            previews = previews,
+            onDismiss = { showCleanNamesConfirm = false },
+            onConfirm = {
+                showCleanNamesConfirm = false
+                onCleanNames()
+            },
+        )
+    }
 
     trackPendingAddPlaylistId?.let { trackById[it] }?.let { targetTrack ->
         AddToPlaylistDialog(
@@ -1026,7 +1142,7 @@ fun LibraryScreen(
         )
     }
 
-    collectionPendingAddPlaylistKey?.let { collectionByKey[it] }?.let { targetCol ->
+    collectionPendingAddPlaylistKey?.let { resolveCollection(it) }?.let { targetCol ->
         AddToPlaylistDialog(
             trackTitle = "合集「${targetCol.title}」（${targetCol.tracks.size} 集）",
             playlists = state.playlists,
@@ -1052,7 +1168,7 @@ fun LibraryScreen(
         )
     }
 
-    collectionPendingRenameKey?.let { collectionByKey[it] }?.let { targetCol ->
+    collectionPendingRenameKey?.let { resolveCollection(it) }?.let { targetCol ->
         CollectionRenameDialog(
             currentTitle = targetCol.title,
             onDismiss = { collectionPendingRenameKey = null },
@@ -1063,7 +1179,7 @@ fun LibraryScreen(
         )
     }
 
-    collectionPendingDeleteKey?.let { collectionByKey[it] }?.let { targetCol ->
+    collectionPendingDeleteKey?.let { resolveCollection(it) }?.let { targetCol ->
         BiliWaveDialog(
             onDismissRequest = { collectionPendingDeleteKey = null },
             title = { Text("删除整个合集？") },
@@ -1074,16 +1190,14 @@ fun LibraryScreen(
                 )
             },
             confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
+                BiliWaveDestructiveButton(
+                    text = "确认删除",
                     onClick = {
                         onDeleteCollection(targetCol)
-                        if (expandedCollectionKey == targetCol.key) expandedCollectionKey = null
+                        if (openedCollectionKey == targetCol.key) setOpenedCollectionKey(null)
                         collectionPendingDeleteKey = null
                     },
-                ) {
-                    Text("确认删除")
-                }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { collectionPendingDeleteKey = null }) {
@@ -1104,15 +1218,13 @@ fun LibraryScreen(
                 )
             },
             confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
+                BiliWaveDestructiveButton(
+                    text = "确认删除",
                     onClick = {
                         onDeleteTrack(pending)
                         trackPendingDeleteId = null
                     },
-                ) {
-                    Text("确认删除")
-                }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { trackPendingDeleteId = null }) {
@@ -1151,17 +1263,15 @@ fun LibraryScreen(
                 )
             },
             confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.accentError),
+                BiliWaveDestructiveButton(
+                    text = "确认删除",
                     onClick = {
                         val targets = selectedTracks
                         showBatchDeleteConfirm = false
                         onDeleteTracks(targets)
                         exitMultiSelect()
                     },
-                ) {
-                    Text("确认删除")
-                }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { showBatchDeleteConfirm = false }) {
@@ -1196,7 +1306,7 @@ fun LibraryScreen(
     }
 
     // Collection actions bottom sheet
-    drawerCollectionKey?.let { collectionByKey[it] }?.let { targetCol ->
+    drawerCollectionKey?.let { resolveCollection(it) }?.let { targetCol ->
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val colProgress = progressFor(targetCol.key)
         val colReversed = targetCol.key in state.reversedCollectionKeys
@@ -1208,7 +1318,8 @@ fun LibraryScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = BiliWaveSpacing.SheetHorizontal)
                     .padding(bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -1344,6 +1455,9 @@ fun LibraryScreen(
     drawerTrackId?.let { trackById[it] }?.let { target ->
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val targetCached = BiliWaveViewModel.isTrackCachedForUi(target, state.cachedTrackKeys)
+        val resizedTargetCover = remember(target.cover, sheetCoverSizePx) {
+            BiliImageHeaders.normalizeImageUrl(target.cover, sheetCoverSizePx, sheetCoverSizePx)
+        }
         BiliWaveModalSheet(
             onDismissRequest = { drawerTrackId = null },
             sheetState = sheetState,
@@ -1352,7 +1466,8 @@ fun LibraryScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = BiliWaveSpacing.SheetHorizontal)
                     .padding(bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -1361,7 +1476,7 @@ fun LibraryScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ArtworkThumb(
-                        coverUrl = target.cover,
+                        coverUrl = resizedTargetCover,
                         sizeDp = 52,
                         cornerRadiusDp = 12,
                         contentDescription = target.title,
@@ -1485,6 +1600,7 @@ fun LibraryScreen(
                     icon = Icons.Rounded.Check,
                     tint = palette.textSecondary,
                 ) {
+                    setOpenedCollectionKey(null)
                     selectedTrackIdList = listOf(target.id)
                     multiSelectMode = true
                     drawerTrackId = null
@@ -1514,6 +1630,546 @@ fun LibraryScreen(
                 ) {
                     trackPendingDeleteId = target.id
                     drawerTrackId = null
+                }
+            }
+        }
+    }
+}
+
+/** 44dp touch-target / 32dp visual Sort pill using Modifier.clickable (zero bare Surface(onClick)). */
+@Composable
+private fun CompactSortPill(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = BiliWaveTheme.colors
+    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
+    Box(
+        modifier = modifier
+            .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+            .clip(pillShape)
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .height(32.dp)
+                .clip(pillShape)
+                .background(palette.surfaceRecessed)
+                .border(0.75.dp, palette.borderHairline, pillShape)
+                .padding(start = 10.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SwapVert,
+                contentDescription = "切换排序",
+                tint = palette.textSecondary,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                tint = palette.textMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+/** 44dp touch-target / 32dp visual pill button for inline toolbars (zero bare Surface(onClick)). */
+@Composable
+private fun CompactToolbarPill(
+    text: String,
+    icon: ImageVector,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    highlightContainerColor: Color = BiliWaveTheme.colors.infoSoftContainer,
+    highlightContentColor: Color = BiliWaveTheme.colors.onInfoSoft,
+) {
+    val palette = BiliWaveTheme.colors
+    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
+    val bg = if (highlighted) highlightContainerColor else palette.surfaceRecessed
+    val fg = if (highlighted) highlightContentColor else palette.textSecondary
+    Box(
+        modifier = modifier
+            .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+            .clip(pillShape)
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .height(32.dp)
+                .clip(pillShape)
+                .background(bg)
+                .border(
+                    width = 0.75.dp,
+                    color = if (highlighted) fg.copy(alpha = 0.25f) else palette.borderHairline,
+                    shape = pillShape,
+                )
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+                color = fg,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/** Lightweight 1-row dismissible clipboard detection strip at the top of LibraryScreen. */
+@Composable
+private fun ClipboardQuickImportBanner(
+    url: String,
+    onQuickImport: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = BiliWaveTheme.colors
+    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
+    SoftCardContainer(
+        modifier = modifier.fillMaxWidth(),
+        cornerRadius = BiliWaveRadius.Md,
+        highlighted = true,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Link,
+                contentDescription = null,
+                tint = palette.brandPrimary,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "检测到剪贴板 B 站链接",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = url,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+                    .clip(pillShape)
+                    .clickable(role = Role.Button, onClick = onQuickImport),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(pillShape)
+                        .background(palette.brandSoftContainer)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "一键导入",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.onBrandSoft,
+                        maxLines = 1,
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "关闭剪贴板提示",
+                    tint = palette.textMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Independent full-height Collection Detail ModalBottomSheet (`D-04 = Option A`).
+ * Keeps the main library clean while offering full playback resume, 44dp sort toggle,
+ * on-demand locate (`indexOfFirst`), in-collection search, and missing-parts sync.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CollectionDetailBottomSheet(
+    collection: LibraryCollectionItem,
+    progress: CollectionProgress?,
+    chapterNumbers: Map<String, Int>,
+    cachedTrackKeys: Set<String>,
+    currentTrackId: String?,
+    isPlayingInside: Boolean,
+    isPlayingInCollection: Boolean,
+    isAudioPlaying: Boolean,
+    isReversed: Boolean,
+    showingMatchedOnly: Boolean,
+    onDismiss: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onPlayCollection: (LibraryCollectionItem, Boolean, TrackItem?) -> Unit,
+    onToggleReverse: () -> Unit,
+    onSyncParts: () -> Unit,
+    onShowAllParts: () -> Unit,
+    onOpenCollectionMenu: () -> Unit,
+    onPlayNext: (TrackItem) -> Unit,
+    onRequestDeleteTrack: (TrackItem) -> Unit,
+    onOpenTrackMenu: (TrackItem) -> Unit,
+    onLongPressTrackMultiSelect: (TrackItem) -> Unit,
+    onSwipeActive: (String, Boolean) -> Unit,
+) {
+    val palette = BiliWaveTheme.colors
+    val haptics = rememberBiliWaveHaptics()
+    val detailScope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val detailListState = rememberLazyListState()
+    val swipeCoordinator = LocalSwipeRowCoordinator.current
+
+    var partSearchActive by rememberSaveable(collection.key) { mutableStateOf(false) }
+    var partSearchQuery by rememberSaveable(collection.key) { mutableStateOf("") }
+
+    val visibleParts = remember(collection, chapterNumbers, partSearchActive, partSearchQuery) {
+        resolveVisiblePartsForCollection(
+            collection = collection,
+            chapterNumbers = chapterNumbers,
+            partQuery = if (partSearchActive) partSearchQuery else "",
+        )
+    }
+
+    LaunchedEffect(detailListState.isScrollInProgress) {
+        if (detailListState.isScrollInProgress) {
+            swipeCoordinator.resetAll()
+        }
+    }
+
+    val currentPartInCol = remember(collection.tracks, currentTrackId) {
+        currentTrackId?.let { id -> collection.tracks.firstOrNull { it.id == id } }
+    }
+    val canLocate = remember(visibleParts, currentTrackId, progress) {
+        resolveCollectionLocateIndex(visibleParts, currentTrackId, progress) >= 0
+    }
+
+    val primaryPlayLabel = when {
+        isPlayingInside -> {
+            val playingPage = currentPartInCol?.let { chapterNumbers[it.id] ?: it.page }
+            if (playingPage != null && playingPage > 0) "暂停播放 · P$playingPage" else "暂停播放"
+        }
+        progress != null && !progress.completed && progress.lastPage > 0 -> {
+            if (progress.lastPositionMs > 0L) {
+                "续播 P${progress.lastPage} · ${formatMs(progress.lastPositionMs)}"
+            } else {
+                "续播 P${progress.lastPage}"
+            }
+        }
+        else -> {
+            val first = collection.tracks.firstOrNull()
+            val number = chapterNumbers[first?.id] ?: first?.page ?: 1
+            if (isReversed) "从 P$number 倒序播放" else "从 P$number 顺序播放"
+        }
+    }
+
+    BiliWaveModalSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.9f)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = BiliWaveSpacing.SheetHorizontal),
+        ) {
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LayeredCollectionArtwork(
+                    coverUrl = collection.cover,
+                    count = collection.totalCountInLibrary,
+                    contentDescription = collection.title,
+                    coverSizeDp = 60,
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = collection.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (collection.kind == LibraryCollectionKind.CHAPTERS) {
+                            DrawerMetaBadge("章节", palette.accentViolet)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(3.dp))
+                    val hasResume = progress != null && !progress.completed && progress.lastPage > 0
+                    Text(
+                        text = buildCollectionSubtitle(collection, progress),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasResume) palette.accentInfo else palette.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BiliWaveCircleIconButton(
+                    icon = Icons.Rounded.MoreHoriz,
+                    contentDescription = "合集管理",
+                    onClick = onOpenCollectionMenu,
+                    sizeDp = 36,
+                )
+            }
+
+            // Primary Resume / Play / Pause button (unified play/pause state).
+            BiliWavePrimaryButton(
+                text = primaryPlayLabel,
+                leadingIcon = if (isPlayingInside) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                onClick = {
+                    haptics.crispClick()
+                    if (isPlayingInCollection) {
+                        onTogglePlayPause()
+                    } else {
+                        onPlayCollection(collection, true, null)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Secondary compact controls: 44dp reverse toggle, locate current, part search, sync parts.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CompactToolbarPill(
+                        text = if (isReversed) "倒序" else "正序",
+                        icon = Icons.Rounded.SwapVert,
+                        highlighted = isReversed,
+                        onClick = {
+                            haptics.microTick()
+                            onToggleReverse()
+                        },
+                    )
+                    if (collection.kind == LibraryCollectionKind.MULTI_PART && collection.bvid.isNotBlank()) {
+                        CompactToolbarPill(
+                            text = "补齐分 P",
+                            icon = Icons.Rounded.Refresh,
+                            highlighted = false,
+                            onClick = {
+                                haptics.crispClick()
+                                onSyncParts()
+                            },
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (canLocate) {
+                        BiliWaveCircleIconButton(
+                            icon = Icons.Rounded.MyLocation,
+                            contentDescription = "定位当前集",
+                            onClick = {
+                                // On-demand indexOfFirst (no locateIndexMap allocation in Composition).
+                                val targetIdx = resolveCollectionLocateIndex(
+                                    parts = visibleParts,
+                                    currentTrackId = currentTrackId,
+                                    progress = progress,
+                                )
+                                if (targetIdx >= 0) {
+                                    haptics.microTick()
+                                    detailScope.launch {
+                                        detailListState.animateScrollToItem(targetIdx)
+                                    }
+                                }
+                            },
+                            tint = palette.accentInfo,
+                            sizeDp = 34,
+                        )
+                    }
+                    BiliWaveCircleIconButton(
+                        icon = Icons.Rounded.Search,
+                        contentDescription = "搜索合集分 P",
+                        onClick = {
+                            if (partSearchActive) {
+                                partSearchActive = false
+                                partSearchQuery = ""
+                            } else {
+                                partSearchActive = true
+                            }
+                        },
+                        tint = if (partSearchActive) palette.brandPrimary else palette.textSecondary,
+                        sizeDp = 34,
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = partSearchActive) {
+                BiliWaveSearchBar(
+                    value = partSearchQuery,
+                    onValueChange = { partSearchQuery = it },
+                    placeholder = "在「${collection.title}」内搜索集数或标题",
+                    onClear = {
+                        if (partSearchQuery.isNotEmpty()) {
+                            partSearchQuery = ""
+                        } else {
+                            partSearchActive = false
+                        }
+                    },
+                    modifier = Modifier.padding(top = 6.dp, bottom = 6.dp),
+                )
+            }
+
+            if (showingMatchedOnly) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "仅显示匹配的 ${collection.tracks.size} 集",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textMuted,
+                    )
+                    TextButton(
+                        onClick = onShowAllParts,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            text = "展开全部 ${collection.totalCountInLibrary} 集",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 6.dp),
+                color = palette.borderSubtle,
+            )
+
+            LazyColumn(
+                state = detailListState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (visibleParts.isEmpty()) {
+                    item(key = "detail_empty_parts_${collection.key}", contentType = "empty_parts") {
+                        BiliWaveEmptyState(
+                            icon = Icons.Rounded.Search,
+                            title = "未找到匹配分 P",
+                            subtitle = "可尝试输入集数（如 P2）或关键词",
+                            secondaryActionLabel = if (partSearchQuery.isNotBlank()) "清空筛选" else null,
+                            onSecondaryAction = if (partSearchQuery.isNotBlank()) {
+                                { partSearchQuery = "" }
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 40.dp),
+                        )
+                    }
+                } else {
+                    itemsIndexed(
+                        items = visibleParts,
+                        key = { _, part -> "detail_part_${collection.key}_${part.id}" },
+                        contentType = { _, _ -> "collection_part" },
+                    ) { _, part ->
+                        val isCached = BiliWaveViewModel.isTrackCachedForUi(part, cachedTrackKeys)
+                        val partProgressFraction = if (
+                            progress != null &&
+                            !progress.completed &&
+                            progress.lastTrackId == part.id &&
+                            progress.lastPositionMs > 0L
+                        ) {
+                            val dur = progress.lastDurationMs.takeIf { it > 0L }
+                                ?: (part.duration * 1000L).coerceAtLeast(1L)
+                            (progress.lastPositionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            null
+                        }
+                        SwipeableLibraryTrackItem(
+                            rowKey = "detail_part_${collection.key}_${part.id}",
+                            enabled = true,
+                            onSwipeActive = onSwipeActive,
+                            onPlayNext = { onPlayNext(part) },
+                            onRequestDelete = { onRequestDeleteTrack(part) },
+                        ) {
+                            CollectionPartRow(
+                                part = part,
+                                displayIndex = chapterNumbers[part.id] ?: part.page,
+                                kind = collection.kind,
+                                isPlayingCurrent = part.id == currentTrackId,
+                                isAudioPlaying = isAudioPlaying,
+                                isCached = isCached,
+                                resumeFraction = partProgressFraction,
+                                resumePositionMs = if (partProgressFraction != null) progress?.lastPositionMs else null,
+                                selectionMode = false,
+                                selected = false,
+                                onToggleSelect = {},
+                                onPlay = { onPlayCollection(collection, false, part) },
+                                onLongPress = { onLongPressTrackMultiSelect(part) },
+                                onMore = { onOpenTrackMenu(part) },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1576,41 +2232,71 @@ private fun buildCollectionSubtitle(
     }
 }
 
+/**
+ * Neutral paper-stack collection cover artwork (`§2.4`):
+ * replaces the old jarring blue top strip with layered neutral surfaces and semantic badge colors.
+ */
 @Composable
 private fun LayeredCollectionArtwork(
     coverUrl: String,
     count: Int,
     contentDescription: String,
+    coverSizeDp: Int = 52,
 ) {
     val palette = BiliWaveTheme.colors
+    val sizePx = with(LocalDensity.current) { coverSizeDp.dp.roundToPx().coerceAtLeast(1) }
+    val resizedUrl = remember(coverUrl, sizePx) {
+        BiliImageHeaders.normalizeImageUrl(coverUrl, sizePx, sizePx)
+    }
+    val stackShape = RoundedCornerShape(topStart = BiliWaveRadius.Xxs, topEnd = BiliWaveRadius.Xxs)
+
     Box(
-        modifier = Modifier.size(width = 52.dp, height = 56.dp),
+        modifier = Modifier.size(width = coverSizeDp.dp, height = (coverSizeDp + 7).dp),
         contentAlignment = Alignment.BottomCenter,
     ) {
+        // Backmost neutral paper layer
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .fillMaxWidth(0.82f)
-                .height(6.dp)
-                .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
-                .background(palette.accentInfo.copy(alpha = 0.28f)),
+                .fillMaxWidth(0.72f)
+                .height(4.dp)
+                .clip(stackShape)
+                .background(palette.surfaceRecessed)
+                .border(0.5.dp, palette.borderHairline, stackShape),
         )
-        Box(modifier = Modifier.size(52.dp)) {
+        // Middle neutral paper layer
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 3.dp)
+                .fillMaxWidth(0.86f)
+                .height(5.dp)
+                .clip(stackShape)
+                .background(palette.surfaceElevated)
+                .border(0.5.dp, palette.borderHairline, stackShape),
+        )
+        // Foreground cover with WebP downsampling & semantic count badge
+        Box(modifier = Modifier.size(coverSizeDp.dp)) {
             ArtworkThumb(
-                coverUrl = coverUrl,
-                sizeDp = 52,
+                coverUrl = resizedUrl,
+                sizeDp = coverSizeDp,
                 cornerRadiusDp = 12,
                 contentDescription = contentDescription,
+                modifier = Modifier.border(
+                    width = 0.5.dp,
+                    color = palette.borderHairline,
+                    shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                ),
             )
             Surface(
-                shape = RoundedCornerShape(topStart = 8.dp, bottomEnd = 12.dp),
-                color = Color(0xCC0B0C10),
+                shape = RoundedCornerShape(topStart = BiliWaveRadius.Xs, bottomEnd = BiliWaveRadius.Sm),
+                color = palette.scrimStrong,
                 modifier = Modifier.align(Alignment.BottomEnd),
             ) {
                 Text(
                     text = "${count}集",
-                    style = BiliWaveTextStyles.numericLabelSmall.copy(fontSize = 10.sp),
-                    color = Color.White,
+                    style = BiliWaveTextStyles.numericLabelSmall,
+                    color = palette.onBrandPrimaryFill,
                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                 )
             }
@@ -1622,14 +2308,14 @@ private fun LayeredCollectionArtwork(
 private fun CollectionHeaderCard(
     collection: LibraryCollectionItem,
     progress: CollectionProgress?,
-    expanded: Boolean,
+    isActiveDetail: Boolean,
     isPlayingInside: Boolean,
     selectionMode: Boolean,
     selectionState: ToggleableState,
     onToggleSelectCollection: () -> Unit,
-    onToggleExpand: () -> Unit,
+    onOpenDetail: () -> Unit,
     onQuickResume: () -> Unit,
-    onMore: () -> Unit,
+    onLongPressSelect: () -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
 
@@ -1638,16 +2324,16 @@ private fun CollectionHeaderCard(
             .fillMaxWidth()
             .padding(vertical = 2.dp),
         cornerRadius = BiliWaveRadius.Md,
-        highlighted = isPlayingInside || expanded,
+        highlighted = isPlayingInside || isActiveDetail,
         onClick = {
-            if (selectionMode) onToggleSelectCollection() else onToggleExpand()
+            if (selectionMode) onToggleSelectCollection() else onOpenDetail()
         },
-        onLongClick = if (selectionMode) null else onMore,
+        onLongClick = if (selectionMode) null else onLongPressSelect,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selectionMode) {
@@ -1696,154 +2382,15 @@ private fun CollectionHeaderCard(
                     onClick = onQuickResume,
                     tint = palette.onBrandSoft,
                     containerColor = palette.brandSoftContainer,
-                    sizeDp = 38,
-                )
-                BiliWaveCircleIconButton(
-                    icon = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "收起分 P" else "展开分 P",
-                    onClick = onToggleExpand,
                     sizeDp = 36,
                 )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun CollectionExpandedControls(
-    collection: LibraryCollectionItem,
-    progress: CollectionProgress?,
-    isReversed: Boolean,
-    chapterNumbers: Map<String, Int>,
-    showPartSearchToggle: Boolean,
-    partSearchActive: Boolean,
-    partSearchQuery: String,
-    showingMatchedOnly: Boolean,
-    canLocate: Boolean,
-    onResumeOrPlay: () -> Unit,
-    onToggleReverse: () -> Unit,
-    onLocate: () -> Unit,
-    onTogglePartSearch: () -> Unit,
-    onPartSearchChange: (String) -> Unit,
-    onShowAllParts: () -> Unit,
-    onMore: () -> Unit,
-) {
-    val palette = BiliWaveTheme.colors
-    val resumeLabel = if (progress != null && !progress.completed && progress.lastPage > 0) {
-        if (progress.lastPositionMs > 0L) {
-            "继续播放 P${progress.lastPage} · ${formatMs(progress.lastPositionMs)}"
-        } else {
-            "继续播放 P${progress.lastPage}"
-        }
-    } else {
-        val first = collection.tracks.firstOrNull()
-        val number = chapterNumbers[first?.id] ?: first?.page ?: 1
-        if (isReversed) "从 P$number 倒序播放" else "从 P$number 顺序播放"
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 12.dp, end = 2.dp, top = 2.dp, bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            BiliWavePlayPillButton(
-                onClick = onResumeOrPlay,
-                text = resumeLabel,
-                modifier = Modifier.align(Alignment.CenterVertically),
-            )
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(BiliWaveRadius.Full),
-                    color = if (isReversed) palette.infoSoftContainer else palette.surfaceSubtle,
-                    onClick = onToggleReverse,
-                    modifier = Modifier.heightIn(min = 36.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.SwapVert,
-                            contentDescription = "切换正倒序",
-                            tint = if (isReversed) palette.onInfoSoft else palette.textSecondary,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Text(
-                            text = if (isReversed) "倒序" else "正序",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isReversed) palette.onInfoSoft else palette.textSecondary,
-                        )
-                    }
-                }
-                if (canLocate) {
-                    BiliWaveCircleIconButton(
-                        icon = Icons.Rounded.MyLocation,
-                        contentDescription = "定位当前集",
-                        onClick = onLocate,
-                        tint = palette.accentInfo,
-                        sizeDp = 34,
-                    )
-                }
-                if (showPartSearchToggle) {
-                    BiliWaveCircleIconButton(
-                        icon = Icons.Rounded.Search,
-                        contentDescription = "搜索合集分 P",
-                        onClick = onTogglePartSearch,
-                        tint = if (partSearchActive) palette.brandPrimary else palette.textSecondary,
-                        sizeDp = 34,
-                    )
-                }
-                BiliWaveCircleIconButton(
-                    icon = Icons.Rounded.MoreHoriz,
-                    contentDescription = "合集管理",
-                    onClick = onMore,
-                    tint = palette.textSecondary,
-                    sizeDp = 34,
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = "查看合集详情",
+                    tint = palette.textMuted,
+                    modifier = Modifier.size(20.dp),
                 )
             }
-        }
-
-        if (showingMatchedOnly) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "仅显示匹配的 ${collection.tracks.size} 集",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.textMuted,
-                )
-                TextButton(
-                    onClick = onShowAllParts,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                ) {
-                    Text(
-                        text = "展开全部 ${collection.totalCountInLibrary} 集",
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
-            }
-        }
-
-        AnimatedVisibility(visible = partSearchActive) {
-            BiliWaveSearchBar(
-                value = partSearchQuery,
-                onValueChange = onPartSearchChange,
-                placeholder = "在「${collection.title}」内搜索集数或标题",
-                onClear = { onPartSearchChange("") },
-            )
         }
     }
 }
@@ -1855,6 +2402,7 @@ private fun CollectionPartRow(
     displayIndex: Int,
     kind: LibraryCollectionKind,
     isPlayingCurrent: Boolean,
+    isAudioPlaying: Boolean,
     isCached: Boolean,
     resumeFraction: Float?,
     resumePositionMs: Long?,
@@ -1866,7 +2414,7 @@ private fun CollectionPartRow(
     onMore: () -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberBiliWaveHaptics()
     val highlight = isPlayingCurrent || (selectionMode && selected)
     val badgeText = if (kind == LibraryCollectionKind.CHAPTERS) {
         String.format(Locale.US, "%02d", displayIndex)
@@ -1884,7 +2432,7 @@ private fun CollectionPartRow(
                     null
                 } else {
                     {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        haptics.heavyConfirm()
                         onLongPress()
                     }
                 },
@@ -1909,10 +2457,10 @@ private fun CollectionPartRow(
                 }
                 Box(
                     modifier = Modifier
-                        .width(42.dp)
+                        .width(44.dp)
                         .clip(RoundedCornerShape(BiliWaveRadius.Xs))
                         .background(
-                            if (isPlayingCurrent) palette.brandPrimaryFill else palette.surfaceSubtle,
+                            if (isPlayingCurrent) palette.brandPrimaryFill else palette.surfaceRecessed,
                         )
                         .padding(vertical = 5.dp),
                     contentAlignment = Alignment.Center,
@@ -1920,20 +2468,40 @@ private fun CollectionPartRow(
                     Text(
                         text = badgeText,
                         style = BiliWaveTextStyles.numericLabelSmall,
-                        color = if (isPlayingCurrent) Color.White else palette.textSecondary,
+                        color = if (isPlayingCurrent) palette.onBrandPrimaryFill else palette.textSecondary,
                         maxLines = 1,
                     )
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = part.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = if (isPlayingCurrent) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (isPlayingCurrent) palette.onBrandSoft else palette.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = part.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = if (isPlayingCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isPlayingCurrent) palette.onBrandSoft else palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isPlayingCurrent) {
+                            Surface(
+                                shape = RoundedCornerShape(BiliWaveRadius.Full),
+                                color = palette.brandPrimaryFill,
+                            ) {
+                                Text(
+                                    text = if (isAudioPlaying) "在播" else "已暂停",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.onBrandPrimaryFill,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1948,7 +2516,7 @@ private fun CollectionPartRow(
                         }
                         val durLabel = buildString {
                             if (resumePositionMs != null && resumePositionMs > 0L) {
-                                append("已听 ")
+                                append("续播 ")
                                 append(formatMs(resumePositionMs))
                                 if (part.duration > 0L) {
                                     append(" / ")
@@ -2027,14 +2595,120 @@ private fun SwipeableLibraryTrackItem(
         enabled = enabled,
         onSwipeActive = onSwipeActive,
         startToEnd = SwipeAction(
-            "下一首播放", Icons.AutoMirrored.Rounded.PlaylistPlay, palette.accentInfo, onTrigger = onPlayNext,
+            "下一首播放",
+            Icons.AutoMirrored.Rounded.PlaylistPlay,
+            palette.accentInfo,
+            onTrigger = onPlayNext,
         ),
         endToStart = SwipeAction(
-            "删除", Icons.Rounded.DeleteOutline, palette.accentError, destructive = true, onTrigger = onRequestDelete,
+            "删除",
+            Icons.Rounded.DeleteOutline,
+            palette.errorFill,
+            destructive = true,
+            onTrigger = onRequestDelete,
         ),
     ) {
         content()
     }
+}
+
+@Composable
+private fun CleanTrackNamesConfirmDialog(
+    totalTrackCount: Int,
+    previews: List<CleanNamePreviewItem>,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val palette = BiliWaveTheme.colors
+    BiliWaveDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("智能洗歌名") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (previews.isEmpty()) {
+                    Text(
+                        text = "当前曲库中的 $totalTrackCount 首曲目标题已经很规整，无需清洗。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                    )
+                } else {
+                    Text(
+                        text = "预计整理 ${previews.size} 首曲目（共 $totalTrackCount 首），移除多余【】/[]标签并提取规范歌名与歌手：",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        previews.take(5).forEach { item ->
+                            Surface(
+                                shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                                color = palette.surfaceRecessed,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = item.oldTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "→ ${item.newTitle}" + if (item.newArtist != item.oldArtist) {
+                                            " · ${item.newArtist}"
+                                        } else {
+                                            ""
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        if (previews.size > 5) {
+                            Text(
+                                text = "以及其余 ${previews.size - 5} 首曲目",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textMuted,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (previews.isEmpty()) {
+                BiliWaveSecondaryButton(
+                    text = "知道了",
+                    onClick = onDismiss,
+                )
+            } else {
+                BiliWavePrimaryButton(
+                    text = "确认整理 (${previews.size})",
+                    onClick = onConfirm,
+                )
+            }
+        },
+        dismissButton = if (previews.isNotEmpty()) {
+            {
+                TextButton(onClick = onDismiss) {
+                    Text("取消")
+                }
+            }
+        } else {
+            null
+        },
+    )
 }
 
 @Composable
@@ -2058,12 +2732,11 @@ private fun CollectionRenameDialog(
             )
         },
         confirmButton = {
-            Button(
+            BiliWavePrimaryButton(
+                text = "保存",
                 onClick = { onSave(nameInput.trim()) },
                 enabled = nameInput.isNotBlank(),
-            ) {
-                Text("保存")
-            }
+            )
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
@@ -2124,12 +2797,11 @@ private fun TrackMetadataEditDialog(
             }
         },
         confirmButton = {
-            Button(
+            BiliWavePrimaryButton(
+                text = "保存",
                 onClick = { onSave(titleInput.trim(), artistInput.trim()) },
                 enabled = titleInput.isNotBlank(),
-            ) {
-                Text("保存")
-            }
+            )
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
@@ -2150,12 +2822,15 @@ private fun openExternalUrl(context: Context, url: String) {
 }
 
 /**
- * Shared Bilibili link / multi-P collection import dialog.
- * AU-17: Keyed on `state.resolveSessionId` + `rememberSaveable` selections so screen rotation
- * never wipes custom album title or part checkboxes.
+ * Unified 2-step clipboard-aware import sheet (`BiliWave 3.0` §3.2 / `U-03`).
+ *
+ * Replaces the old cramped centered dialog with a scrollable [BiliWaveModalSheet] supporting
+ * `navigationBarsPadding() + imePadding()`, automatic clipboard Bilibili URL detection,
+ * explicit "导入后立即播放" switch, and an integrated local audio shortcut row.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ImportBilibiliDialog(
+fun ImportMusicBottomSheet(
     state: BiliWaveUiState,
     onDismiss: () -> Unit,
     onInputChange: (String) -> Unit,
@@ -2165,13 +2840,43 @@ fun ImportBilibiliDialog(
         newPlaylistName: String?,
         customAlbumTitle: String?,
     ) -> Unit,
+    onImportWithAutoPlay: ((
+        selected: List<ResolvedBiliCandidate>,
+        newPlaylistName: String?,
+        customAlbumTitle: String?,
+        autoPlay: Boolean,
+    ) -> Unit)? = null,
+    onImportLocalAudio: (() -> Unit)? = null,
+    onImportLocalAudioUris: ((List<Uri>) -> Unit)? = null,
+    onQuickResolveUrl: ((String) -> Unit)? = null,
 ) {
     val palette = BiliWaveTheme.colors
+    val context = LocalContext.current
+    val haptics = rememberBiliWaveHaptics()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
     var lastAppliedSessionId by rememberSaveable { mutableLongStateOf(-1L) }
     var selectedIndices by rememberSaveable { mutableStateOf(emptyList<Int>()) }
     var customAlbumTitle by rememberSaveable { mutableStateOf("") }
     var alsoCreatePlaylist by rememberSaveable { mutableStateOf(false) }
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
+    var autoPlayAfterImport by rememberSaveable { mutableStateOf(state.importAutoPlay) }
+
+    var clipboardDetectedUrl by remember { mutableStateOf<String?>(null) }
+    var clipboardDismissed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        clipboardDetectedUrl = readClipboardBiliUrl(context)
+    }
+
+    val sheetLocalAudioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onDismiss()
+            onImportLocalAudioUris?.invoke(uris)
+        }
+    }
 
     val existingBvidCidSet = remember(state.tracks) {
         state.tracks
@@ -2206,231 +2911,511 @@ fun ImportBilibiliDialog(
     }
 
     val isMultiPart = state.resolvedCandidates.size > 1
+    val selectedCandidates = remember(selectedIndices, state.resolvedCandidates) {
+        selectedIndices
+            .distinct()
+            .sorted()
+            .mapNotNull { state.resolvedCandidates.getOrNull(it) }
+    }
 
-    BiliWaveDialog(
+    BiliWaveModalSheet(
         onDismissRequest = onDismiss,
-        title = {
-            Text(if (isMultiPart) "导入多 P 合集" else "导入 B 站链接")
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = state.importInputText,
-                    onValueChange = onInputChange,
-                    label = { Text("粘贴 B 站链接、b23.tv 或 BV 号") },
-                    singleLine = false,
-                    maxLines = 2,
-                    shape = RoundedCornerShape(BiliWaveRadius.Sm),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (isMultiPart) {
-                        val allSelected = selectedIndices.size == state.resolvedCandidates.size
-                        TextButton(
-                            onClick = {
-                                selectedIndices = if (allSelected) {
-                                    emptyList()
-                                } else {
-                                    state.resolvedCandidates.indices.toList()
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 4.dp),
-                        ) {
-                            Text(if (allSelected) "取消全选" else "全选 (${state.resolvedCandidates.size} 集)")
-                        }
-                    } else {
-                        Spacer(modifier = Modifier.width(1.dp))
-                    }
-                    FilledTonalButton(
-                        onClick = onResolve,
-                        enabled = !state.isResolving,
-                    ) {
-                        if (state.isResolving) {
-                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                        }
-                        Text("解析链接")
-                    }
-                }
-                if (state.resolvedCandidates.isNotEmpty()) {
-                    if (isMultiPart) {
-                        Surface(
-                            shape = RoundedCornerShape(BiliWaveRadius.Sm),
-                            color = palette.surfaceSubtle,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = "检测到 ${state.resolvedCandidates.size} 个分 P，将作为 1 个可展开合集加入曲库，不刷屏单曲列表。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.textSecondary,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            )
-                        }
-                        OutlinedTextField(
-                            value = customAlbumTitle,
-                            onValueChange = { customAlbumTitle = it },
-                            label = { Text("合集名称") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(BiliWaveRadius.Sm),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = BiliWaveSpacing.SheetHorizontal)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = if (isMultiPart) "导入多 P 合集" else "导入音乐",
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.textPrimary,
+            )
 
-                    LazyColumn(
+            // Auto clipboard Bilibili URL detection bar.
+            val detectedUrl = clipboardDetectedUrl
+            if (
+                !detectedUrl.isNullOrBlank() &&
+                !clipboardDismissed &&
+                detectedUrl != state.importInputText.trim() &&
+                state.resolvedCandidates.isEmpty()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(BiliWaveRadius.Md),
+                    color = palette.brandSoftContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            width = 0.75.dp,
+                            color = palette.brandPrimary.copy(alpha = 0.25f),
+                            shape = RoundedCornerShape(BiliWaveRadius.Md),
+                        ),
+                ) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 210.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        itemsIndexed(
-                            items = state.resolvedCandidates,
-                            key = { _, c -> "${c.bvid}_${c.cid}_${c.page}" },
-                            contentType = { _, _ -> "resolved_candidate" },
-                        ) { index, candidate ->
-                            val checked = index in selectedIndices
-                            val alreadyInLibrary = "${candidate.bvid}_${candidate.cid}" in existingBvidCidSet
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-                                    .clickable {
-                                        selectedIndices = if (checked) {
-                                            selectedIndices - index
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            tint = palette.onBrandSoft,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "检测到剪贴板 B 站链接",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = palette.onBrandSoft,
+                                maxLines = 1,
+                            )
+                            Text(
+                                text = detectedUrl,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.onBrandSoft.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        val fillPillShape = RoundedCornerShape(BiliWaveRadius.Full)
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+                                .clip(fillPillShape)
+                                .clickable(
+                                    enabled = !state.isResolving,
+                                    role = Role.Button,
+                                    onClick = {
+                                        haptics.crispClick()
+                                        clipboardDismissed = true
+                                        if (onQuickResolveUrl != null) {
+                                            onQuickResolveUrl(detectedUrl)
                                         } else {
-                                            selectedIndices + index
+                                            onInputChange(detectedUrl)
+                                            onResolve()
                                         }
                                     },
-                                shape = RoundedCornerShape(BiliWaveRadius.Sm),
-                                color = if (checked) palette.surfaceSubtle else Color.Transparent,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .height(32.dp)
+                                    .clip(fillPillShape)
+                                    .background(palette.brandPrimaryFill)
+                                    .padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(
-                                        checked = checked,
-                                        onCheckedChange = { isChecked ->
-                                            selectedIndices = if (isChecked) {
-                                                (selectedIndices + index).distinct()
-                                            } else {
-                                                selectedIndices - index
-                                            }
+                                Text(
+                                    text = "一键解析",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.onBrandPrimaryFill,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = state.importInputText,
+                onValueChange = onInputChange,
+                label = { Text("粘贴 B 站链接、b23.tv 或 BV 号") },
+                singleLine = false,
+                maxLines = 3,
+                shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                trailingIcon = if (state.importInputText.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onInputChange("") }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清空输入",
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isMultiPart) {
+                    val allSelected = selectedIndices.size == state.resolvedCandidates.size
+                    TextButton(
+                        onClick = {
+                            selectedIndices = if (allSelected) {
+                                emptyList()
+                            } else {
+                                state.resolvedCandidates.indices.toList()
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                    ) {
+                        Text(if (allSelected) "取消全选" else "全选 (${state.resolvedCandidates.size} 集)")
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
+                }
+
+                if (state.resolvedCandidates.isEmpty()) {
+                    BiliWavePrimaryButton(
+                        text = if (state.isResolving) "解析中…" else "解析链接",
+                        onClick = {
+                            haptics.crispClick()
+                            onResolve()
+                        },
+                        enabled = !state.isResolving && state.importInputText.isNotBlank(),
+                    )
+                } else {
+                    BiliWaveSecondaryButton(
+                        text = if (state.isResolving) "解析中…" else "重新解析",
+                        onClick = onResolve,
+                        enabled = !state.isResolving && state.importInputText.isNotBlank(),
+                    )
+                }
+            }
+
+            if (state.isResolving) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = palette.brandPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "正在解析 B 站视频与分 P 信息…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                    )
+                }
+            }
+
+            if (state.resolvedCandidates.isNotEmpty()) {
+                if (isMultiPart) {
+                    Surface(
+                        shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                        color = palette.surfaceRecessed,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "检测到 ${state.resolvedCandidates.size} 个分 P，将作为 1 个合集加入曲库，不刷屏单曲列表。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = customAlbumTitle,
+                        onValueChange = { customAlbumTitle = it },
+                        label = { Text("合集名称") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    itemsIndexed(
+                        items = state.resolvedCandidates,
+                        key = { _, c -> "${c.bvid}_${c.cid}_${c.page}" },
+                        contentType = { _, _ -> "resolved_candidate" },
+                    ) { index, candidate ->
+                        val checked = index in selectedIndices
+                        val alreadyInLibrary = "${candidate.bvid}_${candidate.cid}" in existingBvidCidSet
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(BiliWaveRadius.Sm))
+                                .clickable {
+                                    selectedIndices = if (checked) {
+                                        selectedIndices - index
+                                    } else {
+                                        selectedIndices + index
+                                    }
+                                },
+                            shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                            color = if (checked) palette.surfaceRecessed else Color.Transparent,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        selectedIndices = if (isChecked) {
+                                            (selectedIndices + index).distinct()
+                                        } else {
+                                            selectedIndices - index
+                                        }
+                                    },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isMultiPart) {
+                                            "P${candidate.page} · ${candidate.title}"
+                                        } else {
+                                            candidate.title
                                         },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.textPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
                                         Text(
-                                            text = if (isMultiPart) {
-                                                "P${candidate.page} · ${candidate.title}"
-                                            } else {
-                                                candidate.title
+                                            text = buildString {
+                                                append(candidate.artist)
+                                                if (candidate.duration > 0L) {
+                                                    append(" · ")
+                                                    append(formatMs(candidate.duration * 1000L))
+                                                }
                                             },
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = palette.textPrimary,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
+                                            style = BiliWaveTextStyles.numericLabel,
+                                            color = palette.textSecondary,
                                         )
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text(
-                                                text = buildString {
-                                                    append(candidate.artist)
-                                                    if (candidate.duration > 0L) {
-                                                        append(" · ")
-                                                        append(formatMs(candidate.duration * 1000L))
-                                                    }
-                                                },
-                                                style = BiliWaveTextStyles.numericLabel,
-                                                color = palette.textSecondary,
-                                            )
-                                            if (alreadyInLibrary) {
-                                                DrawerMetaBadge("已在曲库", palette.accentSuccess)
-                                            }
+                                        if (alreadyInLibrary) {
+                                            DrawerMetaBadge("已在曲库", palette.accentSuccess)
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(BiliWaveRadius.Xs))
-                            .clickable {
-                                alsoCreatePlaylist = !alsoCreatePlaylist
-                                if (alsoCreatePlaylist && newPlaylistName.isBlank()) {
-                                    newPlaylistName = customAlbumTitle.take(32)
-                                }
-                            }
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(
-                            checked = alsoCreatePlaylist,
-                            onCheckedChange = { checked ->
-                                alsoCreatePlaylist = checked
-                                if (checked && newPlaylistName.isBlank()) {
-                                    newPlaylistName = customAlbumTitle.take(32)
-                                }
-                            },
+                // Explicit "导入后立即播放" switch.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(BiliWaveRadius.Sm))
+                        .clickable {
+                            val next = !autoPlayAfterImport
+                            haptics.toggle(next)
+                            autoPlayAfterImport = next
+                        }
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "导入后立即播放",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textPrimary,
                         )
                         Text(
-                            text = "同时创建自建歌单（可选）",
+                            text = "关闭则静默加入曲库，不打断当前收听",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textSecondary,
                         )
                     }
-                    if (alsoCreatePlaylist) {
-                        OutlinedTextField(
-                            value = newPlaylistName,
-                            onValueChange = { newPlaylistName = it },
-                            label = { Text("歌单名称") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(BiliWaveRadius.Sm),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
+                    Switch(
+                        checked = autoPlayAfterImport,
+                        onCheckedChange = { checked ->
+                            haptics.toggle(checked)
+                            autoPlayAfterImport = checked
+                        },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(BiliWaveRadius.Xs))
+                        .clickable {
+                            alsoCreatePlaylist = !alsoCreatePlaylist
+                            if (alsoCreatePlaylist && newPlaylistName.isBlank()) {
+                                newPlaylistName = customAlbumTitle.take(32)
+                            }
+                        }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = alsoCreatePlaylist,
+                        onCheckedChange = { checked ->
+                            alsoCreatePlaylist = checked
+                            if (checked && newPlaylistName.isBlank()) {
+                                newPlaylistName = customAlbumTitle.take(32)
+                            }
+                        },
+                    )
+                    Text(
+                        text = "同时创建自建歌单（可选）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                    )
+                }
+                if (alsoCreatePlaylist) {
+                    OutlinedTextField(
+                        value = newPlaylistName,
+                        onValueChange = { newPlaylistName = it },
+                        label = { Text("歌单名称") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(BiliWaveRadius.Sm),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BiliWaveSecondaryButton(
+                        text = "取消",
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                    )
+                    BiliWavePrimaryButton(
+                        text = when {
+                            isMultiPart && autoPlayAfterImport -> "导入合集并播放 (${selectedCandidates.size})"
+                            isMultiPart -> "作为合集导入 (${selectedCandidates.size})"
+                            autoPlayAfterImport -> "导入并播放"
+                            else -> "导入曲库"
+                        },
+                        enabled = selectedCandidates.isNotEmpty(),
+                        onClick = {
+                            haptics.crispClick()
+                            val playlistArg = if (alsoCreatePlaylist) {
+                                newPlaylistName.trim().ifBlank { null }
+                            } else {
+                                null
+                            }
+                            val albumArg = if (isMultiPart) customAlbumTitle.trim().ifBlank { null } else null
+                            if (onImportWithAutoPlay != null) {
+                                onImportWithAutoPlay(selectedCandidates, playlistArg, albumArg, autoPlayAfterImport)
+                            } else {
+                                onImport(selectedCandidates, playlistArg, albumArg)
+                            }
+                        },
+                        modifier = Modifier.weight(1.6f),
+                    )
                 }
             }
-        },
-        confirmButton = {
-            val selected = selectedIndices
-                .distinct()
-                .sorted()
-                .mapNotNull { state.resolvedCandidates.getOrNull(it) }
-            Button(
-                onClick = {
-                    val playlistArg = if (alsoCreatePlaylist) {
-                        newPlaylistName.trim().ifBlank { null }
-                    } else {
-                        null
-                    }
-                    val albumArg = if (isMultiPart) customAlbumTitle.trim().ifBlank { null } else null
-                    onImport(selected, playlistArg, albumArg)
-                },
-                enabled = selected.isNotEmpty(),
-            ) {
-                Text(
-                    when {
-                        isMultiPart -> "作为合集导入 (${selected.size})"
-                        state.importAutoPlay -> "导入并播放"
-                        else -> "导入曲库"
-                    },
+
+            if (onImportLocalAudio != null || onImportLocalAudioUris != null) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(top = 4.dp),
+                    color = palette.borderSubtle,
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(BiliWaveRadius.Sm))
+                        .clickable {
+                            haptics.crispClick()
+                            if (onImportLocalAudio != null) {
+                                onDismiss()
+                                onImportLocalAudio()
+                            } else {
+                                sheetLocalAudioPicker.launch(arrayOf("audio/*"))
+                            }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AudioFile,
+                        contentDescription = null,
+                        tint = palette.accentInfo,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "导入手机本地音频",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.textPrimary,
+                        )
+                        Text(
+                            text = "从文件管理器选择 MP3 / FLAC / M4A 等音频文件",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary,
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = palette.textMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
-        },
+        }
+    }
+}
+
+/**
+ * Backward-compatible entry point delegating to [ImportMusicBottomSheet].
+ * Keeps existing 5-parameter call sites in `BiliWaveApp.kt` 100% source-compatible.
+ */
+@Composable
+fun ImportBilibiliDialog(
+    state: BiliWaveUiState,
+    onDismiss: () -> Unit,
+    onInputChange: (String) -> Unit,
+    onResolve: () -> Unit,
+    onImport: (
+        selected: List<ResolvedBiliCandidate>,
+        newPlaylistName: String?,
+        customAlbumTitle: String?,
+    ) -> Unit,
+    onImportWithAutoPlay: ((
+        selected: List<ResolvedBiliCandidate>,
+        newPlaylistName: String?,
+        customAlbumTitle: String?,
+        autoPlay: Boolean,
+    ) -> Unit)? = null,
+    onImportLocalAudio: (() -> Unit)? = null,
+    onImportLocalAudioUris: ((List<Uri>) -> Unit)? = null,
+    onQuickResolveUrl: ((String) -> Unit)? = null,
+) {
+    ImportMusicBottomSheet(
+        state = state,
+        onDismiss = onDismiss,
+        onInputChange = onInputChange,
+        onResolve = onResolve,
+        onImport = onImport,
+        onImportWithAutoPlay = onImportWithAutoPlay,
+        onImportLocalAudio = onImportLocalAudio,
+        onImportLocalAudioUris = onImportLocalAudioUris,
+        onQuickResolveUrl = onQuickResolveUrl,
     )
 }

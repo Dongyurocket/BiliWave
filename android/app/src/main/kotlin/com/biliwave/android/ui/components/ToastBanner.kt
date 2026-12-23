@@ -1,20 +1,25 @@
 package com.biliwave.android.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
@@ -24,17 +29,38 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.animation.core.Animatable
+import com.biliwave.android.ui.theme.AccentErrorDark
+import com.biliwave.android.ui.theme.AccentInfoDark
+import com.biliwave.android.ui.theme.AccentSuccessDark
+import com.biliwave.android.ui.theme.BiliWaveMotion
 import com.biliwave.android.ui.theme.BiliWaveRadius
+import com.biliwave.android.ui.theme.BiliWaveSpacing
 import com.biliwave.android.ui.theme.BiliWaveTheme
+import com.biliwave.android.ui.theme.LocalReducedMotion
+import com.biliwave.android.ui.theme.rememberBiliWaveHaptics
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * Semantic tone for lightweight floating feedback pills.
@@ -49,12 +75,29 @@ enum class NoticeTone {
  * Monotonically identified toast notice so identical consecutive messages still reset
  * the auto-dismiss timer and replace immediately without queueing.
  */
+@Immutable
 data class ToastNotice(
     val id: Long,
     val message: String,
     val tone: NoticeTone = NoticeTone.INFO,
     val actionLabel: String? = null,
 )
+
+/**
+ * Dedicated 5-second safety-net state for reversible actions (queue removal, clear queue,
+ * playlist removal) that must never be evicted by ordinary informational toasts (`BiliWave 3.0` §5.3).
+ */
+@Immutable
+data class UndoBannerState(
+    val id: Long,
+    val message: String,
+    val actionLabel: String = "撤销",
+    val durationMs: Long = DEFAULT_DURATION_MS,
+) {
+    companion object {
+        const val DEFAULT_DURATION_MS: Long = 5_000L
+    }
+}
 
 /**
  * Pure, JVM-testable policy for tiered toast durations, automatic tone classification,
@@ -155,10 +198,11 @@ object ToastNoticePolicy {
 }
 
 /**
- * High-contrast, near-opaque floating toast pill (`AU-12` / Tactile Depth 3.1).
+ * High-contrast, near-opaque floating toast pill (`BiliWave 3.0` §2.2 & §4.4).
  *
- * Uses [com.biliwave.android.ui.theme.BiliWaveExtendedColors.surfaceFloating] + elevation
- * so scrolling list text never bleeds through in dark or light theme.
+ * - Uses `surfaceFloating` + `onSurfaceFloating` (inverted dark ink pill in light mode for AAA focus).
+ * - Spring-driven enter/exit honoring [LocalReducedMotion].
+ * - Supports horizontal flick-to-dismiss with spring snap-back.
  */
 @Composable
 fun BiliWaveToastBanner(
@@ -168,48 +212,98 @@ fun BiliWaveToastBanner(
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val scope = rememberCoroutineScope()
+    val dismissThresholdPx = with(LocalDensity.current) { 56.dp.toPx() }
+    val dragOffsetX = remember { Animatable(0f) }
+
     var lastRendered by remember { mutableStateOf(notice) }
     if (notice != null) {
         lastRendered = notice
     }
 
+    LaunchedEffect(notice?.id) {
+        dragOffsetX.snapTo(0f)
+    }
+
     AnimatedVisibility(
         visible = notice != null,
-        enter = fadeIn(animationSpec = tween(durationMillis = 180)) +
-            slideInVertically(animationSpec = tween(durationMillis = 200)) { fullHeight -> fullHeight / 2 },
-        exit = fadeOut(animationSpec = tween(durationMillis = 160)) +
-            slideOutVertically(animationSpec = tween(durationMillis = 160)) { fullHeight -> fullHeight / 3 },
+        enter = fadeIn(animationSpec = BiliWaveMotion.effectQuickSpec(reducedMotion)) +
+            slideInVertically(
+                animationSpec = BiliWaveMotion.spatialSnappySpec<IntOffset>(reducedMotion),
+            ) { fullHeight -> fullHeight / 2 },
+        exit = fadeOut(animationSpec = BiliWaveMotion.effectQuickSpec(reducedMotion)) +
+            slideOutVertically(
+                animationSpec = BiliWaveMotion.spatialSnappySpec<IntOffset>(reducedMotion),
+            ) { fullHeight -> fullHeight / 3 },
         modifier = modifier,
     ) {
         val rendered = lastRendered ?: return@AnimatedVisibility
+        val isDarkFloating = palette.surfaceFloating.copy(alpha = 1f).luminance() < 0.35f
         val isError = rendered.tone == NoticeTone.ERROR
-        val borderColor = if (isError) {
-            palette.accentError.copy(alpha = 0.50f)
-        } else {
-            palette.borderHairline
-        }
+
         val iconVector = when (rendered.tone) {
             NoticeTone.INFO -> Icons.Rounded.Info
             NoticeTone.SUCCESS -> Icons.Rounded.CheckCircle
             NoticeTone.ERROR -> Icons.Rounded.ErrorOutline
         }
         val iconTint = when (rendered.tone) {
-            NoticeTone.INFO -> palette.accentInfo
-            NoticeTone.SUCCESS -> palette.accentSuccess
-            NoticeTone.ERROR -> palette.accentError
+            NoticeTone.INFO -> if (isDarkFloating) AccentInfoDark else palette.accentInfo
+            NoticeTone.SUCCESS -> if (isDarkFloating) AccentSuccessDark else palette.accentSuccess
+            NoticeTone.ERROR -> if (isDarkFloating) AccentErrorDark else palette.accentError
+        }
+        val actionTint = if (isDarkFloating) AccentInfoDark else palette.accentInfo
+        val borderColor = if (isError) {
+            iconTint.copy(alpha = 0.55f)
+        } else if (isDarkFloating) {
+            Color(0x1FFFFFFF)
+        } else {
+            palette.borderHairline
         }
 
+        val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
         Surface(
-            onClick = onDismiss,
-            shape = RoundedCornerShape(BiliWaveRadius.Full),
+            shape = pillShape,
             color = palette.surfaceFloating,
-            contentColor = palette.textPrimary,
+            contentColor = palette.onSurfaceFloating,
             border = BorderStroke(0.75.dp, borderColor),
             shadowElevation = 8.dp,
-            modifier = Modifier.widthIn(max = 360.dp),
+            modifier = Modifier
+                .widthIn(max = 360.dp)
+                .graphicsLayer {
+                    translationX = dragOffsetX.value
+                    alpha = (1f - (abs(dragOffsetX.value) / (dismissThresholdPx * 2.5f))).coerceIn(0.35f, 1f)
+                }
+                .pointerInput(rendered.id, dismissThresholdPx, reducedMotion) {
+                    detectHorizontalDragGestures(
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            scope.launch {
+                                dragOffsetX.snapTo(dragOffsetX.value + dragAmount)
+                            }
+                        },
+                        onDragCancel = {
+                            scope.launch {
+                                dragOffsetX.animateTo(0f, BiliWaveMotion.spatialSnappySpec(reducedMotion))
+                            }
+                        },
+                        onDragEnd = {
+                            if (abs(dragOffsetX.value) >= dismissThresholdPx) {
+                                onDismiss()
+                            } else {
+                                scope.launch {
+                                    dragOffsetX.animateTo(0f, BiliWaveMotion.spatialSnappySpec(reducedMotion))
+                                }
+                            }
+                        },
+                    )
+                },
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .clip(pillShape)
+                    .clickable(role = Role.Button, onClick = onDismiss)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -222,7 +316,7 @@ fun BiliWaveToastBanner(
                 Text(
                     text = rendered.message,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = palette.textPrimary,
+                    color = palette.onSurfaceFloating,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -235,8 +329,148 @@ fun BiliWaveToastBanner(
                         Text(
                             text = rendered.actionLabel,
                             style = MaterialTheme.typography.labelLarge,
-                            color = palette.accentInfo,
+                            color = actionTint,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Dedicated 5-second safety-net Undo banner primitive (`BiliWave 3.0` §5.3 & D-05).
+ *
+ * Visually distinguished from transient toasts by an explicit undo icon, rounded-card silhouette,
+ * 44dp high-contrast Undo action pill, and flick-to-dismiss gesture.
+ */
+@Composable
+fun BiliWaveUndoBanner(
+    state: UndoBannerState?,
+    onUndo: (Long) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = BiliWaveTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberBiliWaveHaptics()
+    val scope = rememberCoroutineScope()
+    val dismissThresholdPx = with(LocalDensity.current) { 56.dp.toPx() }
+    val dragOffsetX = remember { Animatable(0f) }
+
+    var lastRendered by remember { mutableStateOf(state) }
+    if (state != null) {
+        lastRendered = state
+    }
+
+    LaunchedEffect(state?.id) {
+        dragOffsetX.snapTo(0f)
+    }
+
+    AnimatedVisibility(
+        visible = state != null,
+        enter = fadeIn(animationSpec = BiliWaveMotion.effectQuickSpec(reducedMotion)) +
+            slideInVertically(
+                animationSpec = BiliWaveMotion.spatialSnappySpec<IntOffset>(reducedMotion),
+            ) { fullHeight -> fullHeight / 2 },
+        exit = fadeOut(animationSpec = BiliWaveMotion.effectQuickSpec(reducedMotion)) +
+            slideOutVertically(
+                animationSpec = BiliWaveMotion.spatialSnappySpec<IntOffset>(reducedMotion),
+            ) { fullHeight -> fullHeight / 3 },
+        modifier = modifier,
+    ) {
+        val rendered = lastRendered ?: return@AnimatedVisibility
+        val isDarkFloating = palette.surfaceFloating.copy(alpha = 1f).luminance() < 0.35f
+        val accentTint = if (isDarkFloating) AccentInfoDark else palette.accentInfo
+        val borderColor = if (isDarkFloating) Color(0x26FFFFFF) else palette.borderHairline
+        val cardShape = RoundedCornerShape(BiliWaveRadius.Md)
+        val actionPillShape = RoundedCornerShape(BiliWaveRadius.Full)
+
+        Surface(
+            shape = cardShape,
+            color = palette.surfaceFloating,
+            contentColor = palette.onSurfaceFloating,
+            border = BorderStroke(0.75.dp, borderColor),
+            shadowElevation = 8.dp,
+            modifier = Modifier
+                .widthIn(max = 380.dp)
+                .graphicsLayer {
+                    translationX = dragOffsetX.value
+                    alpha = (1f - (abs(dragOffsetX.value) / (dismissThresholdPx * 2.5f))).coerceIn(0.35f, 1f)
+                }
+                .pointerInput(rendered.id, dismissThresholdPx, reducedMotion) {
+                    detectHorizontalDragGestures(
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            scope.launch {
+                                dragOffsetX.snapTo(dragOffsetX.value + dragAmount)
+                            }
+                        },
+                        onDragCancel = {
+                            scope.launch {
+                                dragOffsetX.animateTo(0f, BiliWaveMotion.spatialSnappySpec(reducedMotion))
+                            }
+                        },
+                        onDragEnd = {
+                            if (abs(dragOffsetX.value) >= dismissThresholdPx) {
+                                onDismiss()
+                            } else {
+                                scope.launch {
+                                    dragOffsetX.animateTo(0f, BiliWaveMotion.spatialSnappySpec(reducedMotion))
+                                }
+                            }
+                        },
+                    )
+                },
+        ) {
+            Row(
+                modifier = Modifier
+                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Undo,
+                    contentDescription = null,
+                    tint = accentTint,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = rendered.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.onSurfaceFloating,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+                        .clip(actionPillShape)
+                        .clickable(
+                            role = Role.Button,
+                            onClick = {
+                                haptics.crispClick()
+                                onUndo(rendered.id)
+                            },
+                        )
+                        .padding(horizontal = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(actionPillShape)
+                            .background(accentTint.copy(alpha = 0.16f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = rendered.actionLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = accentTint,
                             maxLines = 1,
                         )
                     }

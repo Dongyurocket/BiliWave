@@ -6,6 +6,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.net.URI
 import java.util.concurrent.TimeUnit
@@ -23,6 +25,21 @@ object BiliImageHeaders {
         "bilivideo.com",
         "bilivideo.cn",
         "acgvideo.com",
+    )
+
+    private val BILI_RESIZABLE_IMAGE_HOST_SUFFIXES = listOf(
+        "hdslb.com",
+        "biliimg.com",
+    )
+
+    private val WEBP_SIZE_BUCKETS = listOf(160, 320, 480, 640, 720)
+
+    private val RESIZABLE_IMAGE_EXTENSIONS = setOf(
+        "jpg",
+        "jpeg",
+        "png",
+        "webp",
+        "bmp",
     )
 
     /**
@@ -48,10 +65,59 @@ object BiliImageHeaders {
         return withScheme
     }
 
+    /**
+     * Normalizes [raw] and appends Bilibili BFS server-side WebP downsampling suffix
+     * (`@${bucketW}w_${bucketH}h_1c.webp`) for eligible `*.hdslb.com` / `*.biliimg.com` artwork URLs.
+     *
+     * Requested dimensions snap upward to fixed cache-friendly buckets (`160, 320, 480, 640, 720`;
+     * values above `720` cap at `720`). URLs that already contain `@`, belong to non-BFS hosts,
+     * carry query/fragment parameters, point to unsupported extensions (e.g. `.gif`), or receive
+     * non-positive dimensions are returned unchanged after base normalization.
+     */
+    fun normalizeImageUrl(raw: String?, widthPx: Int, heightPx: Int = widthPx): String? {
+        val normalized = normalizeImageUrl(raw) ?: return null
+        if (widthPx <= 0 || heightPx <= 0) return normalized
+
+        val uri = runCatching { URI(normalized) }.getOrNull() ?: return normalized
+        if (!isBiliResizableImageHost(uri.host)) return normalized
+        if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return normalized
+
+        val path = uri.rawPath.orEmpty()
+        if (path.isEmpty() || path.endsWith("/") || path.contains('@')) return normalized
+
+        val lowerPath = path.lowercase()
+        val lastSegment = lowerPath.substringAfterLast('/')
+        if (lastSegment.isEmpty()) return normalized
+
+        val dotIndex = lastSegment.lastIndexOf('.')
+        val supportsResize = if (dotIndex >= 0) {
+            val ext = lastSegment.substring(dotIndex + 1)
+            ext in RESIZABLE_IMAGE_EXTENSIONS
+        } else {
+            lowerPath.startsWith("/bfs/")
+        }
+        if (!supportsResize) return normalized
+
+        val bucketW = snapToBucket(widthPx)
+        val bucketH = snapToBucket(heightPx)
+        return "$normalized@${bucketW}w_${bucketH}h_1c.webp"
+    }
+
+    internal fun snapToBucket(px: Int): Int =
+        WEBP_SIZE_BUCKETS.firstOrNull { px <= it } ?: WEBP_SIZE_BUCKETS.last()
+
     fun isBiliImageHost(host: String?): Boolean {
         val clean = host?.trim()?.lowercase().orEmpty()
         if (clean.isEmpty()) return false
         return BILI_IMAGE_HOST_SUFFIXES.any { suffix ->
+            clean == suffix || clean.endsWith(".$suffix")
+        }
+    }
+
+    internal fun isBiliResizableImageHost(host: String?): Boolean {
+        val clean = host?.trim()?.lowercase().orEmpty()
+        if (clean.isEmpty()) return false
+        return BILI_RESIZABLE_IMAGE_HOST_SUFFIXES.any { suffix ->
             clean == suffix || clean.endsWith(".$suffix")
         }
     }
@@ -64,7 +130,13 @@ object BiliImageHeaders {
      * whenever fetching artwork/avatars from `*.hdslb.com` / `*.bilibili.com`.
      */
     fun createBiliOkHttpClient(): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        }
         return OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)

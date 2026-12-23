@@ -10,6 +10,12 @@ import com.biliwave.android.security.AndroidKeystoreCredentialStore
 import com.biliwave.android.security.InMemoryAesGcmCipherBackend
 import com.biliwave.android.security.InMemoryEncryptedStorage
 import com.biliwave.android.ui.components.isTrackAlreadyInPlaylist
+import com.biliwave.android.ui.components.resolveConfirmedPlaylists
+import com.biliwave.android.ui.components.togglePlaylistSelection
+import com.biliwave.android.ui.screens.buildResolvedPlaylistMetaMap
+import com.biliwave.android.ui.screens.filterPlaylistTracks
+import com.biliwave.android.ui.screens.formatPlaylistTotalDuration
+import com.biliwave.android.ui.screens.moveListItem
 import com.biliwave.android.ui.screens.reconcilePlaylistUiState
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -241,9 +247,10 @@ class ManagementBatchI4Test {
         )
         val shuffleMoved = shuffle.moveItem(2, 0)
         assertEquals(shuffle.currentTrack?.id, shuffleMoved.currentTrack?.id)
-        assertEquals(shuffleMoved.items, shuffleMoved.originalItems)
+        // L-08: shuffle-mode reorders are session-only; canonical originalItems stay untouched.
+        assertEquals(listOf("a", "b", "c", "d"), shuffleMoved.originalItems.map { it.id })
         assertEquals(
-            shuffleMoved.items.map { it.id },
+            listOf("a", "b", "c", "d"),
             shuffleMoved.withPlayMode(PlayMode.LIST_LOOP, Random(7)).items.map { it.id },
         )
     }
@@ -285,9 +292,10 @@ class ManagementBatchI4Test {
         val targetIndex = shuffle.items.indices.first { it != shuffle.currentIndex && it != shuffle.currentIndex + 1 }
         val shuffleMoved = shuffle.moveToPlayNext(targetIndex)
         assertEquals(shuffle.currentTrack?.id, shuffleMoved.currentTrack?.id)
-        assertEquals(shuffleMoved.items, shuffleMoved.originalItems)
+        // L-08: "play next" in shuffle must preserve the pre-shuffle canonical order.
+        assertEquals(listOf("a", "b", "c", "d"), shuffleMoved.originalItems.map { it.id })
         assertEquals(
-            shuffleMoved.items.map { it.id },
+            listOf("a", "b", "c", "d"),
             shuffleMoved.withPlayMode(PlayMode.LIST_LOOP, Random(11)).items.map { it.id },
         )
     }
@@ -331,5 +339,91 @@ class ManagementBatchI4Test {
         assertEquals("pl_1", afterPartialRemove.expandedPlaylistId)
         assertEquals("pl_1", afterPartialRemove.multiSelectPlaylistId)
         assertEquals(setOf("t2"), afterPartialRemove.selectedTrackIds)
+    }
+
+    @Test
+    fun addToPlaylistSheetMultiSelectTogglesAndExcludesAlreadyJoined() {
+        val pl1 = PlaylistItem(id = "pl_1", name = "通勤", trackIds = listOf("t1"))
+        val pl2 = PlaylistItem(id = "pl_2", name = "学习", trackIds = listOf("t2"))
+        val pl3 = PlaylistItem(id = "pl_3", name = "深夜", trackIds = emptyList())
+
+        var selected = emptyList<String>()
+        // Already joined playlist cannot be toggled on.
+        selected = togglePlaylistSelection(selected, "pl_1", alreadyInPlaylist = true)
+        assertTrue(selected.isEmpty())
+
+        selected = togglePlaylistSelection(selected, "pl_2", alreadyInPlaylist = false)
+        selected = togglePlaylistSelection(selected, "pl_3", alreadyInPlaylist = false)
+        assertEquals(listOf("pl_2", "pl_3"), selected)
+
+        val confirmed = resolveConfirmedPlaylists(
+            playlists = listOf(pl1, pl2, pl3),
+            selectedIds = setOf("pl_1", "pl_2", "pl_3"),
+            existingTrackId = "t1",
+        )
+        assertEquals(listOf("pl_2", "pl_3"), confirmed.map { it.id })
+
+        // Deselecting works cleanly.
+        selected = togglePlaylistSelection(selected, "pl_2", alreadyInPlaylist = false)
+        assertEquals(listOf("pl_3"), selected)
+    }
+
+    @Test
+    fun buildResolvedPlaylistMetaMapHandlesCollageCoversAndDuration() {
+        val tracks = listOf(
+            TrackItem(id = "t1", title = "One", artist = "A", cover = "https://i0.hdslb.com/1.jpg", duration = 120L),
+            TrackItem(id = "t2", title = "Two", artist = "B", cover = "https://i0.hdslb.com/2.jpg", duration = 180L),
+            TrackItem(id = "t3", title = "Three", artist = "C", cover = "https://i0.hdslb.com/3.jpg", duration = 200L),
+            TrackItem(id = "t4", title = "Four", artist = "D", cover = "https://i0.hdslb.com/4.jpg", duration = 100L),
+            TrackItem(id = "t5", title = "Same1", artist = "E", cover = "https://i0.hdslb.com/1.jpg", duration = 60L),
+            TrackItem(id = "t6", title = "Same2", artist = "E", cover = "https://i0.hdslb.com/1.jpg", duration = 60L),
+            TrackItem(id = "t7", title = "Same3", artist = "E", cover = "https://i0.hdslb.com/1.jpg", duration = 60L),
+        )
+        val trackById = tracks.associateBy { it.id }
+
+        val emptyPl = PlaylistItem(id = "empty", name = "空歌单", trackIds = emptyList())
+        val smallPl = PlaylistItem(id = "small", name = "小歌单", trackIds = listOf("t1", "t2", "missing", "t1"))
+        val quadPl = PlaylistItem(id = "quad", name = "四宫格", trackIds = listOf("t1", "t2", "t3", "t4"))
+        val sameCoverPl = PlaylistItem(id = "same", name = "同封面", trackIds = listOf("t1", "t5", "t6", "t7"))
+
+        val map = buildResolvedPlaylistMetaMap(listOf(emptyPl, smallPl, quadPl, sameCoverPl), trackById)
+
+        assertTrue(map.getValue("empty").collageCovers.isEmpty())
+        assertEquals(0L, map.getValue("empty").totalDurationSec)
+
+        assertEquals(listOf("t1", "t2"), map.getValue("small").tracks.map { it.id })
+        assertEquals(listOf("https://i0.hdslb.com/1.jpg"), map.getValue("small").collageCovers)
+        assertEquals(300L, map.getValue("small").totalDurationSec)
+
+        assertEquals(4, map.getValue("quad").collageCovers.size)
+        assertEquals(600L, map.getValue("quad").totalDurationSec)
+
+        // 4 tracks sharing 1 identical cover collapse to a single hero cover rather than 4x duplicate.
+        assertEquals(listOf("https://i0.hdslb.com/1.jpg"), map.getValue("same").collageCovers)
+    }
+
+    @Test
+    fun playlistSearchReorderAndDurationHelpersWorkCorrectly() {
+        val t1 = TrackItem(id = "1", title = "晴天", artist = "周杰伦", album = "叶惠美")
+        val t2 = TrackItem(id = "2", title = "Night Glow", artist = "Tanya", album = "Honkai")
+        val t3 = TrackItem(id = "3", title = "稻香", artist = "周杰伦", album = "魔杰座")
+        val list = listOf(t1, t2, t3)
+
+        assertEquals(list, filterPlaylistTracks(list, "  "))
+        assertEquals(listOf(t1, t3), filterPlaylistTracks(list, "周杰伦"))
+        assertEquals(listOf(t2), filterPlaylistTracks(list, "honkai"))
+
+        assertEquals(listOf(t2, t3, t1), moveListItem(list, 0, 2))
+        assertEquals(listOf(t3, t1, t2), moveListItem(list, 2, 0))
+        assertEquals(list, moveListItem(list, 1, 1))
+        assertEquals(list, moveListItem(list, -1, 1))
+        assertEquals(list, moveListItem(list, 0, 9))
+
+        assertEquals("", formatPlaylistTotalDuration(0L))
+        assertEquals("45秒", formatPlaylistTotalDuration(45L))
+        assertEquals("3分钟", formatPlaylistTotalDuration(180L))
+        assertEquals("3分35秒", formatPlaylistTotalDuration(215L))
+        assertEquals("1小时", formatPlaylistTotalDuration(3600L))
+        assertEquals("1小时30分", formatPlaylistTotalDuration(5400L))
     }
 }

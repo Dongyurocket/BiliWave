@@ -2,19 +2,24 @@ package com.biliwave.android.ui.components
 
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,11 +28,14 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
@@ -44,25 +52,27 @@ import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,44 +80,57 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.biliwave.android.playback.BiliImageHeaders
+import com.biliwave.android.ui.theme.BiliWaveMotion
 import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveSpacing
 import com.biliwave.android.ui.theme.BiliWaveTextStyles
 import com.biliwave.android.ui.theme.BiliWaveTheme
+import com.biliwave.android.ui.theme.LocalReducedMotion
+import com.biliwave.android.ui.theme.rememberBiliWaveHaptics
+import kotlin.math.roundToInt
 
 /**
- * 跨页面共享的 BiliWave Tactile Depth 统一组件原语。
+ * 跨页面共享的 BiliWave 3.0 统一组件原语（Editorial Obsidian & Porcelain）。
  *
- * 严格遵循 4dp 网格、4 档圆角（8/12/16/24dp + Full）、44–48dp 最小触控热区、
- * 不透明色阶分层（告别无模糊伪毛玻璃）及 WCAG AA >= 4.5:1 对比度红线。
+ * 严格遵循：
+ * - 4dp 网格与 5 档圆角（6/8/12/16/24dp + Full）；
+ * - 热区与视觉解耦（外层透明 `44dp` 热区，内部紧凑可见胶囊，全面消灭裸 `Surface(onClick)` 撑胖畸变）；
+ * - 三层语义按钮家族（Primary / Secondary / Destructive）与圆形播放钮光学居中规范；
+ * - Draw Phase 零重组骨架屏与 `isPlaying` / `LocalReducedMotion` 门控音律柱；
+ * - WCAG AA >= 4.5:1 对比度与 5 级 `BiliWaveHaptics`。
  */
 
-/** 1. 极简单行顶栏：52dp 高度，`headlineMedium` 粗体标题 + 可选计数胶囊 + 右侧最多 2–3 个 48dp 图标动作。 */
+/** 播放三角形在圆形主钮内的水平光学居中右移量（对齐桌面端 Dock 视觉精调）。 */
+val BiliWavePlayIconOpticalOffsetX: Dp = 1.5.dp
+
+/** 1. 极简单行顶栏：52dp 高度，粗体标题 + 可选计数胶囊 + 右侧最多 2–3 个 48dp 图标动作。 */
 @Composable
 fun BiliWaveTopBar(
     title: String,
@@ -138,7 +161,7 @@ fun BiliWaveTopBar(
             if (countText != null) {
                 Surface(
                     shape = RoundedCornerShape(BiliWaveRadius.Full),
-                    color = palette.surfaceSubtle,
+                    color = palette.surfaceRecessed,
                 ) {
                     Text(
                         text = countText,
@@ -197,9 +220,11 @@ fun BiliWaveMultiSelectTopBar(
 }
 
 /**
- * 2. 统一分段控制器（发现子分页「推荐 | 收藏夹 | 搜索」与设置主题「跟随系统 | 浅色 | 深色」100% 同源）。
+ * 2. 统一分段控制器（BiliWave 3.0 §2.4）。
  *
- * 40dp 胶囊滑槽（`surfaceSubtle`，3dp 内边距）+ 抬升滑块（暗色 `surfaceElevated` / 浅色 `surfaceBase` + 轻投影）。
+ * - 彻底摒弃内部 `Surface(onClick)`，杜绝 48dp 隐形撑胖与上下 12dp 悬空畸变；
+ * - 外层透明容器保证 `44dp` 无障碍触控热区，内部可见滑槽严格锁定 `38dp`（常规）或 `34dp`（紧凑）；
+ * - 四周均等 `3dp` 内边距 + `fillMaxHeight()` 连续滑动指示块（`surfaceActiveThumb` + `SpatialSnappy` 弹簧）。
  */
 @Composable
 fun BiliWaveSegmentedControl(
@@ -207,61 +232,96 @@ fun BiliWaveSegmentedControl(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    enabled: Boolean = true,
 ) {
+    if (options.isEmpty()) return
     val palette = BiliWaveTheme.colors
-    Surface(
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberBiliWaveHaptics()
+    val safeSelected = selectedIndex.coerceIn(0, options.lastIndex)
+    val trackHeight = if (compact) 34.dp else 38.dp
+    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
+
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 40.dp),
-        shape = RoundedCornerShape(BiliWaveRadius.Full),
-        color = palette.surfaceSubtle,
-        border = BorderStroke(0.75.dp, palette.borderSubtle),
+            .heightIn(min = BiliWaveSpacing.MinTouchTarget),
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(trackHeight)
+                .clip(pillShape)
+                .background(palette.surfaceRecessed)
+                .border(0.75.dp, palette.borderSubtle, pillShape)
                 .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            options.forEachIndexed { index, label ->
-                val isSelected = index == selectedIndex
-                val thumbColor = when {
-                    !isSelected -> Color.Transparent
-                    palette.isDark -> Color.White.copy(alpha = 0.14f).compositeOver(palette.surfaceElevated)
-                    else -> palette.surfaceBase
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val slotWidth = maxWidth / options.size.toFloat()
+                val thumbOffset by animateDpAsState(
+                    targetValue = slotWidth * safeSelected,
+                    animationSpec = BiliWaveMotion.spatialSnappySpec(reducedMotion),
+                    label = "segmentedThumbOffset",
+                )
+                val thumbShadow = if (!palette.isDark) 1.5.dp else 0.dp
+                val thumbBorderColor = if (palette.isDark) {
+                    palette.borderHairline
+                } else {
+                    palette.borderHairline
                 }
-                val thumbShadow = if (isSelected && !palette.isDark) 1.5.dp else 0.dp
-                val thumbBorder = when {
-                    !isSelected -> null
-                    palette.isDark -> BorderStroke(1.dp, palette.textPrimary.copy(alpha = 0.28f))
-                    else -> BorderStroke(0.75.dp, palette.borderHairline)
-                }
-                Surface(
+
+                // Sliding active thumb strictly fills the inner track height with uniform 3dp inset.
+                Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 34.dp),
-                    shape = RoundedCornerShape(BiliWaveRadius.Full),
-                    color = thumbColor,
-                    border = thumbBorder,
-                    shadowElevation = thumbShadow,
-                    onClick = { if (!isSelected) onSelect(index) },
+                        .offset { IntOffset(thumbOffset.roundToPx(), 0) }
+                        .width(slotWidth)
+                        .fillMaxHeight()
+                        .shadow(elevation = thumbShadow, shape = pillShape, clip = false)
+                        .clip(pillShape)
+                        .background(palette.surfaceActiveThumb)
+                        .border(0.75.dp, thumbBorderColor, pillShape),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 7.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (isSelected) palette.textPrimary else palette.textSecondary,
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    options.forEachIndexed { index, label ->
+                        val isSelected = index == safeSelected
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(pillShape)
+                                .clickable(
+                                    enabled = enabled,
+                                    role = Role.Tab,
+                                    onClick = {
+                                        if (!isSelected) {
+                                            haptics.microTick()
+                                            onSelect(index)
+                                        }
+                                    },
+                                )
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                style = if (compact) {
+                                    MaterialTheme.typography.labelMedium
+                                } else {
+                                    MaterialTheme.typography.labelLarge
+                                },
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (isSelected) palette.textPrimary else palette.textSecondary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -270,8 +330,9 @@ fun BiliWaveSegmentedControl(
 }
 
 /**
- * 3. 筛选胶囊：选中 `brandSoftContainer` + `onBrandSoft`（或主强调 `brandPrimaryFill` + `onBrandPrimaryFill`），
- * 未选 `surfaceSubtle` + `textSecondary`。
+ * 3. 筛选胶囊（热区与视觉解耦）：
+ * 外层透明 `Box(heightIn(min = 44.dp))` 承接无障碍热区，内部可见胶囊收紧为 `32dp` 高，
+ * 全面告别裸 `Surface(onClick)` 撑胖导致的折行与视觉臃肿。
  */
 @Composable
 fun BiliWaveFilterChip(
@@ -282,32 +343,46 @@ fun BiliWaveFilterChip(
     leadingIcon: ImageVector? = null,
     usePrimaryFill: Boolean = false,
     horizontalPadding: Dp = 12.dp,
+    enabled: Boolean = true,
 ) {
     val palette = BiliWaveTheme.colors
+    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
     val containerColor = when {
         selected && usePrimaryFill -> palette.brandPrimaryFill
         selected -> palette.brandSoftContainer
-        else -> palette.surfaceSubtle
+        else -> palette.surfaceRecessed
     }
     val contentColor = when {
         selected && usePrimaryFill -> palette.onBrandPrimaryFill
         selected -> palette.onBrandSoft
         else -> palette.textSecondary
     }
-    val border = if (selected && !usePrimaryFill) {
-        BorderStroke(0.75.dp, palette.brandPrimary.copy(alpha = 0.25f))
+    val borderColor = if (selected && !usePrimaryFill) {
+        palette.brandPrimary.copy(alpha = 0.25f)
     } else {
         null
     }
-    Surface(
-        modifier = modifier.defaultMinSize(minHeight = 44.dp),
-        shape = RoundedCornerShape(BiliWaveRadius.Full),
-        color = containerColor,
-        border = border,
-        onClick = onClick,
+
+    Box(
+        modifier = modifier
+            .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+            .clip(pillShape)
+            .clickable(enabled = enabled, role = Role.Tab, onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = horizontalPadding, vertical = 8.dp),
+            modifier = Modifier
+                .height(32.dp)
+                .clip(pillShape)
+                .background(containerColor.copy(alpha = if (enabled) containerColor.alpha else 0.45f))
+                .then(
+                    if (borderColor != null) {
+                        Modifier.border(0.75.dp, borderColor, pillShape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = horizontalPadding),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -315,7 +390,7 @@ fun BiliWaveFilterChip(
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = contentColor,
+                    tint = contentColor.copy(alpha = if (enabled) 1f else 0.45f),
                     modifier = Modifier.size(14.dp),
                 )
             }
@@ -323,7 +398,7 @@ fun BiliWaveFilterChip(
                 text = text,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = contentColor,
+                color = contentColor.copy(alpha = if (enabled) 1f else 0.45f),
                 maxLines = 1,
             )
         }
@@ -347,7 +422,214 @@ fun BiliWavePillChip(
 )
 
 /**
- * 4. 统一填充搜索栏（46dp 高，`Radius.Md`，`surfaceSubtle` 底，聚焦时 `1.5dp brandPrimary` 描边）。
+ * 3b. 三层语义按钮家族（终结默认青蓝 `FilledTonalButton` 蓝粉精分）：
+ * - [BiliWavePrimaryButton]：品牌实心主按钮（`brandPrimaryFill` + `onBrandPrimaryFill`，每首屏最多 1 处）
+ * - [BiliWaveSecondaryButton]：中性次按钮（`surfaceRecessed` + `textPrimary` + `0.75dp hairline`）
+ * - [BiliWaveDestructiveButton]：危险按钮（实心 `errorFill #DC2626` + `#FFFFFF` >= 4.83:1，或轻文字 `accentError`）
+ */
+@Composable
+fun BiliWavePrimaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    leadingIcon: ImageVector? = null,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+) {
+    val palette = BiliWaveTheme.colors
+    BiliWaveSemanticPillButton(
+        text = text,
+        onClick = onClick,
+        containerColor = palette.brandPrimaryFill,
+        contentColor = palette.onBrandPrimaryFill,
+        borderColor = null,
+        modifier = modifier,
+        enabled = enabled,
+        leadingIcon = leadingIcon,
+        contentPadding = contentPadding,
+    )
+}
+
+@Composable
+fun BiliWaveSecondaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    leadingIcon: ImageVector? = null,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+) {
+    val palette = BiliWaveTheme.colors
+    BiliWaveSemanticPillButton(
+        text = text,
+        onClick = onClick,
+        containerColor = palette.surfaceRecessed,
+        contentColor = palette.textPrimary,
+        borderColor = palette.borderHairline,
+        modifier = modifier,
+        enabled = enabled,
+        leadingIcon = leadingIcon,
+        contentPadding = contentPadding,
+    )
+}
+
+@Composable
+fun BiliWaveDestructiveButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    filled: Boolean = true,
+    leadingIcon: ImageVector? = null,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+) {
+    val palette = BiliWaveTheme.colors
+    BiliWaveSemanticPillButton(
+        text = text,
+        onClick = onClick,
+        containerColor = if (filled) palette.errorFill else Color.Transparent,
+        contentColor = if (filled) palette.onErrorFill else palette.accentError,
+        borderColor = if (filled) null else palette.accentError.copy(alpha = 0.35f),
+        modifier = modifier,
+        enabled = enabled,
+        leadingIcon = leadingIcon,
+        contentPadding = contentPadding,
+    )
+}
+
+@Composable
+private fun BiliWaveSemanticPillButton(
+    text: String,
+    onClick: () -> Unit,
+    containerColor: Color,
+    contentColor: Color,
+    borderColor: Color?,
+    modifier: Modifier,
+    enabled: Boolean,
+    leadingIcon: ImageVector?,
+    contentPadding: PaddingValues,
+) {
+    val reducedMotion = LocalReducedMotion.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = BiliWaveMotion.pressTargetScale(pressed && enabled, reducedMotion),
+        animationSpec = BiliWaveMotion.pressMicroSpec(pressed, reducedMotion),
+        label = "semanticBtnScale",
+    )
+    val shape = RoundedCornerShape(BiliWaveRadius.Full)
+    val alphaFactor = if (enabled) 1f else 0.42f
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+            .clip(shape)
+            .background(containerColor.copy(alpha = containerColor.alpha * alphaFactor))
+            .then(
+                if (borderColor != null) {
+                    Modifier.border(0.75.dp, borderColor.copy(alpha = borderColor.alpha * alphaFactor), shape)
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(),
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(contentPadding),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = contentColor.copy(alpha = alphaFactor),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = contentColor.copy(alpha = alphaFactor),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * 圆形播放/暂停主钮（严格 1:1 正圆 + 播放三角形光学右移 + 轻按压缩放 + Tier 2 触觉）。
+ */
+@Composable
+fun BiliWavePlayCircleButton(
+    isPlaying: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    size: Dp = 64.dp,
+    iconSize: Dp = 32.dp,
+    enabled: Boolean = true,
+    contentDescription: String = if (isPlaying) "暂停" else "播放",
+) {
+    val palette = BiliWaveTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberBiliWaveHaptics()
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = BiliWaveMotion.pressTargetScale(pressed && enabled, reducedMotion),
+        animationSpec = BiliWaveMotion.pressMicroSpec(pressed, reducedMotion),
+        label = "playCircleScale",
+    )
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .requiredSize(size)
+            .aspectRatio(1f)
+            .clip(CircleShape)
+            .background(palette.brandPrimaryFill.copy(alpha = if (enabled) 1f else 0.45f))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(bounded = true),
+                enabled = enabled,
+                role = Role.Button,
+                onClick = {
+                    haptics.crispClick()
+                    onClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+            contentDescription = contentDescription,
+            tint = palette.onBrandPrimaryFill,
+            modifier = Modifier
+                .size(iconSize)
+                .offset(x = if (isPlaying) 0.dp else BiliWavePlayIconOpticalOffsetX),
+        )
+    }
+}
+
+/**
+ * 4. 统一填充搜索栏（46dp 高，`Radius.Md`，`surfaceRecessed` 底，聚焦时 `1.5dp brandPrimary` 描边）。
+ * 内部「搜索」胶囊采用热区/视觉解耦，不再因 `Surface(onClick)` 将搜索框撑胖。
  */
 @Composable
 fun BiliWaveSearchBar(
@@ -381,7 +663,7 @@ fun BiliWaveSearchBar(
             .fillMaxWidth()
             .heightIn(min = 46.dp),
         shape = shape,
-        color = palette.surfaceSubtle,
+        color = palette.surfaceRecessed,
         border = borderStroke,
     ) {
         Row(
@@ -440,20 +722,33 @@ fun BiliWaveSearchBar(
                     )
                 }
                 if (showSearchActionButton && onSearch != null) {
-                    Surface(
-                        shape = RoundedCornerShape(BiliWaveRadius.Full),
-                        color = palette.brandPrimaryFill,
-                        onClick = submit,
-                        enabled = searchEnabled,
-                        modifier = Modifier.padding(end = 4.dp),
+                    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+                            .clip(pillShape)
+                            .clickable(enabled = searchEnabled, role = Role.Button, onClick = submit),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "搜索",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.onBrandPrimaryFill,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clip(pillShape)
+                                .background(
+                                    palette.brandPrimaryFill.copy(alpha = if (searchEnabled) 1f else 0.45f),
+                                )
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "搜索",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.onBrandPrimaryFill,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -461,7 +756,7 @@ fun BiliWaveSearchBar(
     }
 }
 
-/** 柔粉播放胶囊：`brandSoftContainer` + `onBrandSoft`（严格满足 WCAG AA 对比度）。 */
+/** 柔粉播放胶囊：`brandSoftContainer` + `onBrandSoft`（热区 44dp / 可见胶囊 32dp 解耦）。 */
 @Composable
 fun BiliWavePlayPillButton(
     onClick: () -> Unit,
@@ -470,16 +765,21 @@ fun BiliWavePlayPillButton(
     enabled: Boolean = true,
 ) {
     val palette = BiliWaveTheme.colors
+    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
     val contentColor = palette.onBrandSoft.copy(alpha = if (enabled) 1f else 0.45f)
-    Surface(
-        modifier = modifier.defaultMinSize(minHeight = 44.dp),
-        shape = RoundedCornerShape(BiliWaveRadius.Full),
-        color = palette.brandSoftContainer,
-        onClick = onClick,
-        enabled = enabled,
+    Box(
+        modifier = modifier
+            .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+            .clip(pillShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            modifier = Modifier
+                .height(32.dp)
+                .clip(pillShape)
+                .background(palette.brandSoftContainer.copy(alpha = if (enabled) 1f else 0.55f))
+                .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
@@ -511,7 +811,7 @@ fun BiliWaveCircleIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     tint: Color = BiliWaveTheme.colors.textSecondary,
-    containerColor: Color = BiliWaveTheme.colors.surfaceSubtle,
+    containerColor: Color = BiliWaveTheme.colors.surfaceRecessed,
     enabled: Boolean = true,
     sizeDp: Int = 36,
 ) {
@@ -520,22 +820,22 @@ fun BiliWaveCircleIconButton(
         modifier = modifier
             .size(touchSize)
             .clip(CircleShape)
-            .clickable(enabled = enabled, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
-            modifier = Modifier.size(sizeDp.dp),
-            shape = CircleShape,
-            color = containerColor.copy(alpha = if (enabled) containerColor.alpha else 0.45f),
+        Box(
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(CircleShape)
+                .background(containerColor.copy(alpha = if (enabled) containerColor.alpha else 0.45f)),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = contentDescription,
-                    tint = tint.copy(alpha = if (enabled) tint.alpha else 0.4f),
-                    modifier = Modifier.size((sizeDp * 0.52f).dp),
-                )
-            }
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint.copy(alpha = if (enabled) tint.alpha else 0.4f),
+                modifier = Modifier.size((sizeDp * 0.52f).dp),
+            )
         }
     }
 }
@@ -554,7 +854,7 @@ fun SoftCardContainer(
     content: @Composable () -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberBiliWaveHaptics()
     val shape = RoundedCornerShape(cornerRadius)
     val fill = if (highlighted) palette.surfaceElevated else palette.surfaceBase
     val borderColor = if (highlighted) {
@@ -569,7 +869,7 @@ fun SoftCardContainer(
                 onClick = { onClick?.invoke() },
                 onLongClick = onLongClick?.let { longClick ->
                     {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        haptics.heavyConfirm()
                         longClick()
                     }
                 },
@@ -583,46 +883,91 @@ fun SoftCardContainer(
         color = fill,
         contentColor = palette.textPrimary,
         border = BorderStroke(0.75.dp, borderColor),
-        shadowElevation = palette.cardElevation,
+        shadowElevation = if (highlighted) palette.elevatedCardShadow else palette.cardElevation,
         content = content,
     )
 }
 
-/** 动态在播音律指示柱（叠加于正在播放的封面图上）。 */
+/**
+ * 动态在播音律指示柱（叠加于正在播放的封面图上）。
+ * 当 [isPlaying] 为 `false` 或系统开启减少动画（[LocalReducedMotion]）时显示静态三柱，零动画空转。
+ */
 @Composable
 fun PlayingEqualizerOverlay(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = BiliWaveRadius.Sm,
+    isPlaying: Boolean = true,
 ) {
-    val transition = rememberInfiniteTransition(label = "eq")
-    val bar1 = transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(420, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq1",
+    val palette = BiliWaveTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val shouldAnimate = BiliWaveMotion.shouldRunInfiniteAnimation(
+        reducedMotion = reducedMotion,
+        active = isPlaying,
     )
-    val bar2 = transition.animateFloat(
-        initialValue = 0.9f,
-        targetValue = 0.3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(540, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq2",
-    )
-    val bar3 = transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0.95f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(380, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq3",
-    )
-    Canvas(modifier.clip(RoundedCornerShape(cornerRadius)).background(Color(0x8A0B0C10))) {
+
+    if (shouldAnimate) {
+        val transition = rememberInfiniteTransition(label = "eq")
+        val bar1 = transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(BiliWaveMotion.EQ_BAR1_DURATION_MS, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq1",
+        )
+        val bar2 = transition.animateFloat(
+            initialValue = 0.9f,
+            targetValue = 0.3f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(BiliWaveMotion.EQ_BAR2_DURATION_MS, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq2",
+        )
+        val bar3 = transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.95f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(BiliWaveMotion.EQ_BAR3_DURATION_MS, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq3",
+        )
+        EqualizerBarsCanvas(
+            modifier = modifier,
+            cornerRadius = cornerRadius,
+            scrimColor = palette.scrimMedium,
+            bar1Provider = { bar1.value },
+            bar2Provider = { bar2.value },
+            bar3Provider = { bar3.value },
+        )
+    } else {
+        EqualizerBarsCanvas(
+            modifier = modifier,
+            cornerRadius = cornerRadius,
+            scrimColor = palette.scrimMedium,
+            bar1Provider = { 0.42f },
+            bar2Provider = { 0.80f },
+            bar3Provider = { 0.56f },
+        )
+    }
+}
+
+@Composable
+private fun EqualizerBarsCanvas(
+    modifier: Modifier,
+    cornerRadius: Dp,
+    scrimColor: Color,
+    bar1Provider: () -> Float,
+    bar2Provider: () -> Float,
+    bar3Provider: () -> Float,
+) {
+    Canvas(
+        modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(scrimColor),
+    ) {
         val width = 3.dp.toPx()
         val step = width + 2.5.dp.toPx()
         val fullHeight = 14.dp.toPx()
@@ -636,9 +981,9 @@ fun PlayingEqualizerOverlay(
                 cornerRadius = CornerRadius(width / 2f),
             )
         }
-        bar(center.x - step, bar1.value)
-        bar(center.x, bar2.value)
-        bar(center.x + step, bar3.value)
+        bar(center.x - step, bar1Provider())
+        bar(center.x, bar2Provider())
+        bar(center.x + step, bar3Provider())
     }
 }
 
@@ -655,7 +1000,7 @@ internal fun CompactTrackTitle(
     Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = title.removeSuffix(suffix).trimEnd(),
-            textAlign = if (suffix.isEmpty()) TextAlign.Start else TextAlign.End,
+            textAlign = TextAlign.Start,
             style = style,
             fontWeight = fontWeight,
             color = color,
@@ -702,9 +1047,10 @@ fun BiliWaveTrackRow(
     onLongClick: (() -> Unit)? = null,
     onMoreClick: (() -> Unit)? = null,
     trailingContent: (@Composable RowScope.() -> Unit)? = null,
+    isAudioPlaying: Boolean = true,
 ) {
     val palette = BiliWaveTheme.colors
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberBiliWaveHaptics()
     val highlight = isPlayingCurrent || (selectionMode && selected)
     val thumbSize = if (compact) 40 else 48
     val thumbCorner = if (compact) BiliWaveRadius.Xs else BiliWaveRadius.Sm
@@ -722,7 +1068,7 @@ fun BiliWaveTrackRow(
                 } else {
                     onLongClick?.let { longPress ->
                         {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            haptics.heavyConfirm()
                             longPress()
                         }
                     }
@@ -760,6 +1106,7 @@ fun BiliWaveTrackRow(
                 if (isPlayingCurrent) {
                     PlayingEqualizerOverlay(
                         cornerRadius = thumbCorner,
+                        isPlaying = isAudioPlaying,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -847,7 +1194,13 @@ fun BiliWaveTrackRow(
     }
 }
 
-/** 16:10 封面图通用容器（发现页精选横滑卡与发现列表行共用）。 */
+/**
+ * 16:10 封面图通用容器（发现页精选横滑卡与发现列表行共用）。
+ *
+ * - 统一采用低饱和中性占位渐变（`surfaceRecessed -> surfaceElevated`）；
+ * - 移除 `imageLoaded` 状态切换，避免图片就绪时触发二次 Composition 重组；
+ * - 支持 [topCornersOnly] 实现卡片顶部封面同心圆角、底边平齐过渡。
+ */
 @Composable
 fun MediaCoverBox(
     coverUrl: String?,
@@ -858,49 +1211,52 @@ fun MediaCoverBox(
     isPlaying: Boolean = false,
     showCornerPlayBadge: Boolean = false,
     enableCrossfade: Boolean = false,
+    topCornersOnly: Boolean = false,
+    multiPartLabel: String? = null,
 ) {
     val context = LocalContext.current
     val palette = BiliWaveTheme.colors
     val normalizedUrl = remember(coverUrl) { BiliImageHeaders.normalizeImageUrl(coverUrl) }
     val sizePx = with(LocalDensity.current) {
-        if (showCornerPlayBadge) 210.dp.roundToPx() else 76.dp.roundToPx()
+        if (showCornerPlayBadge || topCornersOnly) 210.dp.roundToPx() else 76.dp.roundToPx()
     }
-    var imageLoaded by remember(normalizedUrl) { mutableStateOf(false) }
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = if (topCornersOnly) {
+        RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius)
+    } else {
+        RoundedCornerShape(cornerRadius)
+    }
 
     Box(
         modifier = modifier
             .clip(shape)
             .background(
                 Brush.linearGradient(
-                    listOf(palette.brandSoftContainer, palette.surfaceElevated, palette.infoSoftContainer),
+                    listOf(palette.surfaceRecessed, palette.surfaceElevated),
                 ),
             )
-            .border(0.5.dp, palette.borderHairline, shape),
+            .then(
+                if (topCornersOnly) Modifier else Modifier.border(0.5.dp, palette.borderHairline, shape),
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        if (!imageLoaded) {
-            Icon(
-                imageVector = Icons.Rounded.MusicNote,
-                contentDescription = null,
-                tint = palette.textMuted.copy(alpha = 0.65f),
-                modifier = Modifier.size(22.dp),
-            )
-        }
+        Icon(
+            imageVector = Icons.Rounded.MusicNote,
+            contentDescription = null,
+            tint = palette.textMuted.copy(alpha = 0.55f),
+            modifier = Modifier.size(22.dp),
+        )
         if (normalizedUrl != null) {
             val request = remember(context, normalizedUrl, sizePx, enableCrossfade) {
                 ImageRequest.Builder(context)
                     .data(normalizedUrl)
                     .size(sizePx, (sizePx * 0.625f).toInt().coerceAtLeast(1))
-                    .crossfade(if (enableCrossfade) 220 else 0)
+                    .crossfade(if (enableCrossfade) 180 else 0)
                     .build()
             }
             AsyncImage(
                 model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
-                onSuccess = { imageLoaded = true },
-                onError = { imageLoaded = false },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -912,56 +1268,83 @@ fun MediaCoverBox(
                     .align(Alignment.BottomCenter)
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color.Transparent, Color(0xBA0B0C10)),
+                            listOf(Color.Transparent, palette.scrimStrong),
                         ),
                     ),
             )
-            Surface(
-                shape = CircleShape,
-                color = palette.brandPrimaryFill,
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(8.dp)
-                    .size(30.dp),
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(palette.brandPrimaryFill),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        tint = palette.onBrandPrimaryFill,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = palette.onBrandPrimaryFill,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .offset(x = 1.dp),
+                )
             }
         }
         if (isPlaying) {
             PlayingEqualizerOverlay(
-                cornerRadius = cornerRadius,
+                cornerRadius = if (topCornersOnly) 0.dp else cornerRadius,
+                isPlaying = true,
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        if (!durationLabel.isNullOrBlank()) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = Color(0xCC0B0C10),
+        if (!durationLabel.isNullOrBlank() || !multiPartLabel.isNullOrBlank()) {
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(if (showCornerPlayBadge) 8.dp else 4.dp),
+                    .padding(if (showCornerPlayBadge || topCornersOnly) 8.dp else 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = durationLabel,
-                    style = BiliWaveTextStyles.numericLabelSmall,
-                    color = Color.White,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                )
+                if (!multiPartLabel.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(BiliWaveRadius.Xxs))
+                            .background(palette.scrimStrong)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = multiPartLabel,
+                            style = BiliWaveTextStyles.numericLabelSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (!durationLabel.isNullOrBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(BiliWaveRadius.Xxs))
+                            .background(palette.scrimStrong)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = durationLabel,
+                            style = BiliWaveTextStyles.numericLabelSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 /**
- * 6a. 发现页精选横滑卡（210dp 宽，16:10 封面 + 底部暗角渐变 + 时长胶囊 + 悬浮播放键）。
+ * 6a. 发现页精选横滑卡（BiliWave 3.0 §2.4 & D-03）：
+ * - 16:10 纯净封面仅做顶角同心圆角（`topCornersOnly = true`），彻底消除四角遮挡与横滑误触；
+ * - 仅保留右下时长与可选多 P 角标，将 `+`/`✓` 按钮下移至文字副标题行右侧，长按开抽屉。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -978,9 +1361,10 @@ fun BiliWaveFeaturedMediaCard(
     modifier: Modifier = Modifier,
     isImporting: Boolean = false,
     onMore: (() -> Unit)? = null,
+    multiPartLabel: String? = null,
 ) {
     val palette = BiliWaveTheme.colors
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberBiliWaveHaptics()
     val shape = RoundedCornerShape(BiliWaveRadius.Md)
     Surface(
         modifier = modifier
@@ -989,7 +1373,7 @@ fun BiliWaveFeaturedMediaCard(
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    haptics.heavyConfirm()
                     onLongClick()
                 },
             ),
@@ -1002,55 +1386,24 @@ fun BiliWaveFeaturedMediaCard(
         shadowElevation = palette.cardElevation,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Box {
-                MediaCoverBox(
-                    coverUrl = coverUrl,
-                    cornerRadius = BiliWaveRadius.Md,
-                    contentDescription = title,
-                    durationLabel = durationLabel,
-                    isPlaying = isPlaying,
-                    showCornerPlayBadge = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1.6f),
-                )
-                if (onMore != null) {
-                    IconButton(onClick = onMore, modifier = Modifier.align(Alignment.TopStart).size(48.dp)) {
-                        Icon(
-                            Icons.Rounded.MoreVert,
-                            contentDescription = "更多操作",
-                            tint = Color.White,
-                            modifier = Modifier.size(32.dp).background(Color.Black.copy(alpha = 0.58f), CircleShape)
-                                .padding(5.dp),
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = { if (!inLibrary && !isImporting) onAdd() },
-                    modifier = Modifier.align(Alignment.TopEnd).size(48.dp),
-                ) {
-                    Box(
-                        modifier = Modifier.size(32.dp).background(Color.Black.copy(alpha = 0.58f), CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (isImporting) {
-                            CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-                        } else {
-                            Icon(
-                                imageVector = if (inLibrary) Icons.Rounded.Check else Icons.Rounded.Add,
-                                contentDescription = if (inLibrary) "已在曲库" else "加入曲库",
-                                tint = if (inLibrary) palette.accentSuccess else Color.White,
-                                modifier = Modifier.size(21.dp),
-                            )
-                        }
-                    }
-                }
-            }
+            MediaCoverBox(
+                coverUrl = coverUrl,
+                cornerRadius = BiliWaveRadius.Md,
+                contentDescription = title,
+                durationLabel = durationLabel,
+                multiPartLabel = multiPartLabel,
+                isPlaying = isPlaying,
+                showCornerPlayBadge = false,
+                topCornersOnly = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.6f),
+            )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                    .padding(start = 10.dp, end = 4.dp, top = 9.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
                     text = title,
@@ -1060,14 +1413,53 @@ fun BiliWaveFeaturedMediaCard(
                     maxLines = 2,
                     minLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(end = 6.dp),
                 )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isPlaying) palette.onBrandSoft.copy(alpha = 0.85f) else palette.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isPlaying) palette.onBrandSoft.copy(alpha = 0.85f) else palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(BiliWaveSpacing.MinTouchTarget)
+                            .clip(CircleShape)
+                            .clickable(
+                                enabled = !isImporting,
+                                role = Role.Button,
+                                onClick = {
+                                    if (!inLibrary) {
+                                        onAdd()
+                                    } else {
+                                        onMore?.invoke() ?: onAdd()
+                                    }
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isImporting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = palette.brandPrimary,
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (inLibrary) Icons.Rounded.Check else Icons.Rounded.Add,
+                                contentDescription = if (inLibrary) "已在曲库" else "加入曲库",
+                                tint = if (inLibrary) palette.accentSuccess else palette.brandPrimary,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1097,7 +1489,7 @@ fun BiliWaveMediaRow(
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberBiliWaveHaptics()
     val shape = RoundedCornerShape(BiliWaveRadius.Sm)
     val highlight = isPlaying || (selectionMode && selected)
 
@@ -1119,7 +1511,7 @@ fun BiliWaveMediaRow(
                 } else {
                     onLongClick?.let { longPress ->
                         {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            haptics.heavyConfirm()
                             longPress()
                         }
                     }
@@ -1213,7 +1605,7 @@ fun BiliWaveMediaRow(
                         Icon(
                             imageVector = if (inLibrary) Icons.Rounded.Check else Icons.Rounded.Add,
                             contentDescription = if (inLibrary) "已在曲库" else "加入曲库",
-                            tint = if (inLibrary) palette.accentSuccess else palette.accentInfo,
+                            tint = if (inLibrary) palette.accentSuccess else palette.brandPrimary,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -1234,7 +1626,7 @@ fun BiliWaveMediaRow(
     }
 }
 
-/** 7. 统一底部抽屉容器：`surfaceBase` + `24dp` 顶角 + 居中 `36×4dp` 拖拽条。 */
+/** 7. 统一底部抽屉容器：`surfaceBase` + `24dp` 顶角 + 居中 `36×4dp` 拖拽条 + 统一 `scrimMedium`。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BiliWaveModalSheet(
@@ -1249,6 +1641,7 @@ fun BiliWaveModalSheet(
         shape = RoundedCornerShape(topStart = BiliWaveRadius.Lg, topEnd = BiliWaveRadius.Lg),
         containerColor = palette.surfaceBase,
         contentColor = palette.textPrimary,
+        scrimColor = palette.scrimMedium,
         dragHandle = {
             Box(
                 modifier = Modifier
@@ -1291,15 +1684,20 @@ fun BiliWaveDialog(
     )
 }
 
-/** 9. 呼吸态 Shimmer 骨架屏（发现页：横滑卡 + 5 条 76×48dp 占位行）。 */
+/**
+ * 9. 呼吸态 Shimmer 骨架屏（发现页：横滑卡 + 5 条 76×48dp 占位行）。
+ * Shimmer 动画完全下沉至 Draw Phase（`drawBehind` 读取 `State<Float>`），0 Composition 重组，
+ * 且在 [LocalReducedMotion] 开启时静止零 GPU 唤醒。
+ */
 @Composable
 fun DiscoverSkeletonList(
     showFeaturedRail: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
-    val shimmerAlpha = rememberShimmerAlpha()
-    val boneColor = palette.surfaceSubtle.copy(alpha = shimmerAlpha)
+    val reducedMotion = LocalReducedMotion.current
+    val shimmerAlphaState = rememberShimmerAlphaState(reducedMotion)
+    val baseBoneColor = palette.surfaceRecessed
 
     Column(
         modifier = modifier
@@ -1324,7 +1722,7 @@ fun DiscoverSkeletonList(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(1.6f)
-                                .background(boneColor),
+                                .shimmerBone(baseBoneColor, shimmerAlphaState, 0.dp),
                         )
                         Column(
                             modifier = Modifier.padding(10.dp),
@@ -1334,15 +1732,13 @@ fun DiscoverSkeletonList(
                                 modifier = Modifier
                                     .fillMaxWidth(0.88f)
                                     .height(14.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(boneColor),
+                                    .shimmerBone(baseBoneColor, shimmerAlphaState, BiliWaveRadius.Xxs),
                             )
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth(0.55f)
                                     .height(12.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(boneColor),
+                                    .shimmerBone(baseBoneColor, shimmerAlphaState, BiliWaveRadius.Xxs),
                             )
                         }
                     }
@@ -1359,8 +1755,7 @@ fun DiscoverSkeletonList(
                 Box(
                     modifier = Modifier
                         .size(width = 76.dp, height = 48.dp)
-                        .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-                        .background(boneColor),
+                        .shimmerBone(baseBoneColor, shimmerAlphaState, BiliWaveRadius.Sm),
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(
@@ -1371,15 +1766,13 @@ fun DiscoverSkeletonList(
                         modifier = Modifier
                             .fillMaxWidth(0.82f)
                             .height(14.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(boneColor),
+                            .shimmerBone(baseBoneColor, shimmerAlphaState, BiliWaveRadius.Xxs),
                     )
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.48f)
                             .height(11.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(boneColor),
+                            .shimmerBone(baseBoneColor, shimmerAlphaState, BiliWaveRadius.Xxs),
                     )
                 }
             }
@@ -1387,12 +1780,13 @@ fun DiscoverSkeletonList(
     }
 }
 
-/** 曲库骨架屏占位行。 */
+/** 曲库骨架屏占位行（Draw Phase 零重组）。 */
 @Composable
 fun LibrarySkeletonList(modifier: Modifier = Modifier) {
     val palette = BiliWaveTheme.colors
-    val shimmerAlpha = rememberShimmerAlpha()
-    val boneColor = palette.surfaceSubtle.copy(alpha = shimmerAlpha)
+    val reducedMotion = LocalReducedMotion.current
+    val shimmerAlphaState = rememberShimmerAlphaState(reducedMotion)
+    val baseBoneColor = palette.surfaceRecessed
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -1409,8 +1803,7 @@ fun LibrarySkeletonList(modifier: Modifier = Modifier) {
                 Box(
                     modifier = Modifier
                         .size(48.dp)
-                        .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-                        .background(boneColor),
+                        .shimmerBone(baseBoneColor, shimmerAlphaState, BiliWaveRadius.Sm),
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(
@@ -1421,15 +1814,13 @@ fun LibrarySkeletonList(modifier: Modifier = Modifier) {
                         modifier = Modifier
                             .fillMaxWidth(0.75f)
                             .height(14.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(boneColor),
+                            .shimmerBone(baseBoneColor, shimmerAlphaState, BiliWaveRadius.Xxs),
                     )
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.45f)
                             .height(11.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(boneColor),
+                            .shimmerBone(baseBoneColor, shimmerAlphaState, BiliWaveRadius.Xxs),
                     )
                 }
             }
@@ -1438,18 +1829,32 @@ fun LibrarySkeletonList(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun rememberShimmerAlpha(): Float {
+private fun rememberShimmerAlphaState(reducedMotion: Boolean): State<Float> {
+    if (!BiliWaveMotion.shouldRunInfiniteAnimation(reducedMotion = reducedMotion, active = true)) {
+        return remember { mutableFloatStateOf(0.62f) }
+    }
     val transition = rememberInfiniteTransition(label = "shimmer")
-    val alpha by transition.animateFloat(
+    return transition.animateFloat(
         initialValue = 0.42f,
         targetValue = 0.88f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = BiliWaveMotion.SHIMMER_DURATION_MS, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse,
         ),
         label = "shimmerAlpha",
     )
-    return alpha
+}
+
+private fun Modifier.shimmerBone(
+    baseColor: Color,
+    alphaState: State<Float>,
+    cornerRadius: Dp,
+): Modifier = drawBehind {
+    val r = cornerRadius.toPx()
+    drawRoundRect(
+        color = baseColor.copy(alpha = alphaState.value),
+        cornerRadius = CornerRadius(r, r),
+    )
 }
 
 /** 抽屉 4 宫格高频动作砖。 */
@@ -1462,33 +1867,31 @@ fun DrawerQuickActionTile(
     onClick: () -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
-    Surface(
-        modifier = modifier.heightIn(min = 56.dp),
-        shape = RoundedCornerShape(BiliWaveRadius.Sm),
-        color = palette.surfaceSubtle,
-        onClick = onClick,
+    val shape = RoundedCornerShape(BiliWaveRadius.Sm)
+    Column(
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .clip(shape)
+            .background(palette.surfaceRecessed)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 10.dp, horizontal = 4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(20.dp),
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1534,7 +1937,7 @@ fun DrawerMetaBadge(text: String, tint: Color) {
         palette.accentInfo -> palette.infoSoftContainer to palette.onInfoSoft
         palette.accentViolet -> palette.violetSoftContainer to palette.onVioletSoft
         palette.accentSuccess -> palette.successSoftContainer to palette.onSuccessSoft
-        else -> palette.surfaceSubtle to tint
+        else -> palette.surfaceRecessed to tint
     }
     Surface(
         shape = RoundedCornerShape(BiliWaveRadius.Full),
@@ -1549,7 +1952,7 @@ fun DrawerMetaBadge(text: String, tint: Color) {
     }
 }
 
-/** 统一空态 / 错误态：圆底柔色图标 + 主副文案 + 可选主/次操作按钮。 */
+/** 统一空态 / 错误态：圆底柔色图标 + 主副文案 + 3.0 语义主/次按钮（告别默认蓝底按钮）。 */
 @Composable
 fun BiliWaveEmptyState(
     icon: ImageVector,
@@ -1572,7 +1975,7 @@ fun BiliWaveEmptyState(
     ) {
         Surface(
             shape = CircleShape,
-            color = palette.surfaceSubtle,
+            color = palette.surfaceRecessed,
             border = BorderStroke(0.75.dp, palette.borderHairline),
             modifier = Modifier.size(64.dp),
         ) {
@@ -1611,38 +2014,20 @@ fun BiliWaveEmptyState(
             ) {
                 primaryActionLabel?.let { label ->
                     onPrimaryAction?.let { action ->
-                        FilledTonalButton(
+                        BiliWavePrimaryButton(
+                            text = label,
                             onClick = action,
-                            modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
-                        ) {
-                            if (primaryActionIcon != null) {
-                                Icon(
-                                    imageVector = primaryActionIcon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                            }
-                            Text(label)
-                        }
+                            leadingIcon = primaryActionIcon,
+                        )
                     }
                 }
                 secondaryActionLabel?.let { label ->
                     onSecondaryAction?.let { action ->
-                        OutlinedButton(
+                        BiliWaveSecondaryButton(
+                            text = label,
                             onClick = action,
-                            modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
-                        ) {
-                            if (secondaryActionIcon != null) {
-                                Icon(
-                                    imageVector = secondaryActionIcon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                            }
-                            Text(label)
-                        }
+                            leadingIcon = secondaryActionIcon,
+                        )
                     }
                 }
             }
@@ -1651,6 +2036,7 @@ fun BiliWaveEmptyState(
 }
 
 /** 底部浮动多选栏的单个动作。 */
+@Immutable
 data class BiliWaveBatchAction(
     val label: String,
     val icon: ImageVector,

@@ -1,5 +1,6 @@
 package com.biliwave.android.ui
 
+import com.biliwave.android.core.CollectionProgress
 import com.biliwave.android.core.LibraryFilterTab
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.TrackItem
@@ -7,6 +8,11 @@ import com.biliwave.android.playback.CollectionProgressStore
 import com.biliwave.android.playback.InMemoryProgressBackend
 import com.biliwave.android.playback.QueueSource
 import com.biliwave.android.playback.QueueSourceType
+import com.biliwave.android.ui.screens.buildSingleTrackSubtitle
+import com.biliwave.android.ui.screens.computeCleanNamePreviews
+import com.biliwave.android.ui.screens.detectClipboardBiliUrl
+import com.biliwave.android.ui.screens.resolveCollectionLocateIndex
+import com.biliwave.android.ui.screens.shouldShowClipboardBanner
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -264,5 +270,105 @@ class LibraryCollectionsWiringTest {
         assertEquals(MainTab.LIBRARY, leftToLibrary.selectedTab)
         assertFalse(leftToLibrary.favSelectionMode)
         assertTrue(leftToLibrary.favSelectedKeys.isEmpty())
+    }
+
+    @Test
+    fun detectClipboardBiliUrl_andBannerVisibility_respectsDismissalAndMultiSelect() {
+        val extracted = detectClipboardBiliUrl("【推荐】看看这个 https://b23.tv/ab_12-CD 非常好听")
+        assertEquals("https://b23.tv/ab_12-CD", extracted)
+
+        val bvidFallback = detectClipboardBiliUrl("快听 BV1xx411c7mD 这首")
+        assertEquals("https://www.bilibili.com/video/BV1xx411c7mD", bvidFallback)
+
+        assertNull(detectClipboardBiliUrl("普通剪贴板文本，没有视频链接"))
+
+        assertTrue(
+            shouldShowClipboardBanner(
+                detectedUrl = extracted,
+                dismissedUrl = null,
+                multiSelectMode = false,
+            ),
+        )
+        assertFalse(
+            shouldShowClipboardBanner(
+                detectedUrl = extracted,
+                dismissedUrl = extracted,
+                multiSelectMode = false,
+            ),
+        )
+        assertFalse(
+            shouldShowClipboardBanner(
+                detectedUrl = extracted,
+                dismissedUrl = null,
+                multiSelectMode = true,
+            ),
+        )
+    }
+
+    @Test
+    fun buildSingleTrackSubtitle_placesResumePositionBeforeLongArtist() {
+        val track = TrackItem(
+            id = "tr_long",
+            title = "深夜电台",
+            artist = "非常非常长的播客电台创作者名字测试截断",
+            duration = 3600L,
+            quality = "Hi-Res",
+        )
+        val progress = CollectionProgress(
+            collectionKey = "track:tr_long",
+            lastTrackId = "tr_long",
+            lastPage = 1,
+            lastPositionMs = 83_000L,
+            lastDurationMs = 3_600_000L,
+            completed = false,
+        )
+        val withResume = buildSingleTrackSubtitle(track, progress)
+        assertTrue(withResume.startsWith("续播 01:23 · "))
+        assertTrue(withResume.contains("Hi-Res"))
+
+        val completedSub = buildSingleTrackSubtitle(track, progress.copy(completed = true))
+        assertFalse(completedSub.startsWith("续播 "))
+        assertTrue(completedSub.startsWith(track.artist))
+    }
+
+    @Test
+    fun resolveCollectionLocateIndex_prefersCurrentTrackThenResumedTrackOnDemand() {
+        val p1 = TrackItem(id = "tr_p1", bvid = "BV1col0000001", page = 1, title = "第1集")
+        val p2 = TrackItem(id = "tr_p2", bvid = "BV1col0000001", page = 2, title = "第2集")
+        val p3 = TrackItem(id = "tr_p3", bvid = "BV1col0000001", page = 3, title = "第3集")
+        val parts = listOf(p1, p2, p3)
+        val progress = CollectionProgress(
+            collectionKey = "bvid:BV1col0000001",
+            lastTrackId = "tr_p2",
+            lastPage = 2,
+            lastPositionMs = 45_000L,
+            lastDurationMs = 300_000L,
+            completed = false,
+        )
+
+        assertEquals(2, resolveCollectionLocateIndex(parts, currentTrackId = "tr_p3", progress = progress))
+        assertEquals(1, resolveCollectionLocateIndex(parts, currentTrackId = "tr_other", progress = progress))
+        assertEquals(-1, resolveCollectionLocateIndex(parts, currentTrackId = "tr_other", progress = null))
+        assertEquals(-1, resolveCollectionLocateIndex(emptyList(), currentTrackId = "tr_p1", progress = progress))
+    }
+
+    @Test
+    fun computeCleanNamePreviews_detectsDirtyTitlesAndSkipsCleanTracks() {
+        val dirty = TrackItem(
+            id = "tr_dirty",
+            title = "【Hi-Res无损】《夜曲》- 周杰伦 [官方MV]",
+            artist = "搬运UP主",
+        )
+        val clean = TrackItem(
+            id = "tr_clean",
+            title = "晴天",
+            artist = "周杰伦",
+        )
+
+        val previews = computeCleanNamePreviews(listOf(dirty, clean))
+        assertEquals(1, previews.size)
+        assertEquals("tr_dirty", previews.first().trackId)
+        assertEquals("夜曲", previews.first().newTitle)
+        assertEquals("周杰伦", previews.first().newArtist)
     }
 }

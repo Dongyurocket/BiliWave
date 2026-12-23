@@ -73,6 +73,7 @@ class CollectionProgressStore(
     private val backend: ProgressKeyValueBackend,
     private val maxEntries: Int = MAX_ENTRIES,
     private val throttleIntervalMs: Long = DEFAULT_THROTTLE_MS,
+    deferInitialLoad: Boolean = false,
 ) {
 
     constructor(context: Context) : this(SharedPreferencesProgressBackend(context))
@@ -86,11 +87,30 @@ class CollectionProgressStore(
     private val lock = Any()
     private val lastPersistedMeta = HashMap<String, PersistedThrottleStamp>()
 
-    private val _progressMap = MutableStateFlow(loadPersisted())
+    @Volatile
+    private var loaded: Boolean = !deferInitialLoad
+
+    private val _progressMap = MutableStateFlow(if (deferInitialLoad) emptyMap() else loadPersisted())
     val progressMap: StateFlow<Map<String, CollectionProgress>> = _progressMap.asStateFlow()
 
+    /**
+     * Loads the persisted JSON once, from a background dispatcher, when constructed with
+     * [deferInitialLoad] so Android cold start never blocks the main thread (`F-03`).
+     */
+    fun ensureLoaded() {
+        if (loaded) return
+        synchronized(lock) {
+            if (loaded) return
+            _progressMap.value = loadPersisted()
+            loaded = true
+        }
+    }
+
     /** Returns the persisted [CollectionProgress] for [collectionKey], or `null` if none exists. */
-    fun getProgress(collectionKey: String): CollectionProgress? = _progressMap.value[collectionKey]
+    fun getProgress(collectionKey: String): CollectionProgress? {
+        ensureLoaded()
+        return _progressMap.value[collectionKey]
+    }
 
     /** Returns `true` if a standalone track's duration qualifies for long-audio resume tracking (`>= 10` min). */
     fun shouldTrackLongAudioProgress(durationSec: Long): Boolean =
@@ -119,6 +139,7 @@ class CollectionProgressStore(
         force: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
         orderedTracks: List<TrackItem>? = null,
+        advanceOnNearEnd: Boolean = true,
     ) {
         val cleanKey = collectionKey.trim()
         if (cleanKey.isEmpty() || track.id.isBlank()) return
@@ -134,7 +155,7 @@ class CollectionProgressStore(
             positionMs.coerceAtLeast(0L)
         }
 
-        if (orderedTracks != null && isNearTrackEnd(clampedPositionMs, effectiveDurationMs)) {
+        if (advanceOnNearEnd && orderedTracks != null && isNearTrackEnd(clampedPositionMs, effectiveDurationMs)) {
             advanceOnTrackCompleted(
                 collectionKey = cleanKey,
                 completedTrack = track,
@@ -223,6 +244,7 @@ class CollectionProgressStore(
      * `completed`, or when `lastTrackId` no longer exists in `collection.tracks`.
      */
     fun resolveResumeTarget(collection: LibraryCollectionItem): Pair<Int, Long> {
+        ensureLoaded()
         if (collection.tracks.isEmpty()) return 0 to 0L
         val progress = _progressMap.value[collection.key] ?: return 0 to 0L
         if (progress.completed) return 0 to 0L

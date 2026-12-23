@@ -53,6 +53,11 @@ val allowUnsignedRelease = providers
   .orNull
   ?.equals("true", ignoreCase = true) == true
 
+val enableComposeReports = providers
+  .gradleProperty("biliwaveComposeReports")
+  .orNull
+  ?.equals("true", ignoreCase = true) == true
+
 android {
   namespace = "com.biliwave.android"
   compileSdk = 35
@@ -61,8 +66,8 @@ android {
     applicationId = "com.biliwave.android"
     minSdk = 26
     targetSdk = 35
-    versionCode = 11
-    versionName = "2.7.0"
+    versionCode = 12
+    versionName = "3.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -128,6 +133,14 @@ android {
 kotlin {
   compilerOptions {
     jvmTarget.set(JvmTarget.JVM_17)
+  }
+}
+
+composeCompiler {
+  stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_stability.conf"))
+  if (enableComposeReports) {
+    reportsDestination.set(layout.buildDirectory.dir("compose_compiler"))
+    metricsDestination.set(layout.buildDirectory.dir("compose_compiler"))
   }
 }
 

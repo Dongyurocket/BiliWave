@@ -218,11 +218,22 @@ class PlaybackEngineTest {
             runCurrent()
             counts.clear()
             player.discontinuity(34_000)
-            if (index == 2) controller.skipNext()
+            if (index == 2) {
+                // L-08: removing the current tail in ORDER_ONCE stops cleanly instead of
+                // wrapping backwards and replaying the previous track.
+                controller.skipNext()
+                controller.removeFromQueue(index)
+                assertFalse(controller.state.value.isPlaying)
+                assertEquals(PlaybackController.ORDER_ONCE_FINISHED_NOTICE, controller.state.value.statusNotice)
+                assertEquals(second.id, controller.state.value.currentTrack?.id)
+                assertTrue(counts.isEmpty())
+                continue
+            }
             controller.removeFromQueue(index)
+            runCurrent()
             val expected = if (index == 1) third else second
-            val next = index.coerceAtMost(1)
-            assertTrue(player.commands.contains("seek:$next:0"))
+            // L-02: the queue converges via one atomic setMediaItems + prepare + play.
+            assertTrue(player.commands.contains("prepare"))
             assertEquals(listOf("prepare", "play"), player.commands.takeLast(2))
             assertEquals(expected.id, player.current?.mediaId)
             player.listener.onMediaItemTransition(player.current, Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)

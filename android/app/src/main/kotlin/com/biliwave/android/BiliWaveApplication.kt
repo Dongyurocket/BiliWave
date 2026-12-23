@@ -6,10 +6,13 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.biliwave.android.core.BiliWaveCoreGateway
+import com.biliwave.android.core.LibrarySnapshot
 import com.biliwave.android.core.LocalDemoCoreGateway
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.UniffiCoreGateway
 import com.biliwave.android.playback.BiliImageHeaders
+import com.biliwave.android.playback.CollectionProgressStore
+import com.biliwave.android.playback.SharedPreferencesProgressBackend
 import com.biliwave.android.playback.MediaCacheManager
 import com.biliwave.android.playback.PlaybackController
 import com.biliwave.android.security.AndroidKeystoreCredentialStore
@@ -32,7 +35,14 @@ import kotlinx.coroutines.withContext
  */
 sealed interface CoreInitState {
     data object Loading : CoreInitState
-    data class Ready(val backendName: String) : CoreInitState
+    /**
+     * [initialSnapshot] is the single cold-start `library.json` load (`F-03`): the ViewModel
+     * consumes it directly instead of issuing a second `loadLibrary()`.
+     */
+    data class Ready(
+        val backendName: String,
+        val initialSnapshot: LibrarySnapshot? = null,
+    ) : CoreInitState
     data class Error(val message: String) : CoreInitState
 }
 
@@ -61,6 +71,14 @@ class BiliWaveApplication : Application(), ImageLoaderFactory {
 
     val mediaCacheManager: MediaCacheManager by lazy {
         MediaCacheManager(this)
+    }
+
+    /** Process-scoped collection resume progress shared by the ViewModel and cold-wake service. */
+    val collectionProgressStore: CollectionProgressStore by lazy {
+        CollectionProgressStore(
+            backend = SharedPreferencesProgressBackend(this),
+            deferInitialLoad = true,
+        )
     }
 
     private val localFallbackGateway by lazy {
@@ -92,14 +110,15 @@ class BiliWaveApplication : Application(), ImageLoaderFactory {
 
     /**
      * Global Coil [ImageLoader] with Bilibili anti-hotlink Referer/User-Agent headers,
-     * 25% RAM cache, and 128 MB disk cache (A-06).
+     * RGB_565 decode savings, 20% RAM cache, and 128 MB disk cache (A-06 / Batch V6).
      */
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .okHttpClient { BiliImageHeaders.createBiliOkHttpClient() }
+            .allowRgb565(true)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.25)
+                    .maxSizePercent(COIL_MEMORY_CACHE_PERCENT)
                     .build()
             }
             .diskCache {
@@ -146,9 +165,16 @@ class BiliWaveApplication : Application(), ImageLoaderFactory {
                         autoCache = snapshot.settings.autoCache,
                         maxCacheMB = snapshot.settings.maxCacheMB,
                     )
-                    playbackController.setPlayMode(PlayMode.fromWire(snapshot.settings.playMode))
-                    playbackController.syncLibraryTracks(snapshot.tracks)
-                    CoreInitState.Ready(backendName = gateway.backendName)
+                    // L-06: Media3/queue objects are main-thread confined: never mutate them from
+                    // the IO dispatcher that loaded the library.
+                    withContext(Dispatchers.Main.immediate) {
+                        playbackController.setPlayMode(PlayMode.fromWire(snapshot.settings.playMode))
+                        playbackController.syncLibraryTracks(snapshot.tracks)
+                    }
+                    CoreInitState.Ready(
+                        backendName = gateway.backendName,
+                        initialSnapshot = snapshot,
+                    )
                 }.getOrElse { err ->
                     CoreInitState.Error(err.message ?: "核心引擎初始化失败")
                 }
@@ -167,5 +193,9 @@ class BiliWaveApplication : Application(), ImageLoaderFactory {
         runBlocking(Dispatchers.IO) {
             ensureCoreReady()
         }
+    }
+
+    internal companion object {
+        const val COIL_MEMORY_CACHE_PERCENT = 0.20
     }
 }

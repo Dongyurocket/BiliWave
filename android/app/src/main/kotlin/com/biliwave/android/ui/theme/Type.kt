@@ -2,30 +2,41 @@ package com.biliwave.android.ui.theme
 
 import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * 11-slot calibrated typographic scale (`BiliWave Tactile Depth` 3.2 / `AU-19`).
+ * BiliWave 3.0 9+3 calibrated typographic scale (§2.3).
+ *
+ * Eliminates 0.5sp step collisions while keeping tabular figures (`tnum`),
+ * uniform-baseline lyric styles (zero relayout when scaling via graphicsLayer),
+ * and monospace body text for legal/backup blocks.
  */
 val BiliWaveTypography = Typography(
+    headlineLarge = TextStyle(
+        fontWeight = FontWeight.Bold,
+        fontSize = 28.sp,
+        lineHeight = 34.sp,
+        letterSpacing = (-0.6).sp,
+    ),
     headlineMedium = TextStyle(
         fontWeight = FontWeight.Bold,
-        fontSize = 26.sp,
-        lineHeight = 32.sp,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
         letterSpacing = (-0.4).sp,
     ),
     titleLarge = TextStyle(
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 20.sp,
-        lineHeight = 26.sp,
-        letterSpacing = (-0.2).sp,
+        fontWeight = FontWeight.Bold,
+        fontSize = 21.sp,
+        lineHeight = 27.sp,
+        letterSpacing = (-0.3).sp,
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,
-        fontSize = 15.5.sp,
-        lineHeight = 21.sp,
-        letterSpacing = 0.sp,
+        fontSize = 16.sp,
+        lineHeight = 22.sp,
+        letterSpacing = (-0.1).sp,
     ),
     titleSmall = TextStyle(
         fontWeight = FontWeight.Medium,
@@ -47,9 +58,9 @@ val BiliWaveTypography = Typography(
     ),
     bodySmall = TextStyle(
         fontWeight = FontWeight.Normal,
-        fontSize = 12.5.sp,
+        fontSize = 12.sp,
         lineHeight = 17.sp,
-        letterSpacing = 0.sp,
+        letterSpacing = 0.1.sp,
     ),
     labelLarge = TextStyle(
         fontWeight = FontWeight.SemiBold,
@@ -61,7 +72,7 @@ val BiliWaveTypography = Typography(
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
         lineHeight = 16.sp,
-        letterSpacing = 0.1.sp,
+        letterSpacing = 0.15.sp,
     ),
     labelSmall = TextStyle(
         fontWeight = FontWeight.Medium,
@@ -72,10 +83,26 @@ val BiliWaveTypography = Typography(
 )
 
 /**
- * Tabular-figure utility styles (`tnum`) preventing jitter in playback clocks,
- * durations, countdowns, episode badges, and play counts (`AU-19`).
+ * BiliWave 3.0 extended utility styles (+3 custom roles):
+ * - Lyric stage styles (identical 22sp/31sp baseline for zero-relayout GPU scaling)
+ * - Tabular-figure numeric labels (`tnum`) preventing jitter in clocks/counts
+ * - Monospace body for licenses and advanced diagnostics
  */
 object BiliWaveTextStyles {
+    val lyricActive = TextStyle(
+        fontWeight = FontWeight.Bold,
+        fontSize = 22.sp,
+        lineHeight = 31.sp,
+        letterSpacing = (-0.2).sp,
+    )
+
+    val lyricInactive = TextStyle(
+        fontWeight = FontWeight.Medium,
+        fontSize = 22.sp,
+        lineHeight = 31.sp,
+        letterSpacing = 0.sp,
+    )
+
     val numericLabel = TextStyle(
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
@@ -86,9 +113,17 @@ object BiliWaveTextStyles {
 
     val numericLabelSmall = TextStyle(
         fontWeight = FontWeight.SemiBold,
-        fontSize = 11.sp,
+        fontSize = 10.5.sp,
         lineHeight = 14.sp,
         letterSpacing = 0.1.sp,
         fontFeatureSettings = "tnum",
+    )
+
+    val monoBody = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 0.sp,
     )
 }

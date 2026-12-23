@@ -16,8 +16,14 @@ import com.biliwave.android.core.toPreviewTrackItem
 import com.biliwave.android.security.AndroidKeystoreCredentialStore
 import com.biliwave.android.security.InMemoryAesGcmCipherBackend
 import com.biliwave.android.security.InMemoryEncryptedStorage
+import com.biliwave.android.ui.screens.DiscoverBackAction
+import com.biliwave.android.ui.screens.FeaturedRailAxisDecision
+import com.biliwave.android.ui.screens.FeaturedRailAxisLock
+import com.biliwave.android.ui.screens.extractMultiPartBadge
+import com.biliwave.android.ui.screens.filterLibraryTracksForDiscoverSearch
 import com.biliwave.android.ui.screens.formatDiscoverSubtitle
 import com.biliwave.android.ui.screens.isDiscoverItemPlaying
+import com.biliwave.android.ui.screens.resolveDiscoverBackAction
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -348,5 +354,133 @@ class DiscoverBatchI2Test {
         assertTrue(lyrics.lines.isNotEmpty())
         assertTrue(libraryFile.readBytes().contentEquals(before))
         assertTrue(gateway.loadLibrary().tracks.isEmpty())
+    }
+
+    @Test
+    fun featuredRailAxisLockRespondsAtNativeSlopAndYieldsVerticalDiagonalPulls() {
+        val slop = 8f
+        assertEquals(
+            "Pure horizontal drag locks immediately at 1.0x touchSlop without 1.8x sluggishness",
+            FeaturedRailAxisDecision.LOCK_HORIZONTAL,
+            FeaturedRailAxisLock.decide(dx = 9f, dy = 0f, touchSlop = slop),
+        )
+        assertEquals(
+            FeaturedRailAxisDecision.LOCK_HORIZONTAL,
+            FeaturedRailAxisLock.decide(dx = -9f, dy = 2f, touchSlop = slop),
+        )
+        assertEquals(
+            "Mildly diagonal horizontal pull still locks horizontal",
+            FeaturedRailAxisDecision.LOCK_HORIZONTAL,
+            FeaturedRailAxisLock.decide(dx = 12f, dy = 10f, touchSlop = slop),
+        )
+        assertEquals(
+            "Predominantly vertical diagonal pull yields to outer LazyColumn / PullToRefreshBox",
+            FeaturedRailAxisDecision.YIELD_VERTICAL,
+            FeaturedRailAxisLock.decide(dx = 12f, dy = 15f, touchSlop = slop),
+        )
+        assertEquals(
+            FeaturedRailAxisDecision.YIELD_VERTICAL,
+            FeaturedRailAxisLock.decide(dx = 0f, dy = 9f, touchSlop = slop),
+        )
+        assertEquals(
+            "Sub-slop jitter stays undecided",
+            FeaturedRailAxisDecision.UNDECIDED,
+            FeaturedRailAxisLock.decide(dx = 4f, dy = 4f, touchSlop = slop),
+        )
+    }
+
+    @Test
+    fun discoverBackActionFollowsLayeredHierarchy() {
+        assertEquals(
+            DiscoverBackAction.NONE,
+            resolveDiscoverBackAction(
+                selectedTab = MainTab.LIBRARY,
+                discoverSubTab = DiscoverSubTab.SEARCH,
+                favSelectionMode = true,
+                searchQuery = "晴天",
+            ),
+        )
+        assertEquals(
+            DiscoverBackAction.EXIT_FAV_SELECTION,
+            resolveDiscoverBackAction(
+                selectedTab = MainTab.DISCOVER,
+                discoverSubTab = DiscoverSubTab.FAVORITES,
+                favSelectionMode = true,
+                searchQuery = "",
+            ),
+        )
+        assertEquals(
+            DiscoverBackAction.CLEAR_SEARCH_QUERY,
+            resolveDiscoverBackAction(
+                selectedTab = MainTab.DISCOVER,
+                discoverSubTab = DiscoverSubTab.SEARCH,
+                favSelectionMode = false,
+                searchQuery = "晴天",
+            ),
+        )
+        assertEquals(
+            DiscoverBackAction.EXIT_SEARCH_TO_BROWSE,
+            resolveDiscoverBackAction(
+                selectedTab = MainTab.DISCOVER,
+                discoverSubTab = DiscoverSubTab.SEARCH,
+                favSelectionMode = false,
+                searchQuery = "",
+            ),
+        )
+        assertEquals(
+            DiscoverBackAction.RETURN_TO_RECOMMEND,
+            resolveDiscoverBackAction(
+                selectedTab = MainTab.DISCOVER,
+                discoverSubTab = DiscoverSubTab.FAVORITES,
+                favSelectionMode = false,
+                searchQuery = "",
+            ),
+        )
+        assertEquals(
+            DiscoverBackAction.NONE,
+            resolveDiscoverBackAction(
+                selectedTab = MainTab.DISCOVER,
+                discoverSubTab = DiscoverSubTab.RECOMMEND,
+                favSelectionMode = false,
+                searchQuery = "",
+            ),
+        )
+    }
+
+    @Test
+    fun filterLibraryTracksForDiscoverSearchMatchesMetadataAndExcludesPreviews() {
+        val tracks = listOf(
+            TrackItem(id = "tr_1", bvid = "BV1AAA", title = "晴天 Live", artist = "周杰伦", album = "叶惠美"),
+            TrackItem(id = "tr_2", bvid = "BV1BBB", title = "夜航星", artist = "不才", album = "我的三体"),
+            TrackItem(id = "preview_BV1CCC_1", bvid = "BV1CCC", title = "晴天 试听", artist = "UP"),
+            TrackItem(id = "tr_3", bvid = "BV1QING", title = "钢琴曲", artist = "晴天钢琴社", album = "纯音乐"),
+        )
+
+        assertTrue(filterLibraryTracksForDiscoverSearch(tracks, "   ").isEmpty())
+        assertEquals(
+            listOf("tr_1", "tr_3"),
+            filterLibraryTracksForDiscoverSearch(tracks, "晴天").map { it.id },
+        )
+        assertEquals(
+            listOf("tr_2"),
+            filterLibraryTracksForDiscoverSearch(tracks, "三体").map { it.id },
+        )
+        assertEquals(
+            listOf("tr_3"),
+            filterLibraryTracksForDiscoverSearch(tracks, "bv1qing").map { it.id },
+        )
+    }
+
+    @Test
+    fun extractMultiPartBadgeDetectsMultiPartCountsAndIgnoresSinglePart() {
+        fun itemWithTag(tag: String) = DiscoverItem(bvid = "BV1MP", title = "合集", artist = "UP", tag = tag)
+
+        assertEquals("12P", extractMultiPartBadge(itemWithTag("12P")))
+        assertEquals("3P", extractMultiPartBadge(itemWithTag("精选 · 3p")))
+        assertEquals("8P", extractMultiPartBadge(itemWithTag("共 8 集")))
+        assertEquals("多P", extractMultiPartBadge(itemWithTag("多P合集")))
+        assertNull(extractMultiPartBadge(itemWithTag("1P")))
+        assertNull(extractMultiPartBadge(itemWithTag("Hi-Res")))
+        assertNull(extractMultiPartBadge(itemWithTag("")))
     }
 }

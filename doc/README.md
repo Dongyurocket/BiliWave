@@ -7,7 +7,7 @@
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
 - [GLOSSARY.md](../GLOSSARY.md) — Windows 与 Android 双端共享领域术语表（含三列表与 4 态播放模式定义）
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.6.1` → `[Unreleased]`）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.0.0` → `[Unreleased]`）
 
 ## 架构决策（ADR）与交付记录
 
@@ -26,6 +26,8 @@
 - （当前无进行中专题规划）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
+
+- [2026-12-23-android-v3-ux-aesthetics-fluidity-master-plan.md](plan/2026-12-23-android-v3-ux-aesthetics-fluidity-master-plan.md) — BiliWave Android 3.0 全面体验重塑总架构与实施计划（`D-01–D-06` 全选 A，Batch V1–V6 全量实施、235 项 JVM 单测全绿、模拟器多级界面前后对照与 `bench_android_jank.ps1` 压测验收通过，随 `v3.0.0` 发布）
 
 - [2026-12-23-desktop-favorites-and-android-full-audit-plan.md](plan/2026-12-23-desktop-favorites-and-android-full-audit-plan.md) — BiliWave 全端体验升级、Android 18 项压测 + 38 项逻辑与交互深度审计、自动化测试体系与桌面端「B 站收藏夹」总计划方案（Batch M1–M6 全量合入、自动化门禁与模拟器前后复测验收全部通过）
 

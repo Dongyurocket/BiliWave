@@ -23,7 +23,8 @@ import com.biliwave.android.ui.theme.BiliWaveTheme
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: BiliWaveViewModel by viewModels()
+    private val viewModelDelegate = viewModels<BiliWaveViewModel>()
+    private val viewModel: BiliWaveViewModel by viewModelDelegate
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
@@ -74,6 +75,13 @@ class MainActivity : ComponentActivity() {
             ) {
                 BiliWaveApp(viewModel = viewModel)
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (viewModelDelegate.isInitialized()) {
+            viewModel.onForegroundResumed()
         }
     }
 

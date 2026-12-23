@@ -439,7 +439,10 @@ internal class DiscoverLibraryLookup(tracks: List<TrackItem>) {
 
     init {
         for (track in tracks) {
-            if (track.source != "bilibili" || track.isPreview || track.bvid.isBlank()) continue
+            // L-06: chapter slices (`isChapter == true`) are derived edits of one source video and
+            // must never satisfy a discover card lookup, otherwise importing the original video
+            // would be blocked by an unrelated chapter track sharing the same bvid.
+            if (track.source != "bilibili" || track.isPreview || track.isChapter == true || track.bvid.isBlank()) continue
             byVideo.putIfAbsent(track.bvid, track)
             byPart.putIfAbsent("${track.bvid}_${track.cid}", track)
         }
@@ -460,9 +463,28 @@ fun List<TrackItem>.findLibraryTrackFor(item: DiscoverItem): TrackItem? {
     return firstOrNull { track ->
         track.source == "bilibili" &&
             !track.isPreview &&
+            track.isChapter != true &&
             track.bvid == item.bvid &&
             (item.cid == 0L || track.cid == item.cid)
     }
+}
+
+/**
+ * Explicit queue-mode provenance replacing the ambiguous boolean `isModeOverride` (`L-08`).
+ *
+ * - [None]: the queue follows `settings.playMode`.
+ * - [PlaylistDefault]: a playlist-level `defaultPlayMode` temporarily overrides the global mode.
+ * - [CollectionGuard]: a collection is guarded against `shuffle` without mutating global settings.
+ */
+sealed interface QueueModeOverride {
+    val isActive: Boolean
+        get() = this !is None
+
+    data object None : QueueModeOverride
+
+    data class PlaylistDefault(val playlistId: String) : QueueModeOverride
+
+    data class CollectionGuard(val collectionKey: String) : QueueModeOverride
 }
 
 /** Discover recommendation channel modes matching `biliwave-core::bilibili::fetch_recommend`. */

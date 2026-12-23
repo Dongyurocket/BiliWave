@@ -1,23 +1,41 @@
 package com.biliwave.android.ui.components
 
-import androidx.activity.compose.BackHandler
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.os.Build
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.AnchoredDraggableState
+import androidx.compose.foundation.gestures.DraggableAnchors
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.anchoredDraggable
+import androidx.compose.foundation.gestures.animateTo
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +50,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -51,15 +70,16 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.automirrored.rounded.TrendingFlat
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bedtime
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -71,28 +91,25 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -108,19 +125,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.isTraversalGroup
@@ -132,8 +162,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -153,14 +187,20 @@ import com.biliwave.android.playback.SleepTimerOption
 import com.biliwave.android.playback.SleepTimerState
 import com.biliwave.android.ui.BiliWaveViewModel
 import com.biliwave.android.ui.isValidTrimRange
+import com.biliwave.android.ui.theme.ArtworkAmbientExtractor
+import com.biliwave.android.ui.theme.BiliWaveMotion
 import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveSpacing
 import com.biliwave.android.ui.theme.BiliWaveTextStyles
 import com.biliwave.android.ui.theme.BiliWaveTheme
+import com.biliwave.android.ui.theme.LocalReducedMotion
+import com.biliwave.android.ui.theme.rememberBiliWaveHaptics
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sign
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -169,6 +209,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
+private fun lerpFloat(start: Float, stop: Float, fraction: Float): Float =
+    start + (stop - start) * fraction
+
 fun playModeIcon(mode: PlayMode): ImageVector = when (mode) {
     PlayMode.LIST_LOOP -> Icons.Rounded.Repeat
     PlayMode.SHUFFLE -> Icons.Rounded.Shuffle
@@ -176,20 +219,455 @@ fun playModeIcon(mode: PlayMode): ImageVector = when (mode) {
     PlayMode.ORDER_ONCE -> Icons.AutoMirrored.Rounded.TrendingFlat
 }
 
+/**
+ * Three-tier vertical scrubbing precision speed levels (`BiliWave 3.0` §4.2).
+ */
+enum class ScrubSpeedTier(
+    val multiplier: Float,
+    val labelZh: String,
+) {
+    FULL(1.0f, "原速拖动"),
+    HALF(0.5f, "0.5x 慢速微调"),
+    FINE(0.25f, "0.25x 精细微调"),
+}
+
+/**
+ * Pure JVM-testable scrubbing tier & incremental seek calculation policy.
+ */
+object ScrubbingPolicy {
+    const val HALF_SPEED_THRESHOLD_DP: Float = 48f
+    const val FINE_SPEED_THRESHOLD_DP: Float = 104f
+
+    fun resolveTier(verticalOffsetDp: Float): ScrubSpeedTier {
+        val absDy = abs(verticalOffsetDp)
+        return when {
+            absDy > FINE_SPEED_THRESHOLD_DP -> ScrubSpeedTier.FINE
+            absDy > HALF_SPEED_THRESHOLD_DP -> ScrubSpeedTier.HALF
+            else -> ScrubSpeedTier.FULL
+        }
+    }
+
+    fun applyIncrementalDelta(
+        currentMs: Long,
+        deltaFraction: Float,
+        minMs: Long,
+        maxMs: Long,
+        tier: ScrubSpeedTier,
+    ): Long {
+        val safeMin = minMs.coerceAtLeast(0L)
+        val safeMax = maxMs.coerceAtLeast(safeMin + 1L)
+        val span = (safeMax - safeMin).toDouble()
+        val deltaMs = (deltaFraction.toDouble() * span * tier.multiplier.toDouble()).roundToLong()
+        return (currentMs + deltaMs).coerceIn(safeMin, safeMax)
+    }
+}
+
+/**
+ * Pure JVM-testable GPU depth style for the borderless centered lyric stage (`BiliWave 3.0` §4.2).
+ */
+@Immutable
+data class LyricDepthStyle(
+    val scale: Float,
+    val alpha: Float,
+    val blurDp: Float,
+)
+
+object LyricVisualPolicy {
+    fun styleForDistance(
+        distance: Int,
+        isManualScrolling: Boolean,
+        reducedMotion: Boolean,
+    ): LyricDepthStyle {
+        val d = abs(distance)
+        if (isManualScrolling) {
+            return LyricDepthStyle(
+                scale = if (d == 0 || reducedMotion) 1.0f else 0.94f,
+                alpha = if (d == 0) 1.0f else 0.72f,
+                blurDp = 0f,
+            )
+        }
+        val scale = if (reducedMotion) {
+            1.0f
+        } else {
+            when (d) {
+                0 -> 1.0f
+                1 -> 0.92f
+                2 -> 0.88f
+                else -> 0.86f
+            }
+        }
+        val alpha = when (d) {
+            0 -> 1.0f
+            1 -> 0.52f
+            2 -> 0.34f
+            else -> 0.22f
+        }
+        val blurDp = if (reducedMotion) {
+            0f
+        } else {
+            when (d) {
+                0 -> 0f
+                1 -> 0.5f
+                2 -> 1.1f
+                else -> 1.8f
+            }
+        }
+        return LyricDepthStyle(scale = scale, alpha = alpha, blurDp = blurDp)
+    }
+}
+
+/**
+ * Explicit lyric stage display states distinguishing loading, synced, plain text, instrumental,
+ * empty, and load error (`BiliWave 3.0` §4.2).
+ */
+enum class LyricStageState {
+    LOADING,
+    SYNCED,
+    PLAIN_TEXT,
+    INSTRUMENTAL,
+    EMPTY,
+    ERROR,
+}
+
+internal fun resolveLyricStageState(
+    lyrics: List<LyricLineItem>,
+    lyricSource: String,
+    isLoadingWindow: Boolean,
+    isError: Boolean = false,
+): LyricStageState {
+    val src = lyricSource.trim().lowercase(Locale.US)
+    if (isError || src == "error") return LyricStageState.ERROR
+    if (lyrics.isEmpty()) {
+        return when {
+            src == "loading" -> LyricStageState.LOADING
+            src.isEmpty() && isLoadingWindow -> LyricStageState.LOADING
+            else -> LyricStageState.EMPTY
+        }
+    }
+    val instrumentalMarker = lyrics.size <= 2 && lyrics.any { line ->
+        val text = line.text.trim()
+        text.contains("纯音乐") ||
+            text.contains("请欣赏") ||
+            text.contains("无歌词") ||
+            text.equals("instrumental", ignoreCase = true)
+    }
+    if (instrumentalMarker) return LyricStageState.INSTRUMENTAL
+    val allZeroTime = lyrics.size > 1 && lyrics.all { it.timeSec <= 0.0 }
+    if (allZeroTime) return LyricStageState.PLAIN_TEXT
+    return LyricStageState.SYNCED
+}
+
+internal fun formatLyricSourceLabel(lyricSource: String, hasTranslation: Boolean): String? {
+    val normalized = lyricSource.trim().lowercase(Locale.US)
+    val base = when {
+        normalized.isEmpty() || normalized == "none" || normalized == "loading" || normalized == "error" -> return null
+        normalized.contains("netease") -> "网易云"
+        normalized.contains("lrclib") -> "LRCLIB"
+        normalized.contains("subtitle") || normalized.contains("bilibili") || normalized.contains("bili") -> "B站字幕"
+        normalized.contains("custom") -> "自定义"
+        normalized.contains("cache") -> "已缓存"
+        else -> lyricSource.trim()
+    }
+    return if (hasTranslation) "$base · 双语" else base
+}
+
+/**
+ * Anchors for continuous full-player expansion driven by [PlayerOverlayHost].
+ */
+enum class PlayerSheetAnchor {
+    COLLAPSED,
+    EXPANDED,
+}
+
+/**
+ * Pure JVM-testable continuous expansion parallax and opacity curves (`BiliWave 3.0` §4.1).
+ */
+object PlayerOverlayPolicy {
+    fun expansionFraction(offsetPx: Float, collapsedOffsetPx: Float): Float {
+        if (collapsedOffsetPx <= 0f || offsetPx.isNaN()) return 0f
+        return (1f - (offsetPx / collapsedOffsetPx)).coerceIn(0f, 1f)
+    }
+
+    fun backgroundScale(expansion: Float, reducedMotion: Boolean): Float =
+        if (reducedMotion) 1f else lerpFloat(1f, 0.95f, expansion.coerceIn(0f, 1f))
+
+    fun backgroundCornerDp(expansion: Float, reducedMotion: Boolean): Float =
+        if (reducedMotion) 0f else lerpFloat(0f, 20f, expansion.coerceIn(0f, 1f))
+
+    fun scrimAlpha(expansion: Float): Float =
+        lerpFloat(0f, 0.42f, expansion.coerceIn(0f, 1f))
+
+    fun miniPlayerFadeAlpha(expansion: Float): Float =
+        (1f - expansion.coerceIn(0f, 1f) * 4f).coerceIn(0f, 1f)
+
+    fun fullPlayerContentAlpha(expansion: Float): Float =
+        ((expansion.coerceIn(0f, 1f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+}
+
+/**
+ * Pure JVM-testable slot-crossing math for queue drag-to-reorder.
+ */
+object QueueReorderPolicy {
+    fun computeTargetIndex(
+        currentIndex: Int,
+        dragOffsetPx: Float,
+        itemStepPx: Float,
+        itemCount: Int,
+    ): Int {
+        if (itemCount <= 1 || itemStepPx <= 0f || currentIndex !in 0 until itemCount) {
+            return currentIndex
+        }
+        return when {
+            dragOffsetPx > itemStepPx * 0.5f && currentIndex < itemCount - 1 -> currentIndex + 1
+            dragOffsetPx < -itemStepPx * 0.5f && currentIndex > 0 -> currentIndex - 1
+            else -> currentIndex
+        }
+    }
+}
+
+/**
+ * Continuous gesture-driven host bridging MiniPlayer and FullNowPlayingSheet via a single
+ * [AnchoredDraggableState] (`BiliWave 3.0` §4.1).
+ *
+ * Ready for `BiliWaveApp.kt` integration: drives continuous `expansion in [0f, 1f]` background
+ * scale/corner parallax, scrim dimming, MiniPlayer pull-up, and Android 14+ predictive back.
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TransportAction(icon: ImageVector, label: String, tint: Color, onClick: () -> Unit) {
+fun PlayerOverlayHost(
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    hasTrack: Boolean,
+    backgroundContent: @Composable (expansion: Float) -> Unit,
+    miniPlayerContent: @Composable (modifier: Modifier, expansion: Float) -> Unit,
+    fullPlayerContent: @Composable (expansion: Float, onCollapse: () -> Unit) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val reducedMotion = LocalReducedMotion.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val decaySpec = rememberSplineBasedDecay<Float>()
+    val snapSpec = remember(reducedMotion) {
+        if (reducedMotion) {
+            BiliWaveMotion.spatialExpressiveSpec<Float>(reducedMotion = true)
+        } else {
+            spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = BiliWaveMotion.SPATIAL_EXPRESSIVE_STIFFNESS,
+            )
+        }
+    }
+
+    val draggableState = remember(snapSpec, decaySpec) {
+        AnchoredDraggableState(
+            initialValue = if (expanded && hasTrack) PlayerSheetAnchor.EXPANDED else PlayerSheetAnchor.COLLAPSED,
+            positionalThreshold = { totalDistance -> totalDistance * 0.30f },
+            velocityThreshold = { with(density) { 420.dp.toPx() } },
+            snapAnimationSpec = snapSpec,
+            decayAnimationSpec = decaySpec,
+        )
+    }
+
+    var containerHeightPx by remember { mutableFloatStateOf(0f) }
+    var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(containerHeightPx) {
+        if (containerHeightPx > 0f) {
+            val targetAnchor = if (expanded && hasTrack) {
+                PlayerSheetAnchor.EXPANDED
+            } else {
+                PlayerSheetAnchor.COLLAPSED
+            }
+            draggableState.updateAnchors(
+                newAnchors = DraggableAnchors {
+                    PlayerSheetAnchor.COLLAPSED at containerHeightPx
+                    PlayerSheetAnchor.EXPANDED at 0f
+                },
+                newTarget = targetAnchor,
+            )
+        }
+    }
+
+    LaunchedEffect(expanded, hasTrack, containerHeightPx) {
+        if (containerHeightPx <= 0f) return@LaunchedEffect
+        val target = if (expanded && hasTrack) PlayerSheetAnchor.EXPANDED else PlayerSheetAnchor.COLLAPSED
+        if (draggableState.targetValue != target || draggableState.currentValue != target) {
+            draggableState.animateTo(target)
+        }
+        if (!expanded) {
+            predictiveBackProgress = 0f
+        }
+    }
+
+    val latestExpanded by rememberUpdatedState(expanded)
+    val latestOnExpandedChange by rememberUpdatedState(onExpandedChange)
+    LaunchedEffect(draggableState) {
+        snapshotFlow { draggableState.settledValue }
+            .distinctUntilChanged()
+            .collect { settled ->
+                val isExp = settled == PlayerSheetAnchor.EXPANDED
+                if (isExp != latestExpanded) {
+                    latestOnExpandedChange(isExp)
+                }
+            }
+    }
+
+    val rawExpansion = if (containerHeightPx > 0f && !draggableState.offset.isNaN()) {
+        PlayerOverlayPolicy.expansionFraction(draggableState.offset, containerHeightPx)
+    } else if (expanded && hasTrack) {
+        1f
+    } else {
+        0f
+    }
+    val effectiveExpansion = (rawExpansion * (1f - predictiveBackProgress * 0.35f)).coerceIn(0f, 1f)
+
+    if (hasTrack && expanded) {
+        PredictiveBackHandler(enabled = true) { progress ->
+            try {
+                progress.collect { backEvent ->
+                    predictiveBackProgress = backEvent.progress.coerceIn(0f, 1f)
+                }
+                predictiveBackProgress = 0f
+                latestOnExpandedChange(false)
+            } catch (cancel: CancellationException) {
+                predictiveBackProgress = 0f
+                throw cancel
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onSizeChanged { containerHeightPx = it.height.toFloat() },
+    ) {
+        // Underlying app surface with GPU-only scale & corner parallax.
+        val bgScale = PlayerOverlayPolicy.backgroundScale(effectiveExpansion, reducedMotion)
+        val bgCornerPx = with(density) {
+            PlayerOverlayPolicy.backgroundCornerDp(effectiveExpansion, reducedMotion).dp.toPx()
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = bgScale
+                    scaleY = bgScale
+                    if (bgCornerPx > 0.5f) {
+                        shape = RoundedCornerShape(bgCornerPx)
+                        clip = true
+                    }
+                },
+        ) {
+            backgroundContent(effectiveExpansion)
+        }
+
+        // Scrim veil over background during continuous transition.
+        val scrimAlpha = PlayerOverlayPolicy.scrimAlpha(effectiveExpansion)
+        if (scrimAlpha > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = scrimAlpha)),
+            )
+        }
+
+        // MiniPlayer slot wired to the shared vertical AnchoredDraggableState.
+        if (hasTrack) {
+            val miniAlpha = PlayerOverlayPolicy.miniPlayerFadeAlpha(effectiveExpansion)
+            if (miniAlpha > 0.01f) {
+                val dragMod = Modifier
+                    .anchoredDraggable(
+                        state = draggableState,
+                        orientation = Orientation.Vertical,
+                        enabled = containerHeightPx > 0f,
+                    )
+                    .graphicsLayer { alpha = miniAlpha }
+                miniPlayerContent(dragMod, effectiveExpansion)
+            }
+        }
+
+        // Fullscreen player overlay translating continuously from bottom to top.
+        if (hasTrack && (expanded || effectiveExpansion > 0.002f)) {
+            val baseOffsetY = if (!draggableState.offset.isNaN()) {
+                draggableState.offset.coerceAtLeast(0f)
+            } else if (expanded) {
+                0f
+            } else {
+                containerHeightPx
+            }
+            val backShiftPx = with(density) { (predictiveBackProgress * 72f).dp.toPx() }
+            val backScale = if (reducedMotion) 1f else lerpFloat(1f, 0.94f, predictiveBackProgress)
+            val backCornerPx = with(density) { (predictiveBackProgress * 24f).dp.toPx() }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationY = baseOffsetY + backShiftPx
+                        scaleX = backScale
+                        scaleY = backScale
+                        if (backCornerPx > 0.5f) {
+                            shape = RoundedCornerShape(backCornerPx)
+                            clip = true
+                        }
+                    },
+            ) {
+                fullPlayerContent(effectiveExpansion) {
+                    scope.launch {
+                        if (containerHeightPx > 0f) {
+                            draggableState.animateTo(PlayerSheetAnchor.COLLAPSED)
+                        }
+                        latestOnExpandedChange(false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransportAction(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+    showActiveDot: Boolean = false,
+    activeDotColor: Color = BiliWaveTheme.colors.brandPrimary,
+) {
     Column(
         modifier = Modifier
             .width(64.dp)
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(imageVector = icon, contentDescription = null, tint = tint)
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint)
+        Box(contentAlignment = Alignment.TopEnd) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(22.dp),
+            )
+            if (showActiveDot) {
+                Box(
+                    modifier = Modifier
+                        .offset(x = 3.dp, y = (-1).dp)
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(activeDotColor),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -204,20 +682,22 @@ private fun Modifier.playerSwipe(
     val tap by rememberUpdatedState(onTap)
     val next by rememberUpdatedState(onSkipNext)
     val previous by rememberUpdatedState(onSkipPrevious)
-    val haptic = LocalHapticFeedback.current
+    val haptics = rememberBiliWaveHaptics()
+    val reducedMotion = LocalReducedMotion.current
     val scope = rememberCoroutineScope()
     var rebound by remember { mutableStateOf<Job?>(null) }
     var dragX by remember { mutableFloatStateOf(0f) }
 
     // Keep the pointer origin stationary while translating the artwork beneath it.
-    return pointerInput(trackId, expandOnSwipeUp) {
+    return pointerInput(trackId, expandOnSwipeUp, reducedMotion) {
         val threshold = if (expandOnSwipeUp) SwipeMath.miniThreshold.toPx() else SwipeMath.coverThreshold.toPx()
-        val limit = if (expandOnSwipeUp) threshold else SwipeMath.coverLimit.toPx()
+        val limit = if (expandOnSwipeUp) threshold * 1.18f else SwipeMath.coverLimit.toPx()
         val expandThreshold = 32.dp.toPx()
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val slop = viewConfiguration.touchSlop
             var horizontal: Boolean? = null
+            var crossedThreshold = false
             try {
                 while (true) {
                     val change = awaitPointerEvent().changes.singleOrNull() ?: break
@@ -229,17 +709,37 @@ private fun Modifier.playerSwipe(
                         if (expandOnSwipeUp && !horizontal && delta.y > 0f) break
                         if (horizontal) rebound?.cancel()
                     }
-                    if (horizontal == true) dragX = delta.x.coerceIn(-limit, limit)
+                    if (horizontal == true) {
+                        val resisted = SwipeMath.resistedOffset(delta.x, threshold).coerceIn(-limit, limit)
+                        dragX = resisted
+                        val nowCrossed = SwipeMath.reached(delta.x, threshold)
+                        if (nowCrossed && !crossedThreshold) {
+                            haptics.thresholdActivate()
+                            crossedThreshold = true
+                        } else if (!nowCrossed && crossedThreshold) {
+                            haptics.thresholdDeactivate()
+                            crossedThreshold = false
+                        }
+                    } else if (horizontal == false && expandOnSwipeUp) {
+                        val nowExpandCrossed = delta.y <= -expandThreshold
+                        if (nowExpandCrossed && !crossedThreshold) {
+                            haptics.thresholdActivate()
+                            crossedThreshold = true
+                        } else if (!nowExpandCrossed && crossedThreshold) {
+                            haptics.thresholdDeactivate()
+                            crossedThreshold = false
+                        }
+                    }
                     if (horizontal != null || !change.pressed) change.consume()
                     if (!change.pressed) {
                         when {
                             horizontal == null -> tap()
                             horizontal && SwipeMath.reached(dragX, threshold) -> {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                haptics.crispClick()
                                 if (dragX < 0f) next() else previous()
                             }
                             !horizontal && delta.y <= -expandThreshold -> {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                haptics.crispClick()
                                 tap()
                             }
                         }
@@ -248,8 +748,12 @@ private fun Modifier.playerSwipe(
                 }
             } finally {
                 if (horizontal == true) {
+                    val startX = dragX
                     rebound = scope.launch {
-                        Animatable(dragX).animateTo(0f, spring()) { dragX = value }
+                        Animatable(startX).animateTo(
+                            targetValue = 0f,
+                            animationSpec = BiliWaveMotion.spatialSnappySpec(reducedMotion),
+                        ) { dragX = value }
                     }
                 }
             }
@@ -257,6 +761,9 @@ private fun Modifier.playerSwipe(
     }.graphicsLayer { translationX = dragX }
 }
 
+/**
+ * Compact floating capsule MiniPlayer (`56.dp` height, `Radius.Md = 16.dp`, zero corner dot bleed).
+ */
 @Composable
 fun MiniPlayerBar(
     playback: PlaybackUiState,
@@ -271,23 +778,35 @@ fun MiniPlayerBar(
 ) {
     val track = playback.currentTrack ?: return
     val palette = BiliWaveTheme.colors
+    val haptics = rememberBiliWaveHaptics()
     val containerShape = RoundedCornerShape(BiliWaveRadius.Md)
+    val thumbSizeDp = 40
+    val thumbSizePx = with(LocalDensity.current) { thumbSizeDp.dp.roundToPx().coerceAtLeast(1) }
+    val thumbCacheKey = remember(track.cover, thumbSizePx) {
+        BiliImageHeaders.normalizeImageUrl(track.cover, thumbSizePx, thumbSizePx)
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         shape = containerShape,
         color = palette.surfaceElevated.copy(alpha = 1f),
         contentColor = palette.textPrimary,
         tonalElevation = 0.dp,
         border = BorderStroke(0.75.dp, palette.borderHairline),
-        shadowElevation = 4.dp,
+        shadowElevation = if (palette.isDark) 2.dp else 4.dp,
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(containerShape),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(end = 4.dp),
+                    .height(54.dp)
+                    .padding(end = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
@@ -308,18 +827,19 @@ fun MiniPlayerBar(
                             onSkipPrevious = onSkipPrevious,
                             expandOnSwipeUp = true,
                         )
-                        .padding(start = 10.dp, top = 8.dp, bottom = 7.dp),
+                        .padding(start = 8.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ArtworkThumb(
                         coverUrl = track.cover,
-                        sizeDp = 42,
-                        cornerRadiusDp = 12,
+                        sizeDp = thumbSizeDp,
+                        cornerRadiusDp = 8,
                         contentDescription = track.playbackTitle,
+                        memoryCacheKey = thumbCacheKey,
                         modifier = Modifier.border(
                             0.5.dp,
                             palette.borderHairline,
-                            RoundedCornerShape(BiliWaveRadius.Sm),
+                            RoundedCornerShape(BiliWaveRadius.Xs),
                         ),
                     )
                     Spacer(modifier = Modifier.width(10.dp))
@@ -346,49 +866,66 @@ fun MiniPlayerBar(
                     }
                 }
                 IconButton(
-                    onClick = if (playback.isErrorNotice) onRetry ?: onTogglePlayPause else onTogglePlayPause,
+                    onClick = {
+                        haptics.crispClick()
+                        if (playback.isErrorNotice) (onRetry ?: onTogglePlayPause)() else onTogglePlayPause()
+                    },
                     modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
                 ) {
                     if (playback.isErrorNotice) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "重试", tint = palette.accentError)
+                        Icon(
+                            Icons.Rounded.Refresh,
+                            contentDescription = "重试",
+                            tint = palette.accentError,
+                            modifier = Modifier.size(21.dp),
+                        )
                     } else if (playback.isBuffering) {
                         CircularProgressIndicator(
                             strokeWidth = 2.dp,
                             color = palette.brandPrimary,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(19.dp),
                         )
                     } else {
                         Icon(
                             imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (playback.isPlaying) "暂停" else "播放",
                             tint = palette.textPrimary,
+                            modifier = Modifier.size(23.dp),
                         )
                     }
                 }
                 IconButton(
-                    onClick = onSkipNext,
+                    onClick = {
+                        haptics.crispClick()
+                        onSkipNext()
+                    },
                     modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.SkipNext,
                         contentDescription = "下一首",
                         tint = palette.textSecondary,
+                        modifier = Modifier.size(22.dp),
                     )
                 }
                 IconButton(
-                    onClick = onOpenQueue,
+                    onClick = {
+                        haptics.crispClick()
+                        onOpenQueue()
+                    },
                     modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
                         contentDescription = "播放队列",
                         tint = palette.textSecondary,
+                        modifier = Modifier.size(21.dp),
                     )
                 }
             }
-            // AU-21: Horizontally inset 2dp progress strip so rounded corners never clip the ends.
+            // Canvas-drawn 2dp progress strip inset safely within the 16dp rounded capsule:
+            // eliminates Material 3 LinearProgressIndicator's trailing stop-indicator red dot!
             MiniPlayerThinProgressBar(progressStateFlow = progressStateFlow)
-            Spacer(modifier = Modifier.height(2.dp))
         }
     }
 }
@@ -401,17 +938,42 @@ private fun MiniPlayerThinProgressBar(
     val palette = BiliWaveTheme.colors
     val minMs = progress.trimStartMs.coerceAtLeast(0L)
     val spanMs = (progress.durationMs - minMs).coerceAtLeast(1L)
-    val fraction = ((progress.currentPositionMs - minMs).toFloat() / spanMs.toFloat()).coerceIn(0f, 1f)
-    LinearProgressIndicator(
-        progress = { fraction },
+    val playedFraction = ((progress.currentPositionMs - minMs).toFloat() / spanMs.toFloat()).coerceIn(0f, 1f)
+    val bufferedFraction = ((progress.bufferedPositionMs - minMs).toFloat() / spanMs.toFloat()).coerceIn(playedFraction, 1f)
+    val trackColor = palette.sliderInactiveTrack
+    val bufferedColor = palette.textMuted.copy(alpha = 0.28f)
+    val activeColor = palette.brandPrimary
+
+    Canvas(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp)
-            .height(2.dp)
-            .clip(RoundedCornerShape(BiliWaveRadius.Full)),
-        color = palette.brandPrimary,
-        trackColor = palette.sliderInactiveTrack,
-    )
+            .padding(horizontal = 12.dp)
+            .height(2.dp),
+    ) {
+        val radius = CornerRadius(size.height / 2f, size.height / 2f)
+        drawRoundRect(
+            color = trackColor,
+            topLeft = Offset.Zero,
+            size = size,
+            cornerRadius = radius,
+        )
+        if (bufferedFraction > playedFraction) {
+            drawRoundRect(
+                color = bufferedColor,
+                topLeft = Offset.Zero,
+                size = Size(size.width * bufferedFraction, size.height),
+                cornerRadius = radius,
+            )
+        }
+        if (playedFraction > 0f) {
+            drawRoundRect(
+                color = activeColor,
+                topLeft = Offset.Zero,
+                size = Size((size.width * playedFraction).coerceAtLeast(size.height), size.height),
+                cornerRadius = radius,
+            )
+        }
+    }
 }
 
 internal fun shouldDismissPlayer(offset: Float, threshold: Float, velocityY: Float): Boolean =
@@ -450,20 +1012,77 @@ fun FullNowPlayingSheet(
 ) {
     val track = playback.currentTrack ?: return
     val palette = BiliWaveTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberBiliWaveHaptics()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val dismissThresholdPx = with(density) { 120.dp.toPx() }
     val canMutateLyrics = BiliWaveViewModel.canMutateLyricsForTrack(track)
 
-    // AU-21: Cover-first (0) + Full-height Lyrics (1) dual-view player.
+    // Dynamic ambient extraction keyed by track.cover / track.id (LRU-32 cached).
+    val ambientCacheKey = remember(track.id, track.cover) {
+        BiliImageHeaders.normalizeImageUrl(track.cover) ?: track.id
+    }
+    var ambientPair by remember {
+        mutableStateOf(
+            ArtworkAmbientExtractor.getCached(ambientCacheKey) ?: ArtworkAmbientExtractor.NeutralPair,
+        )
+    }
+    LaunchedEffect(ambientCacheKey, track.cover) {
+        val cached = ArtworkAmbientExtractor.getCached(ambientCacheKey)
+        if (cached != null) {
+            ambientPair = cached
+        } else if (track.cover.isBlank()) {
+            ambientPair = ArtworkAmbientExtractor.NeutralPair
+        }
+    }
+    val targetAmbient = ambientPair.forTheme(palette.isDark)
+    val ambientTop by animateColorAsState(
+        targetValue = targetAmbient.top,
+        animationSpec = BiliWaveMotion.ambientColorSpec(reducedMotion),
+        label = "ambientTop",
+    )
+    val ambientMid by animateColorAsState(
+        targetValue = targetAmbient.middle,
+        animationSpec = BiliWaveMotion.ambientColorSpec(reducedMotion),
+        label = "ambientMid",
+    )
+    val ambientBottom by animateColorAsState(
+        targetValue = targetAmbient.bottom,
+        animationSpec = BiliWaveMotion.ambientColorSpec(reducedMotion),
+        label = "ambientBottom",
+    )
+    val ambientGlow by animateColorAsState(
+        targetValue = targetAmbient.glow,
+        animationSpec = BiliWaveMotion.ambientColorSpec(reducedMotion),
+        label = "ambientGlow",
+    )
+
+    // MiniPlayer thumbnail cache key so fullscreen artwork inherits cached bitmap with zero flash.
+    val miniThumbPx = with(density) { 40.dp.roundToPx().coerceAtLeast(1) }
+    val miniPlaceholderCacheKey = remember(track.cover, miniThumbPx) {
+        BiliImageHeaders.normalizeImageUrl(track.cover, miniThumbPx, miniThumbPx)
+    }
+
+    // Cover-first (0) + Borderless Full-height Lyrics (1) dual-view player.
     var activeViewMode by rememberSaveable { mutableIntStateOf(0) }
     var showSpeedMenu by remember { mutableStateOf(false) }
+    var showOffsetBar by rememberSaveable { mutableStateOf(false) }
     var lyricsTarget by remember(track.id) { mutableStateOf<TrackItem?>(null) }
     var playlistTarget by remember { mutableStateOf<TrackItem?>(null) }
     var trimTarget by remember { mutableStateOf<TrackItem?>(null) }
     val clearResults by rememberUpdatedState(onClearLyricSearchResults)
+    val latestTrackId by rememberUpdatedState(track.id)
     LaunchedEffect(track.id) { clearResults() }
+
     val sheetOffsetY = remember { Animatable(0f) }
+    var rootHeightPx by remember { mutableFloatStateOf(0f) }
+    var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
+    val animatedBackProgress by animateFloatAsState(
+        targetValue = predictiveBackProgress,
+        animationSpec = BiliWaveMotion.spatialSnappySpec(reducedMotion),
+        label = "predictiveBackProgress",
+    )
     val dismiss by rememberUpdatedState(onDismiss)
 
     var lastStatusNotice by remember { mutableStateOf<String?>(null) }
@@ -476,8 +1095,105 @@ fun FullNowPlayingSheet(
             activeStatusNotice.contains("错误")
     }
 
+    // Favorite heart tactile bounce.
+    var favoritePopToken by remember { mutableIntStateOf(0) }
+    val heartScale = remember { Animatable(1f) }
+    LaunchedEffect(favoritePopToken) {
+        if (favoritePopToken > 0 && !reducedMotion) {
+            heartScale.snapTo(0.82f)
+            heartScale.animateTo(1f, BiliWaveMotion.tactileBounceSpec(reducedMotion = false))
+        }
+    }
+
+    // Play/pause artwork breathing scale & shadow elevation.
+    val coverBreathScale by animateFloatAsState(
+        targetValue = if (reducedMotion || playback.isPlaying) 1.0f else 0.88f,
+        animationSpec = BiliWaveMotion.spatialSnappySpec(reducedMotion),
+        label = "coverBreathScale",
+    )
+    val coverElevation by animateDpAsState(
+        targetValue = if (playback.isPlaying) 18.dp else 6.dp,
+        animationSpec = BiliWaveMotion.spatialSnappySpec(reducedMotion),
+        label = "coverElevation",
+    )
+
+    // Spring settle helper shared by vertical sheet drag & lyrics top-edge NestedScroll handoff.
+    fun settleSheetVertical(velocityY: Float, allowDismiss: Boolean) {
+        val screenHeight = rootHeightPx.coerceAtLeast(1f)
+        val shouldClose = allowDismiss && shouldDismissPlayer(sheetOffsetY.value, dismissThresholdPx, velocityY)
+        scope.launch {
+            sheetOffsetY.updateBounds(lowerBound = 0f, upperBound = screenHeight)
+            val settleSpec = if (reducedMotion) {
+                BiliWaveMotion.spatialExpressiveSpec<Float>(reducedMotion = true)
+            } else {
+                spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = BiliWaveMotion.SPATIAL_EXPRESSIVE_STIFFNESS,
+                )
+            }
+            if (shouldClose) {
+                // Inherit release velocity and keep layer offscreen until host exits.
+                sheetOffsetY.animateTo(
+                    targetValue = screenHeight,
+                    animationSpec = settleSpec,
+                    initialVelocity = velocityY.coerceAtLeast(0f),
+                )
+                dismiss()
+            } else {
+                sheetOffsetY.animateTo(
+                    targetValue = 0f,
+                    animationSpec = settleSpec,
+                    initialVelocity = velocityY.coerceAtMost(0f),
+                )
+            }
+        }
+    }
+
+    // NestedScrollConnection so pulling down past the top edge of Lyrics seamlessly drives sheet dismiss.
+    val lyricsPullDownConnection = remember(dismissThresholdPx, reducedMotion) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y < 0f && sheetOffsetY.value > 0f) {
+                    val consumedY = available.y.coerceAtLeast(-sheetOffsetY.value)
+                    val target = (sheetOffsetY.value + consumedY).coerceAtLeast(0f)
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetOffsetY.snapTo(target) }
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f && rootHeightPx > 0f) {
+                    val target = (sheetOffsetY.value + available.y).coerceIn(0f, rootHeightPx)
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetOffsetY.snapTo(target) }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (sheetOffsetY.value > 0f) {
+                    settleSheetVertical(velocityY = available.y, allowDismiss = true)
+                    return available
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (sheetOffsetY.value > 0f) {
+                    settleSheetVertical(velocityY = available.y, allowDismiss = true)
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
     // The pointer stays in window coordinates even as the content moves.
-    val verticalSheetDrag = Modifier.pointerInput(dismissThresholdPx) {
+    val verticalSheetDrag = Modifier.pointerInput(dismissThresholdPx, reducedMotion) {
         var settleJob: Job? = null
         var dismissing = false
         awaitEachGesture {
@@ -488,6 +1204,7 @@ fun FullNowPlayingSheet(
             var dragging = false
             var released = false
             var origin = 0f
+            var thresholdTicked = false
             while (true) {
                 val change = awaitPointerEvent().changes.singleOrNull() ?: break
                 if (change.id != down.id || change.isConsumed) break
@@ -507,6 +1224,14 @@ fun FullNowPlayingSheet(
                 }
                 change.consume()
                 val target = (origin + delta.y).coerceIn(0f, size.height.toFloat())
+                val crossed = target > dismissThresholdPx
+                if (crossed && !thresholdTicked) {
+                    haptics.thresholdActivate()
+                    thresholdTicked = true
+                } else if (!crossed && thresholdTicked) {
+                    haptics.thresholdDeactivate()
+                    thresholdTicked = false
+                }
                 scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetOffsetY.snapTo(target) }
             }
             if (dragging) {
@@ -514,35 +1239,81 @@ fun FullNowPlayingSheet(
                 val velocityY = tracker.calculateVelocity().y
                 dismissing = released && shouldDismissPlayer(sheetOffsetY.value, dismissThresholdPx, velocityY)
                 settleJob = scope.launch {
+                    sheetOffsetY.updateBounds(lowerBound = 0f, upperBound = screenHeightPx)
+                    val settleSpec = if (reducedMotion) {
+                        BiliWaveMotion.spatialExpressiveSpec<Float>(reducedMotion = true)
+                    } else {
+                        spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = BiliWaveMotion.SPATIAL_EXPRESSIVE_STIFFNESS,
+                        )
+                    }
                     if (dismissing) {
-                        // Keep the layer offscreen throughout the host AnimatedVisibility exit.
-                        sheetOffsetY.animateTo(screenHeightPx, tween(180))
+                        // Velocity-inheriting expressive spring keeps the layer offscreen until exit.
+                        sheetOffsetY.animateTo(
+                            targetValue = screenHeightPx,
+                            animationSpec = settleSpec,
+                            initialVelocity = velocityY.coerceAtLeast(0f),
+                        )
                         dismiss()
                     } else {
-                        sheetOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                        sheetOffsetY.animateTo(
+                            targetValue = 0f,
+                            animationSpec = settleSpec,
+                            initialVelocity = velocityY.coerceAtMost(0f),
+                        )
                     }
                 }
             }
         }
     }
 
-    // A-07: Intercept system back button / swipe-back so fullscreen player collapses cleanly.
-    BackHandler(enabled = true) {
-        when {
-            lyricsTarget != null -> lyricsTarget = null
-            activeViewMode == 1 -> activeViewMode = 0
-            else -> onDismiss()
+    // Android 14+ Predictive Back + graceful discrete back handling (Lyrics -> Cover -> Collapse).
+    PredictiveBackHandler(enabled = true) { progress ->
+        try {
+            progress.collect { backEvent ->
+                if (lyricsTarget == null && activeViewMode == 0) {
+                    predictiveBackProgress = backEvent.progress.coerceIn(0f, 1f)
+                }
+            }
+            when {
+                lyricsTarget != null -> {
+                    predictiveBackProgress = 0f
+                    lyricsTarget = null
+                }
+                activeViewMode == 1 -> {
+                    predictiveBackProgress = 0f
+                    activeViewMode = 0
+                }
+                else -> onDismiss()
+            }
+        } catch (cancel: CancellationException) {
+            predictiveBackProgress = 0f
+            throw cancel
         }
     }
+
+    val backShiftPx = with(density) { (animatedBackProgress * 72f).dp.toPx() }
+    val backScale = if (reducedMotion) 1f else lerpFloat(1f, 0.94f, animatedBackProgress)
+    val backCornerPx = with(density) { (animatedBackProgress * 24f).dp.toPx() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onSizeChanged { rootHeightPx = it.height.toFloat() }
             .semantics { isTraversalGroup = true }
             .then(verticalSheetDrag)
-            .graphicsLayer { translationY = sheetOffsetY.value }
-            .background(Brush.verticalGradient(palette.playerGradient))
-            // Block clicks & modal interaction from leaking to the underlying Scaffold
+            .graphicsLayer {
+                translationY = sheetOffsetY.value + backShiftPx
+                scaleX = backScale
+                scaleY = backScale
+                if (backCornerPx > 0.5f) {
+                    shape = RoundedCornerShape(backCornerPx)
+                    clip = true
+                }
+            }
+            .background(Brush.verticalGradient(listOf(ambientTop, ambientMid, ambientBottom)))
+            // Block clicks & modal interaction from leaking to the underlying Scaffold.
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -550,18 +1321,20 @@ fun FullNowPlayingSheet(
             )
             .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+            .padding(horizontal = 20.dp, vertical = 6.dp),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar: collapse + dual-view switcher (封面 / 歌词) + queue origin + favorite
+            // Top bar: collapse + compact unified SegmentedControl (封面 | 歌词) + queue origin + favorite
             Row(
-                modifier = Modifier
-                    .fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 IconButton(
-                    onClick = onDismiss,
+                    onClick = {
+                        haptics.crispClick()
+                        onDismiss()
+                    },
                     modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
@@ -575,45 +1348,17 @@ fun FullNowPlayingSheet(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(horizontal = 6.dp),
+                        .padding(horizontal = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    // Compact Cover / Lyrics segmented pill switcher
-                    Surface(
-                        shape = RoundedCornerShape(BiliWaveRadius.Full),
-                        color = palette.surfaceSubtle,
-                        border = BorderStroke(0.75.dp, palette.borderHairline),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            listOf("封面", "歌词").forEachIndexed { idx, label ->
-                                val selected = activeViewMode == idx
-                                Surface(
-                                    shape = RoundedCornerShape(BiliWaveRadius.Full),
-                                    color = when {
-                                        !selected -> Color.Transparent
-                                        palette.isDark -> Color.White.copy(alpha = 0.14f).compositeOver(palette.surfaceElevated)
-                                        else -> palette.surfaceBase
-                                    },
-                                    border = if (selected && palette.isDark) {
-                                        BorderStroke(1.dp, Color.White.copy(alpha = 0.24f))
-                                    } else null,
-                                    onClick = { activeViewMode = idx },
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) palette.textPrimary else palette.textMuted,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    BiliWaveSegmentedControl(
+                        options = listOf("封面", "歌词"),
+                        selectedIndex = activeViewMode,
+                        onSelect = { activeViewMode = it },
+                        compact = true,
+                        modifier = Modifier.width(148.dp),
+                    )
 
                     if (playback.queue.source.isSpecified) {
                         Text(
@@ -624,20 +1369,31 @@ fun FullNowPlayingSheet(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(BiliWaveRadius.Full))
-                                .clickable(onClick = onOpenQueue)
+                                .clickable(role = Role.Button) {
+                                    haptics.crispClick()
+                                    onOpenQueue()
+                                }
                                 .padding(horizontal = 8.dp, vertical = 1.dp),
                         )
                     }
                 }
 
                 IconButton(
-                    onClick = { onToggleFavorite(track) },
+                    onClick = {
+                        haptics.toggle(!track.favorite)
+                        favoritePopToken++
+                        onToggleFavorite(track)
+                    },
                     modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = if (track.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                         contentDescription = if (track.favorite) "取消收藏" else "收藏",
                         tint = if (track.favorite) palette.brandPrimary else palette.textSecondary,
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = heartScale.value
+                            scaleY = heartScale.value
+                        },
                     )
                 }
             }
@@ -665,7 +1421,10 @@ fun FullNowPlayingSheet(
                                 .padding(end = 8.dp),
                         )
                         TextButton(
-                            onClick = onRetry,
+                            onClick = {
+                                haptics.crispClick()
+                                onRetry()
+                            },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         ) {
                             Text("重试", color = palette.accentError)
@@ -684,20 +1443,22 @@ fun FullNowPlayingSheet(
                 }
             }
 
-            // Main stage: Cover-first view (0) vs Full-height Lyrics view (1)
+            // Main stage: Cover-first view (0) vs Borderless Centered Lyrics view (1)
             AnimatedContent(
                 targetState = activeViewMode,
-                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(150)) },
+                transitionSpec = {
+                    fadeIn(BiliWaveMotion.effectQuickSpec(reducedMotion)) togetherWith
+                        fadeOut(BiliWaveMotion.effectQuickSpec(reducedMotion))
+                },
                 label = "now_playing_view_mode",
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
             ) { mode ->
                 if (mode == 0) {
-                    // --- Cover-first View ---
+                    // --- Cover-first Stage ---
                     Column(
-                        modifier = Modifier
-                            .fillMaxSize(),
+                        modifier = Modifier.fillMaxSize(),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.SpaceEvenly,
                     ) {
@@ -707,40 +1468,70 @@ fun FullNowPlayingSheet(
                                 .weight(1f, fill = false),
                             contentAlignment = Alignment.Center,
                         ) {
-                            val coverDp = minOf(maxWidth - 32.dp, 276.dp).coerceIn(196.dp, 280.dp)
+                            val coverDp = minOf(maxWidth - 28.dp, 280.dp).coerceIn(196.dp, 284.dp)
+                            val coverShape = RoundedCornerShape(BiliWaveRadius.Lg)
                             Box(
-                                modifier = Modifier
-                                    .size(coverDp + 24.dp),
+                                modifier = Modifier.size(coverDp + 28.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                // Ambient radial glow behind the album artwork
+                                // Dynamic artwork ambient radial glow behind cover
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .background(
                                             Brush.radialGradient(
                                                 colors = listOf(
-                                                    palette.brandPrimary.copy(alpha = if (palette.isDark) 0.24f else 0.16f),
+                                                    ambientGlow.copy(alpha = if (palette.isDark) 0.55f else 0.48f),
                                                     Color.Transparent,
                                                 ),
                                             ),
                                             shape = CircleShape,
                                         ),
                                 )
-                                ArtworkThumb(
+                                Box(
                                     modifier = Modifier
-                                        .playerSwipe(
-                                            trackId = track.id,
-                                            onTap = { activeViewMode = 1 },
-                                            onSkipNext = onSkipNext,
-                                            onSkipPrevious = onSkipPrevious,
-                                        )
-                                        .border(0.75.dp, palette.borderHairline, RoundedCornerShape(BiliWaveRadius.Lg)),
-                                    coverUrl = track.cover,
-                                    sizeDp = coverDp.value.roundToInt(),
-                                    cornerRadiusDp = 24,
-                                    contentDescription = track.playbackTitle,
-                                )
+                                        .graphicsLayer {
+                                            scaleX = coverBreathScale
+                                            scaleY = coverBreathScale
+                                        }
+                                        .shadow(
+                                            elevation = coverElevation,
+                                            shape = coverShape,
+                                            ambientColor = ambientGlow,
+                                            spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.62f else 0.24f),
+                                            clip = false,
+                                        ),
+                                ) {
+                                    ArtworkThumb(
+                                        modifier = Modifier
+                                            .playerSwipe(
+                                                trackId = track.id,
+                                                onTap = {
+                                                    haptics.microTick()
+                                                    activeViewMode = 1
+                                                },
+                                                onSkipNext = onSkipNext,
+                                                onSkipPrevious = onSkipPrevious,
+                                            )
+                                            .border(0.75.dp, palette.borderHairline, coverShape),
+                                        coverUrl = track.cover,
+                                        sizeDp = coverDp.value.roundToInt(),
+                                        cornerRadiusDp = 24,
+                                        contentDescription = track.playbackTitle,
+                                        enableCrossfade = true,
+                                        placeholderMemoryCacheKey = miniPlaceholderCacheKey,
+                                        onBitmapLoaded = { bitmap ->
+                                            val expectedTrackId = track.id
+                                            val key = ambientCacheKey
+                                            scope.launch {
+                                                val extracted = ArtworkAmbientExtractor.extractFromBitmap(key, bitmap)
+                                                if (latestTrackId == expectedTrackId) {
+                                                    ambientPair = extracted
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
 
@@ -748,7 +1539,7 @@ fun FullNowPlayingSheet(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 8.dp),
+                                .padding(top = 6.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -775,12 +1566,13 @@ fun FullNowPlayingSheet(
                                 if (playback.qualityLabel.isNotBlank()) {
                                     Surface(
                                         shape = RoundedCornerShape(BiliWaveRadius.Full),
-                                        color = palette.infoSoftContainer,
+                                        color = palette.surfaceRecessed.copy(alpha = 0.82f),
+                                        border = BorderStroke(0.5.dp, palette.borderHairline),
                                     ) {
                                         Text(
                                             text = playback.qualityLabel,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = palette.onInfoSoft,
+                                            color = palette.textSecondary,
                                             maxLines = 1,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                         )
@@ -795,49 +1587,45 @@ fun FullNowPlayingSheet(
                                 )
                             }
                             if (track.isPreview) {
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(BiliWaveRadius.Full),
-                                    color = palette.brandSoftContainer,
-                                    onClick = { onImportCurrentTrack(track) },
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Add,
-                                            contentDescription = null,
-                                            tint = palette.onBrandSoft,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = "加入曲库",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = palette.onBrandSoft,
-                                        )
-                                    }
-                                }
+                                CompactActionPill(
+                                    label = "加入曲库",
+                                    leadingIcon = Icons.Rounded.Add,
+                                    containerColor = palette.brandSoftContainer,
+                                    contentColor = palette.onBrandSoft,
+                                    borderColor = palette.brandPrimary.copy(alpha = 0.25f),
+                                    onClick = {
+                                        haptics.crispClick()
+                                        onImportCurrentTrack(track)
+                                    },
+                                )
                             }
                         }
 
-                        // 2-line live synced lyric teaser (tap to expand into Lyrics view)
+                        // Frameless transparent 2-line live lyric teaser
                         LiveLyricTeaser(
                             lyrics = playback.lyrics,
                             progressStateFlow = progressStateFlow,
-                            onTapToOpenLyrics = { activeViewMode = 1 },
+                            onTapToOpenLyrics = {
+                                haptics.microTick()
+                                activeViewMode = 1
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 6.dp),
+                                .padding(top = 2.dp),
                         )
                     }
                 } else {
-                    // --- Full-height Lyrics View ---
+                    // --- Borderless Full-height Lyrics Stage ---
+                    val sourceLabel = remember(playback.lyricSource, playback.lyrics) {
+                        formatLyricSourceLabel(
+                            lyricSource = playback.lyricSource,
+                            hasTranslation = playback.lyrics.any { it.trans.isNotBlank() },
+                        )
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = 6.dp),
+                            .padding(top = 4.dp),
                     ) {
                         // Compact 52dp header (tap returns to Cover view)
                         Row(
@@ -845,15 +1633,29 @@ fun FullNowPlayingSheet(
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
                                 .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-                                .clickable { activeViewMode = 0 }
+                                .clickable(role = Role.Button) {
+                                    haptics.microTick()
+                                    activeViewMode = 0
+                                }
                                 .padding(horizontal = 4.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             ArtworkThumb(
                                 coverUrl = track.cover,
-                                sizeDp = 44,
-                                cornerRadiusDp = 12,
+                                sizeDp = 42,
+                                cornerRadiusDp = 10,
                                 contentDescription = track.playbackTitle,
+                                placeholderMemoryCacheKey = miniPlaceholderCacheKey,
+                                onBitmapLoaded = { bitmap ->
+                                    val expectedTrackId = track.id
+                                    val key = ambientCacheKey
+                                    scope.launch {
+                                        val extracted = ArtworkAmbientExtractor.extractFromBitmap(key, bitmap)
+                                        if (latestTrackId == expectedTrackId) {
+                                            ambientPair = extracted
+                                        }
+                                    }
+                                },
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -872,96 +1674,154 @@ fun FullNowPlayingSheet(
                                 )
                             }
                             if (track.isPreview) {
-                                Surface(
-                                    shape = RoundedCornerShape(BiliWaveRadius.Full),
-                                    color = palette.brandSoftContainer,
-                                    onClick = { onImportCurrentTrack(track) },
-                                ) {
-                                    Text(
-                                        text = "加入曲库",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.onBrandSoft,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    )
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        SoftCardContainer(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f),
-                            cornerRadius = BiliWaveRadius.Md,
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .padding(end = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = "歌词",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = palette.textSecondary,
-                                            maxLines = 1,
-                                        )
-                                        Text(
-                                            text = "点击跳转",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = palette.textMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    if (playback.lyrics.isNotEmpty()) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            OffsetChip("-0.5s") { onAdjustLyricOffset(-0.5) }
-                                            OffsetChip(
-                                                if (playback.lyricOffsetSec == 0.0) {
-                                                    "0.0s"
-                                                } else {
-                                                    String.format(
-                                                        Locale.US,
-                                                        "%+.1fs",
-                                                        playback.lyricOffsetSec,
-                                                    )
-                                                },
-                                            ) { onResetLyricOffset() }
-                                            OffsetChip("+0.5s") { onAdjustLyricOffset(0.5) }
-                                        }
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(6.dp))
-                                SynchronizedLyricsContent(
-                                    trackId = track.id,
-                                    lyrics = playback.lyrics,
-                                    lyricOffsetSec = playback.lyricOffsetSec,
-                                    progressStateFlow = progressStateFlow,
-                                    canMutateLyrics = canMutateLyrics,
-                                    onSeekTo = onSeekTo,
-                                    onOpenLyricsDialog = { lyricsTarget = track },
-                                    modifier = Modifier.fillMaxSize(),
+                                CompactActionPill(
+                                    label = "加入曲库",
+                                    leadingIcon = null,
+                                    containerColor = palette.brandSoftContainer,
+                                    contentColor = palette.onBrandSoft,
+                                    borderColor = palette.brandPrimary.copy(alpha = 0.25f),
+                                    pillHeightDp = 30,
+                                    horizontalPaddingDp = 12,
+                                    onClick = {
+                                        haptics.crispClick()
+                                        onImportCurrentTrack(track)
+                                    },
                                 )
                             }
                         }
+
+                        // Subtle corner metadata row: source tag + hint + collapsible offset toggle
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                if (sourceLabel != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(BiliWaveRadius.Full))
+                                            .background(palette.surfaceRecessed.copy(alpha = 0.62f))
+                                            .border(0.5.dp, palette.borderSubtle, RoundedCornerShape(BiliWaveRadius.Full))
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = sourceLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.textSecondary,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "点击跳转",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textMuted.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                )
+                            }
+
+                            if (playback.lyrics.isNotEmpty()) {
+                                val offsetActive = playback.lyricOffsetSec != 0.0
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    if (offsetActive && !showOffsetBar) {
+                                        Text(
+                                            text = String.format(Locale.US, "%+.1fs", playback.lyricOffsetSec),
+                                            style = BiliWaveTextStyles.numericLabelSmall,
+                                            color = palette.brandPrimary,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            haptics.microTick()
+                                            showOffsetBar = !showOffsetBar
+                                        },
+                                        modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Tune,
+                                            contentDescription = "调整歌词偏移",
+                                            tint = if (showOffsetBar || offsetActive) {
+                                                palette.brandPrimary
+                                            } else {
+                                                palette.textSecondary
+                                            },
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = showOffsetBar && playback.lyrics.isNotEmpty(),
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "歌词时间微调",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textMuted,
+                                    modifier = Modifier.padding(end = 8.dp),
+                                )
+                                OffsetChip("-0.5s") {
+                                    haptics.microTick()
+                                    onAdjustLyricOffset(-0.5)
+                                }
+                                OffsetChip(
+                                    if (playback.lyricOffsetSec == 0.0) {
+                                        "0.0s"
+                                    } else {
+                                        String.format(Locale.US, "%+.1fs", playback.lyricOffsetSec)
+                                    },
+                                ) {
+                                    haptics.crispClick()
+                                    onResetLyricOffset()
+                                }
+                                OffsetChip("+0.5s") {
+                                    haptics.microTick()
+                                    onAdjustLyricOffset(0.5)
+                                }
+                            }
+                        }
+
+                        // Borderless gradient-faded centered lyric stage
+                        SynchronizedLyricsContent(
+                            trackId = track.id,
+                            lyrics = playback.lyrics,
+                            lyricSource = playback.lyricSource,
+                            lyricOffsetSec = playback.lyricOffsetSec,
+                            progressStateFlow = progressStateFlow,
+                            canMutateLyrics = canMutateLyrics,
+                            onSeekTo = onSeekTo,
+                            onOpenLyricsDialog = { lyricsTarget = track },
+                            onRetryLyrics = onDeleteAndRefreshLyrics,
+                            nestedScrollConnection = lyricsPullDownConnection,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                        )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             // Secondary tool row: 5 equal-width icon + micro-label actions, zero horizontal scrolling.
             Row(
@@ -995,6 +1855,7 @@ fun FullNowPlayingSheet(
                                     )
                                 },
                                 onClick = {
+                                    haptics.microTick()
                                     showSpeedMenu = false
                                     onSetPlaybackSpeed(spd)
                                 },
@@ -1026,7 +1887,7 @@ fun FullNowPlayingSheet(
                         icon = Icons.Rounded.ContentCut,
                         label = "裁剪",
                         contentDescription = "掐头去尾",
-                        tint = if (trimActive) palette.accentInfo else palette.textSecondary,
+                        tint = if (trimActive) palette.brandPrimary else palette.textSecondary,
                         onClick = { trimTarget = track },
                         modifier = Modifier.weight(1f),
                     )
@@ -1042,16 +1903,19 @@ fun FullNowPlayingSheet(
                 )
             }
 
-            // A-11: Localized progress slider & tabular time readouts
+            // Custom slim 3-tier scrubbing seekbar & tabular time readouts
             PlaybackProgressSection(
                 trackId = track.id,
+                trackTrimStartSec = track.trimStart,
+                trackTrimEndSec = track.trimEnd,
+                trackFullDurationSec = track.duration,
                 progressStateFlow = progressStateFlow,
                 onSeekTo = onSeekTo,
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
-            // Transport controls
+            // Transport controls: refined monochrome side controls + sole brandPrimary focal play circle
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1059,20 +1923,24 @@ fun FullNowPlayingSheet(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val playModeTint = when (playback.playMode) {
-                    PlayMode.LIST_LOOP -> palette.accentInfo
-                    PlayMode.SHUFFLE -> palette.brandPrimary
-                    PlayMode.REPEAT_ONE -> palette.accentInfo
-                    PlayMode.ORDER_ONCE -> palette.textSecondary
-                }
+                val modeEmphasized = playback.playMode == PlayMode.SHUFFLE || playback.playMode == PlayMode.REPEAT_ONE
+                val playModeTint = if (modeEmphasized) palette.textPrimary else palette.textSecondary
                 TransportAction(
                     icon = playModeIcon(playback.playMode),
                     label = playback.playMode.labelZh,
                     tint = playModeTint,
-                    onClick = onCyclePlayMode,
+                    showActiveDot = modeEmphasized,
+                    activeDotColor = palette.brandPrimary,
+                    onClick = {
+                        haptics.crispClick()
+                        onCyclePlayMode()
+                    },
                 )
                 IconButton(
-                    onClick = onSkipPrevious,
+                    onClick = {
+                        haptics.crispClick()
+                        onSkipPrevious()
+                    },
                     modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
@@ -1082,32 +1950,38 @@ fun FullNowPlayingSheet(
                         modifier = Modifier.size(34.dp),
                     )
                 }
-                Surface(
-                    shape = CircleShape,
-                    color = palette.brandPrimaryFill,
-                    shadowElevation = 6.dp,
-                    modifier = Modifier.size(64.dp),
-                    onClick = onTogglePlayPause,
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (playback.isBuffering) {
+                Box(contentAlignment = Alignment.Center) {
+                    BiliWavePlayCircleButton(
+                        isPlaying = playback.isPlaying,
+                        onClick = onTogglePlayPause,
+                        size = 64.dp,
+                        iconSize = 34.dp,
+                    )
+                    if (playback.isBuffering) {
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(CircleShape)
+                                .background(palette.brandPrimaryFill)
+                                .clickable(role = Role.Button) {
+                                    haptics.crispClick()
+                                    onTogglePlayPause()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
                             CircularProgressIndicator(
                                 color = palette.onBrandPrimaryFill,
                                 strokeWidth = 3.dp,
-                                modifier = Modifier.size(28.dp),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (playback.isPlaying) "暂停" else "播放",
-                                tint = palette.onBrandPrimaryFill,
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(26.dp),
                             )
                         }
                     }
                 }
                 IconButton(
-                    onClick = onSkipNext,
+                    onClick = {
+                        haptics.crispClick()
+                        onSkipNext()
+                    },
                     modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
@@ -1120,8 +1994,11 @@ fun FullNowPlayingSheet(
                 TransportAction(
                     icon = Icons.AutoMirrored.Rounded.QueueMusic,
                     label = "播放队列",
-                    tint = palette.textPrimary,
-                    onClick = onOpenQueue,
+                    tint = palette.textSecondary,
+                    onClick = {
+                        haptics.crispClick()
+                        onOpenQueue()
+                    },
                 )
             }
         }
@@ -1192,7 +2069,67 @@ fun FullNowPlayingSheet(
 }
 
 /**
- * 2-line live synced lyric teaser shown on the Cover-first view.
+ * Decoupled compact action pill (`heightIn(min = 44.dp)` invisible touch target wrapping a slim
+ * visible capsule — completely eliminates M3 `Surface(onClick)` vertical bloating).
+ */
+@Composable
+private fun CompactActionPill(
+    label: String,
+    leadingIcon: ImageVector?,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    borderColor: Color? = null,
+    pillHeightDp: Int = 34,
+    horizontalPaddingDp: Int = 14,
+) {
+    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
+    Box(
+        modifier = modifier
+            .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+            .clip(pillShape)
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .height(pillHeightDp.dp)
+                .clip(pillShape)
+                .background(containerColor)
+                .then(
+                    if (borderColor != null) {
+                        Modifier.border(0.75.dp, borderColor, pillShape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = horizontalPaddingDp.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (leadingIcon != null) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Frameless, transparent 2-line live synced lyric teaser shown on the Cover-first view.
  * Subscribes ONLY to distinct `activeLyricIndex` changes (preserving A-11 perf isolation).
  */
 @Composable
@@ -1203,6 +2140,7 @@ private fun LiveLyricTeaser(
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
+    val reducedMotion = LocalReducedMotion.current
     val activeLyricIndexFlow = remember(progressStateFlow) {
         progressStateFlow.map { it.activeLyricIndex }.distinctUntilChanged()
     }
@@ -1210,54 +2148,62 @@ private fun LiveLyricTeaser(
         initialValue = progressStateFlow.value.activeLyricIndex,
     )
 
-    Surface(
-        modifier = modifier.heightIn(min = 52.dp),
-        shape = RoundedCornerShape(BiliWaveRadius.Sm),
-        color = palette.surfaceSubtle.copy(alpha = 0.65f),
-        border = BorderStroke(0.5.dp, palette.borderSubtle),
-        onClick = onTapToOpenLyrics,
+    Box(
+        modifier = modifier
+            .heightIn(min = 50.dp)
+            .clip(RoundedCornerShape(BiliWaveRadius.Sm))
+            .clickable(role = Role.Button, onClick = onTapToOpenLyrics)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            if (lyrics.isEmpty()) {
-                Text(
-                    text = "暂无同步歌词 · 轻点查看歌词面板",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textMuted,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            } else {
-                val safeIdx = activeIdx.coerceIn(0, lyrics.lastIndex)
-                val primaryLine = lyrics[safeIdx]
+        if (lyrics.isEmpty()) {
+            Text(
+                text = "轻点查看歌词",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textMuted.copy(alpha = 0.78f),
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            val safeIdx = activeIdx.coerceIn(0, lyrics.lastIndex)
+            AnimatedContent(
+                targetState = safeIdx,
+                transitionSpec = {
+                    fadeIn(BiliWaveMotion.lyricAlphaSpec(reducedMotion)) togetherWith
+                        fadeOut(BiliWaveMotion.effectQuickSpec(reducedMotion))
+                },
+                label = "lyricTeaserLine",
+            ) { idx ->
+                val primaryLine = lyrics[idx]
                 val secondaryText = primaryLine.trans.ifBlank {
-                    lyrics.getOrNull(safeIdx + 1)?.text.orEmpty()
+                    lyrics.getOrNull(idx + 1)?.text.orEmpty()
                 }
-                Text(
-                    text = primaryLine.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (secondaryText.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(2.dp))
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
                     Text(
-                        text = secondaryText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary,
+                        text = primaryLine.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary.copy(alpha = 0.92f),
                         textAlign = TextAlign.Center,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (secondaryText.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = secondaryText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary.copy(alpha = 0.72f),
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -1277,7 +2223,7 @@ private fun PlayerToolAction(
         modifier = modifier
             .heightIn(min = BiliWaveSpacing.MinTouchTarget)
             .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 2.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -1311,13 +2257,14 @@ private fun SleepTimerToolAction(
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
+    val haptics = rememberBiliWaveHaptics()
     val timerState = if (sleepTimerStateFlow != null) {
         sleepTimerStateFlow.collectAsStateWithLifecycle().value
     } else {
         fallbackState
     }
     var showSleepMenu by remember { mutableStateOf(false) }
-    val tint = if (timerState.isActive) palette.accentInfo else palette.textSecondary
+    val tint = if (timerState.isActive) palette.brandPrimary else palette.textSecondary
 
     Box(modifier = modifier) {
         PlayerToolAction(
@@ -1338,10 +2285,11 @@ private fun SleepTimerToolAction(
                     text = {
                         Text(
                             text = option.labelZh + if (selected) " ✓" else "",
-                            color = if (selected) palette.accentInfo else palette.textPrimary,
+                            color = if (selected) palette.brandPrimary else palette.textPrimary,
                         )
                     },
                     onClick = {
+                        haptics.microTick()
                         showSleepMenu = false
                         onSetSleepTimer(option)
                     },
@@ -1352,38 +2300,188 @@ private fun SleepTimerToolAction(
 }
 
 /**
- * A-11: Localized lyrics list subscribing ONLY to distinct `activeLyricIndex` changes.
+ * Borderless gradient-faded centered lyric stage (`BiliWave 3.0` §4.2):
+ * - Offscreen `BlendMode.DstIn` top 14% / bottom 16% fade veil
+ * - Dynamic top 34% / bottom 44% `contentPadding` so first & last lines center cleanly
+ * - Zero-relayout GPU `graphicsLayer` scale, opacity & API 31+ subtle blur
+ * - Manual-scroll aiming timeline with `tnum` timestamp & jump `▶` button
+ * - Explicit 6-state display (`LOADING` / `SYNCED` / `PLAIN_TEXT` / `INSTRUMENTAL` / `EMPTY` / `ERROR`)
  */
 @Composable
 private fun SynchronizedLyricsContent(
     trackId: String,
     lyrics: List<LyricLineItem>,
+    lyricSource: String,
     lyricOffsetSec: Double,
     progressStateFlow: StateFlow<PlaybackProgressState>,
     canMutateLyrics: Boolean,
     onSeekTo: (Long) -> Unit,
     onOpenLyricsDialog: () -> Unit,
+    onRetryLyrics: () -> Unit,
+    nestedScrollConnection: NestedScrollConnection,
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberBiliWaveHaptics()
+    val density = LocalDensity.current
 
-    if (lyrics.isEmpty()) {
-        Box(
-            modifier = modifier,
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("暂无歌词", style = MaterialTheme.typography.bodyMedium, color = palette.textMuted)
-                Spacer(modifier = Modifier.height(8.dp))
-                TextButton(onClick = onOpenLyricsDialog) {
+    // Short loading window on track switch before declaring empty lyrics.
+    var loadingWindowActive by remember(trackId) { mutableStateOf(lyrics.isEmpty() && lyricSource.isBlank()) }
+    LaunchedEffect(trackId, lyrics.isEmpty(), lyricSource) {
+        if (lyrics.isEmpty() && lyricSource.isBlank()) {
+            loadingWindowActive = true
+            delay(1_200L)
+            loadingWindowActive = false
+        } else {
+            loadingWindowActive = false
+        }
+    }
+
+    val stageState = resolveLyricStageState(
+        lyrics = lyrics,
+        lyricSource = lyricSource,
+        isLoadingWindow = loadingWindowActive,
+    )
+
+    when (stageState) {
+        LyricStageState.LOADING -> {
+            Box(modifier = modifier, contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = palette.brandPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(24.dp),
+                    )
                     Text(
-                        text = if (canMutateLyrics) "搜词 / 粘贴歌词" else "重新匹配试听歌词",
-                        color = palette.accentInfo,
+                        text = "正在匹配歌词…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
                     )
                 }
             }
+            return
         }
-        return
+        LyricStageState.INSTRUMENTAL -> {
+            Box(modifier = modifier, contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MusicNote,
+                        contentDescription = null,
+                        tint = palette.textMuted,
+                        modifier = Modifier.size(28.dp),
+                    )
+                    Text(
+                        text = lyrics.firstOrNull()?.text?.ifBlank { "纯音乐，请欣赏" } ?: "纯音乐，请欣赏",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.textSecondary,
+                        textAlign = TextAlign.Center,
+                    )
+                    TextButton(onClick = onOpenLyricsDialog) {
+                        Text(
+                            text = if (canMutateLyrics) "手动换词" else "重新匹配",
+                            color = palette.brandPrimary,
+                        )
+                    }
+                }
+            }
+            return
+        }
+        LyricStageState.ERROR -> {
+            Box(modifier = modifier, contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "歌词加载失败",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.accentError,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        BiliWaveSecondaryButton(text = "重试", onClick = onRetryLyrics)
+                        BiliWaveSecondaryButton(
+                            text = if (canMutateLyrics) "搜词换词" else "歌词管理",
+                            onClick = onOpenLyricsDialog,
+                        )
+                    }
+                }
+            }
+            return
+        }
+        LyricStageState.EMPTY -> {
+            Box(modifier = modifier, contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "暂无歌词",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textMuted,
+                    )
+                    BiliWaveSecondaryButton(
+                        text = if (canMutateLyrics) "搜词 / 粘贴歌词" else "重新匹配试听歌词",
+                        onClick = onOpenLyricsDialog,
+                    )
+                }
+            }
+            return
+        }
+        LyricStageState.PLAIN_TEXT -> {
+            BoxWithConstraints(modifier = modifier) {
+                val topPad = maxHeight * 0.14f
+                val bottomPad = maxHeight * 0.24f
+                LazyColumn(
+                    contentPadding = PaddingValues(top = topPad, bottom = bottomPad),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(nestedScrollConnection)
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    0.0f to Color.Transparent,
+                                    0.14f to Color.Black,
+                                    0.84f to Color.Black,
+                                    1.0f to Color.Transparent,
+                                ),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        },
+                ) {
+                    item(key = "plain_hint") {
+                        Text(
+                            text = "纯文本歌词（不支持逐句同步）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textMuted,
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
+                    }
+                    itemsIndexed(
+                        items = lyrics,
+                        key = { index, _ -> "plain_$index" },
+                        contentType = { _, _ -> "plain_lyric" },
+                    ) { _, line ->
+                        Text(
+                            text = line.text,
+                            style = BiliWaveTextStyles.lyricInactive,
+                            color = palette.textPrimary.copy(alpha = 0.88f),
+                        )
+                    }
+                }
+            }
+            return
+        }
+        LyricStageState.SYNCED -> Unit
     }
 
     val listState = rememberLazyListState()
@@ -1428,98 +2526,244 @@ private fun SynchronizedLyricsContent(
         if (!showReturnToCurrent && !manualScrollActive && activeLyricIndex in lyrics.indices) {
             autoScrolling = true
             try {
-                listState.animateScrollToItem((activeLyricIndex - 1).coerceAtLeast(0))
+                listState.animateScrollToItem(index = activeLyricIndex, scrollOffset = 0)
             } finally {
                 autoScrolling = false
             }
         }
     }
 
-    Box(modifier = modifier) {
+    BoxWithConstraints(modifier = modifier) {
+        val stageHeightDp = maxHeight
+        val topPad = stageHeightDp * 0.34f
+        val bottomPad = stageHeightDp * 0.44f
+        val aimYFraction = 0.36f
+        val aimYPx = with(density) { (stageHeightDp * aimYFraction).toPx() }
+
+        // Determine which lyric line sits closest to the golden-ratio aiming line while manually browsing.
+        val aimedIndex by remember(aimYPx, lyrics.size) {
+            derivedStateOf {
+                val visible = listState.layoutInfo.visibleItemsInfo
+                if (visible.isEmpty()) return@derivedStateOf activeLyricIndex.coerceIn(0, lyrics.lastIndex)
+                val targetY = aimYPx - listState.layoutInfo.beforeContentPadding
+                visible.minByOrNull { item ->
+                    val centerY = item.offset + item.size * 0.5f
+                    abs(centerY - targetY)
+                }?.index?.coerceIn(0, lyrics.lastIndex) ?: 0
+            }
+        }
+
+        // Subtle tactile tick as user manually scrolls across lyric lines.
+        LaunchedEffect(aimedIndex, manualScrollActive) {
+            if (manualScrollActive) {
+                haptics.microTick()
+            }
+        }
+
         LazyColumn(
             state = listState,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = topPad, bottom = bottomPad),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .nestedScroll(nestedScrollConnection)
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithContent {
+                    drawContent()
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.14f to Color.Black,
+                            0.84f to Color.Black,
+                            1.0f to Color.Transparent,
+                        ),
+                        blendMode = BlendMode.DstIn,
+                    )
+                },
         ) {
             itemsIndexed(
                 items = lyrics,
                 key = { index, line -> "${index}_${line.timeSec}" },
                 contentType = { _, _ -> "lyric_line" },
             ) { index, line ->
+                val referenceIdx = if (showReturnToCurrent) aimedIndex else activeLyricIndex.coerceAtLeast(0)
+                val distance = abs(index - referenceIdx)
+                val depthStyle = LyricVisualPolicy.styleForDistance(
+                    distance = distance,
+                    isManualScrolling = showReturnToCurrent,
+                    reducedMotion = reducedMotion,
+                )
+                val animatedScale by animateFloatAsState(
+                    targetValue = depthStyle.scale,
+                    animationSpec = BiliWaveMotion.lyricFocusSpec(reducedMotion),
+                    label = "lyricScale",
+                )
+                val animatedAlpha by animateFloatAsState(
+                    targetValue = depthStyle.alpha,
+                    animationSpec = BiliWaveMotion.lyricAlphaSpec(reducedMotion),
+                    label = "lyricAlpha",
+                )
+                val animatedBlurDp by animateFloatAsState(
+                    targetValue = depthStyle.blurDp,
+                    animationSpec = BiliWaveMotion.lyricAlphaSpec(reducedMotion),
+                    label = "lyricBlur",
+                )
                 val isActive = index == activeLyricIndex
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-                        .background(if (isActive) palette.brandSoftContainer else Color.Transparent)
                         .clickable {
                             val targetMs = ((line.timeSec - lyricOffsetSec) * 1000.0)
                                 .toLong()
                                 .coerceAtLeast(0L)
+                            haptics.crispClick()
                             guard.reset()
                             manualScrollActive = false
                             showReturnToCurrent = false
                             onSeekTo(targetMs)
                         }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                        .graphicsLayer {
+                            scaleX = animatedScale
+                            scaleY = animatedScale
+                            transformOrigin = TransformOrigin(0f, 0.5f)
+                            alpha = animatedAlpha
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                val blurPx = animatedBlurDp.dp.toPx()
+                                renderEffect = if (blurPx > 0.5f) {
+                                    BlurEffect(
+                                        renderEffect = null,
+                                        radiusX = blurPx,
+                                        radiusY = blurPx,
+                                        edgeTreatment = TileMode.Decal,
+                                    )
+                                } else {
+                                    null
+                                }
+                            }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                 ) {
                     Text(
                         text = line.text,
-                        style = if (isActive) {
-                            MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 24.sp)
-                        } else {
-                            MaterialTheme.typography.bodyLarge
-                        },
-                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isActive) palette.onBrandSoft else palette.textSecondary,
+                        style = if (isActive) BiliWaveTextStyles.lyricActive else BiliWaveTextStyles.lyricInactive,
+                        color = palette.textPrimary,
                     )
                     if (line.trans.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = line.trans,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (isActive) palette.onBrandSoft.copy(alpha = 0.85f) else palette.textMuted,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary.copy(alpha = if (isActive) 0.92f else 0.78f),
                         )
                     }
                 }
             }
         }
 
-        if (showReturnToCurrent) {
-            // Isolated infoSoftContainer + onInfoSoft (NEVER cyan text on pink container!)
-            Surface(
+        // Manual-scroll center aiming timeline + seek jump button
+        AnimatedVisibility(
+            visible = showReturnToCurrent && aimedIndex in lyrics.indices,
+            enter = fadeIn(BiliWaveMotion.effectQuickSpec(reducedMotion)),
+            exit = fadeOut(BiliWaveMotion.effectQuickSpec(reducedMotion)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .offset(y = (stageHeightDp * aimYFraction - 22.dp).coerceAtLeast(0.dp)),
+        ) {
+            val aimedLine = lyrics[aimedIndex.coerceIn(0, lyrics.lastIndex)]
+            val targetMs = ((aimedLine.timeSec - lyricOffsetSec) * 1000.0).toLong().coerceAtLeast(0L)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(BiliWaveRadius.Full))
+                        .background(palette.surfaceFloating.copy(alpha = 0.88f))
+                        .border(0.5.dp, palette.borderHairline, RoundedCornerShape(BiliWaveRadius.Full))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = formatMs(targetMs),
+                        style = BiliWaveTextStyles.numericLabelSmall,
+                        color = palette.onSurfaceFloating,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(1.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    palette.textMuted.copy(alpha = 0.45f),
+                                    palette.textMuted.copy(alpha = 0.14f),
+                                    palette.textMuted.copy(alpha = 0.45f),
+                                ),
+                            ),
+                        ),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(BiliWaveSpacing.MinTouchTarget)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button) {
+                            haptics.crispClick()
+                            guard.reset()
+                            manualScrollActive = false
+                            showReturnToCurrent = false
+                            onSeekTo(targetMs)
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(palette.brandPrimaryFill),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "跳转到此句",
+                            tint = palette.onBrandPrimaryFill,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .offset(x = 1.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Return-to-current floating pill
+        AnimatedVisibility(
+            visible = showReturnToCurrent,
+            enter = fadeIn(BiliWaveMotion.effectQuickSpec(reducedMotion)),
+            exit = fadeOut(BiliWaveMotion.effectQuickSpec(reducedMotion)),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 2.dp, bottom = 6.dp),
+        ) {
+            CompactActionPill(
+                label = "回到当前句",
+                leadingIcon = Icons.Rounded.MyLocation,
+                containerColor = palette.surfaceElevated.copy(alpha = 0.94f),
+                contentColor = palette.textPrimary,
+                borderColor = palette.borderHairline,
+                pillHeightDp = 34,
+                horizontalPaddingDp = 12,
                 onClick = {
+                    haptics.crispClick()
                     guard.reset()
                     manualScrollActive = false
                     showReturnToCurrent = false
                 },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 6.dp, bottom = 6.dp)
-                    .heightIn(min = 38.dp),
-                shape = RoundedCornerShape(BiliWaveRadius.Full),
-                color = palette.infoSoftContainer,
-                shadowElevation = 4.dp,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = palette.onInfoSoft,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "回到当前句",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.onInfoSoft,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
+            )
         }
     }
 }
@@ -1572,51 +2816,298 @@ class LyricAutoScrollGuard(
 }
 
 /**
- * A-11: Localized progress slider & tabular (`tnum`) time readouts collecting 500ms [PlaybackProgressState].
+ * Custom slim 3-tier scrubbing seekbar (`BiliWave 3.0` §4.2):
+ * - Resting `4dp` rounded track expanding smoothly to `8dp` + thumb & floating `tnum` bubble when scrubbing
+ * - Clear `bufferedPositionMs` buffer layer & subtle trim-range indicators, ZERO trailing stop-indicator dot
+ * - Vertical distance from track center dynamically switches `1.0x` / `0.5x` / `0.25x 精细微调` with micro-tick haptics
+ */
+@Composable
+fun BiliWaveSeekBar(
+    positionMs: Long,
+    durationMs: Long,
+    onSeekTo: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+    bufferedPositionMs: Long = 0L,
+    minPositionMs: Long = 0L,
+    fullDurationMs: Long = 0L,
+    hasTrimRange: Boolean = false,
+    onScrubPositionChange: ((Long?) -> Unit)? = null,
+) {
+    val palette = BiliWaveTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberBiliWaveHaptics()
+    val localDensity = LocalDensity.current
+
+    val safeMin = minPositionMs.coerceAtLeast(0L)
+    val safeMax = durationMs.coerceAtLeast(safeMin + 1L)
+    val span = (safeMax - safeMin).coerceAtLeast(1L)
+
+    var isScrubbing by remember { mutableStateOf(false) }
+    var draftMs by remember { mutableLongStateOf(positionMs.coerceIn(safeMin, safeMax)) }
+    var activeTier by remember { mutableStateOf(ScrubSpeedTier.FULL) }
+
+    val latestMin by rememberUpdatedState(safeMin)
+    val latestMax by rememberUpdatedState(safeMax)
+    val latestOnSeekTo by rememberUpdatedState(onSeekTo)
+    val latestOnScrubChange by rememberUpdatedState(onScrubPositionChange)
+
+    val displayedMs = (if (isScrubbing) draftMs else positionMs).coerceIn(safeMin, safeMax)
+    val playedFraction = ((displayedMs - safeMin).toFloat() / span.toFloat()).coerceIn(0f, 1f)
+    val bufferedFraction = ((bufferedPositionMs - safeMin).toFloat() / span.toFloat()).coerceIn(playedFraction, 1f)
+
+    val trackHeightDp by animateDpAsState(
+        targetValue = if (isScrubbing) 8.dp else 4.dp,
+        animationSpec = BiliWaveMotion.scrubExpandSpec(reducedMotion),
+        label = "seekTrackHeight",
+    )
+    val thumbRadiusDp by animateDpAsState(
+        targetValue = if (isScrubbing) 8.dp else 4.5.dp,
+        animationSpec = BiliWaveMotion.scrubExpandSpec(reducedMotion),
+        label = "seekThumbRadius",
+    )
+
+    val inactiveColor = palette.sliderInactiveTrack
+    val bufferedColor = palette.textMuted.copy(alpha = 0.30f)
+    val activeColor = palette.brandPrimary
+    val trimHatchColor = palette.accentInfo.copy(alpha = 0.55f)
+    val thumbHaloColor = palette.brandPrimary.copy(alpha = 0.24f)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(44.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Floating tabular preview bubble + vertical speed tier indicator during scrubbing
+        AnimatedVisibility(
+            visible = isScrubbing,
+            enter = fadeIn(BiliWaveMotion.effectQuickSpec(reducedMotion)),
+            exit = fadeOut(BiliWaveMotion.effectQuickSpec(reducedMotion)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .offset(y = (-26).dp),
+        ) {
+            val bubbleShape = RoundedCornerShape(BiliWaveRadius.Full)
+            Row(
+                modifier = Modifier
+                    .clip(bubbleShape)
+                    .background(palette.surfaceFloating)
+                    .border(0.5.dp, palette.borderHairline, bubbleShape)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = formatMs(displayedMs),
+                    style = BiliWaveTextStyles.numericLabel,
+                    color = palette.onSurfaceFloating,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (activeTier != ScrubSpeedTier.FULL) {
+                    Text(
+                        text = "· ${activeTier.labelZh}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.brandPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val width = size.width.toFloat().coerceAtLeast(1f)
+                        val padPx = 8.dp.toPx()
+                        val usableWidth = (width - padPx * 2f).coerceAtLeast(1f)
+                        val centerY = size.height * 0.5f
+
+                        val downFrac = ((down.position.x - padPx) / usableWidth).coerceIn(0f, 1f)
+                        val initialMs = (latestMin + (downFrac * (latestMax - latestMin)).roundToLong())
+                            .coerceIn(latestMin, latestMax)
+
+                        isScrubbing = true
+                        draftMs = initialMs
+                        activeTier = ScrubSpeedTier.FULL
+                        latestOnScrubChange?.invoke(initialMs)
+                        haptics.microTick()
+                        down.consume()
+
+                        var prevX = down.position.x
+                        var currentMs = initialMs
+                        var currentTier = ScrubSpeedTier.FULL
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                change.consume()
+                                val dyDp = abs(change.position.y - centerY) / localDensity.density
+                                val nextTier = ScrubbingPolicy.resolveTier(dyDp)
+                                if (nextTier != currentTier) {
+                                    currentTier = nextTier
+                                    activeTier = nextTier
+                                    haptics.microTick()
+                                }
+                                val dx = change.position.x - prevX
+                                prevX = change.position.x
+                                if (dx != 0f) {
+                                    currentMs = ScrubbingPolicy.applyIncrementalDelta(
+                                        currentMs = currentMs,
+                                        deltaFraction = dx / usableWidth,
+                                        minMs = latestMin,
+                                        maxMs = latestMax,
+                                        tier = currentTier,
+                                    )
+                                    draftMs = currentMs
+                                    latestOnScrubChange?.invoke(currentMs)
+                                }
+                            }
+                        } finally {
+                            isScrubbing = false
+                            activeTier = ScrubSpeedTier.FULL
+                            latestOnScrubChange?.invoke(null)
+                            latestOnSeekTo(currentMs)
+                        }
+                    }
+                },
+        ) {
+            val padPx = 8.dp.toPx()
+            val trackH = trackHeightDp.toPx()
+            val thumbR = thumbRadiusDp.toPx()
+            val usableW = (size.width - padPx * 2f).coerceAtLeast(1f)
+            val centerY = size.height * 0.5f
+            val topY = centerY - trackH * 0.5f
+            val corner = CornerRadius(trackH * 0.5f, trackH * 0.5f)
+
+            // 1. Base inactive rounded track (zero trailing dot)
+            drawRoundRect(
+                color = inactiveColor,
+                topLeft = Offset(padPx, topY),
+                size = Size(usableW, trackH),
+                cornerRadius = corner,
+            )
+
+            // 2. Subtle trim-range diagonal hatch markers at boundaries when track is trimmed
+            if (hasTrimRange) {
+                val hatchW = 14.dp.toPx().coerceAtMost(usableW * 0.08f)
+                val step = 4.dp.toPx()
+                var x = padPx + 2.dp.toPx()
+                while (x < padPx + hatchW) {
+                    drawLine(
+                        color = trimHatchColor,
+                        start = Offset(x, topY + trackH),
+                        end = Offset((x + trackH * 0.7f).coerceAtMost(padPx + hatchW), topY),
+                        strokeWidth = 1.2.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                    x += step
+                }
+                if (fullDurationMs > 0L && safeMax < fullDurationMs) {
+                    val endStart = padPx + usableW - hatchW
+                    var rx = endStart
+                    while (rx < padPx + usableW - 2.dp.toPx()) {
+                        drawLine(
+                            color = trimHatchColor,
+                            start = Offset(rx, topY + trackH),
+                            end = Offset((rx + trackH * 0.7f).coerceAtMost(padPx + usableW), topY),
+                            strokeWidth = 1.2.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                        rx += step
+                    }
+                }
+            }
+
+            // 3. Buffered progress layer
+            if (bufferedFraction > 0.001f) {
+                drawRoundRect(
+                    color = bufferedColor,
+                    topLeft = Offset(padPx, topY),
+                    size = Size((usableW * bufferedFraction).coerceAtLeast(trackH), trackH),
+                    cornerRadius = corner,
+                )
+            }
+
+            // 4. Played active progress layer
+            val activeW = usableW * playedFraction
+            if (activeW > 0.5f) {
+                drawRoundRect(
+                    color = activeColor,
+                    topLeft = Offset(padPx, topY),
+                    size = Size(activeW.coerceAtLeast(trackH), trackH),
+                    cornerRadius = corner,
+                )
+            }
+
+            // 5. Rounded thumb + soft press halo
+            val thumbCenter = Offset(padPx + activeW, centerY)
+            if (isScrubbing) {
+                drawCircle(
+                    color = thumbHaloColor,
+                    radius = thumbR * 1.9f,
+                    center = thumbCenter,
+                )
+            }
+            drawCircle(
+                color = activeColor,
+                radius = thumbR,
+                center = thumbCenter,
+            )
+        }
+    }
+}
+
+/**
+ * A-11: Localized progress section & tabular (`tnum`) time readouts collecting [PlaybackProgressState].
  */
 @Composable
 private fun PlaybackProgressSection(
     trackId: String,
+    trackTrimStartSec: Double,
+    trackTrimEndSec: Double,
+    trackFullDurationSec: Long,
     progressStateFlow: StateFlow<PlaybackProgressState>,
     onSeekTo: (Long) -> Unit,
 ) {
     val progress by progressStateFlow.collectAsStateWithLifecycle()
     val palette = BiliWaveTheme.colors
-
-    var isDraggingSlider by remember(trackId) { mutableStateOf(false) }
-    var sliderDraftMs by remember(trackId) { mutableLongStateOf(progress.currentPositionMs) }
+    var scrubbingPreviewMs by remember(trackId) { mutableStateOf<Long?>(null) }
 
     val minMs = progress.trimStartMs.coerceAtLeast(0L)
     val maxMs = progress.durationMs.coerceAtLeast(minMs + 1L)
-    val displayedMs = (if (isDraggingSlider) sliderDraftMs else progress.currentPositionMs).coerceIn(minMs, maxMs)
+    val displayedMs = (scrubbingPreviewMs ?: progress.currentPositionMs).coerceIn(minMs, maxMs)
+    val hasTrim = trackTrimStartSec > 0.0 || trackTrimEndSec > 0.0
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        Slider(
-            value = displayedMs.toFloat(),
-            valueRange = minMs.toFloat()..maxMs.toFloat(),
-            onValueChange = { rawValue ->
-                isDraggingSlider = true
-                sliderDraftMs = rawValue.toLong().coerceIn(minMs, maxMs)
-            },
-            onValueChangeFinished = {
-                val target = sliderDraftMs
-                isDraggingSlider = false
-                onSeekTo(target)
-            },
-            colors = SliderDefaults.colors(
-                thumbColor = palette.brandPrimary,
-                activeTrackColor = palette.brandPrimary,
-                inactiveTrackColor = palette.sliderInactiveTrack,
-            ),
+        BiliWaveSeekBar(
+            positionMs = progress.currentPositionMs,
+            bufferedPositionMs = progress.bufferedPositionMs,
+            minPositionMs = minMs,
+            durationMs = maxMs,
+            fullDurationMs = trackFullDurationSec * 1000L,
+            hasTrimRange = hasTrim,
+            onScrubPositionChange = { scrubbingPreviewMs = it },
+            onSeekTo = onSeekTo,
         )
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
                 text = formatMs(displayedMs),
                 style = BiliWaveTextStyles.numericLabel,
-                color = palette.textSecondary,
+                color = if (scrubbingPreviewMs != null) palette.textPrimary else palette.textSecondary,
             )
             Text(
                 text = formatMs(maxMs),
@@ -1647,7 +3138,13 @@ fun PlaybackQueueBottomSheet(
     val items = playback.queue.items
     val source = playback.queue.source
     val palette = BiliWaveTheme.colors
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = rememberBiliWaveHaptics()
+    val scope = rememberCoroutineScope()
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
+
+    // Two-tier adaptive height: opens smoothly around ~62% and expands up to ~88% screen height.
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
     val currentIndex = playback.queue.currentIndex
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (currentIndex - 1).coerceAtLeast(0))
     var lastMode by remember { mutableStateOf(playback.playMode) }
@@ -1657,10 +3154,68 @@ fun PlaybackQueueBottomSheet(
     var showClearConfirmDialog by rememberSaveable { mutableStateOf(false) }
     val previewCount = remember(items) { items.count { it.isPreview } }
 
+    // Direct drag-to-reorder state
+    var draggingTrackId by remember { mutableStateOf<String?>(null) }
+    var draggingCurrentIndex by remember { mutableIntStateOf(-1) }
+    var draggingOffsetY by remember { mutableFloatStateOf(0f) }
+    val latestItems by rememberUpdatedState(items)
+    val latestOnMoveIndex by rememberUpdatedState(onMoveIndex)
+
+    // Auto-scroll list when dragging near top/bottom viewport edge
+    LaunchedEffect(draggingTrackId) {
+        if (draggingTrackId == null) return@LaunchedEffect
+        while (draggingTrackId != null) {
+            val info = listState.layoutInfo
+            val activeItem = info.visibleItemsInfo.firstOrNull { it.index == draggingCurrentIndex }
+            if (activeItem != null) {
+                val itemCenter = activeItem.offset + activeItem.size * 0.5f + draggingOffsetY
+                val edgeBand = 120f
+                val scrollDelta = when {
+                    itemCenter < info.viewportStartOffset + edgeBand -> -14f
+                    itemCenter > info.viewportEndOffset - edgeBand -> 14f
+                    else -> 0f
+                }
+                if (scrollDelta != 0f) {
+                    listState.scrollBy(scrollDelta)
+                }
+            }
+            delay(16L)
+        }
+    }
+
     LaunchedEffect(playback.playMode) {
         if (lastMode != playback.playMode) {
             lastMode = playback.playMode
             if (currentIndex in items.indices) listState.scrollToItem(currentIndex)
+        }
+    }
+
+    val isCurrentVisible by remember(currentIndex, items.size) {
+        derivedStateOf {
+            if (currentIndex !in items.indices) {
+                true
+            } else {
+                listState.layoutInfo.visibleItemsInfo.any { it.index == currentIndex }
+            }
+        }
+    }
+
+    // Floating overlay UndoBannerState (zero list jump)
+    var undoSeq by remember { mutableLongStateOf(0L) }
+    var lastUndoMsg by remember { mutableStateOf<String?>(null) }
+    if (undoMessage != lastUndoMsg) {
+        lastUndoMsg = undoMessage
+        if (!undoMessage.isNullOrBlank()) {
+            undoSeq++
+        }
+    }
+    val overlayUndoState = remember(undoMessage, undoActionLabel, undoSeq) {
+        undoMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+            UndoBannerState(
+                id = undoSeq,
+                message = msg,
+                actionLabel = undoActionLabel ?: "撤销",
+            )
         }
     }
 
@@ -1671,65 +3226,59 @@ fun PlaybackQueueBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(
+                    min = (screenHeightDp * 0.42f).coerceAtLeast(300.dp),
+                    max = (screenHeightDp * 0.86f).coerceAtLeast(420.dp),
+                )
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp),
+                .padding(bottom = 12.dp),
         ) {
-            if (!undoMessage.isNullOrBlank()) {
-                Surface(shape = RoundedCornerShape(BiliWaveRadius.Sm), color = palette.infoSoftContainer) {
-                    Row(Modifier.fillMaxWidth().padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(undoMessage, Modifier.weight(1f), color = palette.onInfoSoft)
-                        if (onUndo != null) {
-                            TextButton(onClick = onUndo) {
-                                Text(undoActionLabel ?: "撤销", color = palette.onInfoSoft)
-                            }
-                        }
-                        if (onDismissUndo != null) {
-                            IconButton(onClick = onDismissUndo) {
-                                Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = palette.onInfoSoft)
-                            }
-                        }
-                    }
-                }
-            }
-            // Sheet header: clickable PlayMode pill + QueueSource subtitle + Save/Clear actions
+            // Sheet header: decoupled PlayMode pill + QueueSource subtitle + Save/Clear actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    val modeTint = when (playback.playMode) {
-                        PlayMode.LIST_LOOP -> palette.accentInfo
-                        PlayMode.SHUFFLE -> palette.brandPrimary
-                        PlayMode.REPEAT_ONE -> palette.accentInfo
-                        PlayMode.ORDER_ONCE -> palette.textSecondary
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(BiliWaveRadius.Full),
-                        color = palette.surfaceSubtle,
-                        onClick = onCyclePlayMode,
+                    val modeEmphasized = playback.playMode == PlayMode.SHUFFLE || playback.playMode == PlayMode.REPEAT_ONE
+                    val modeIconTint = if (modeEmphasized) palette.brandPrimary else palette.textPrimary
+                    val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+                            .clip(pillShape)
+                            .clickable(role = Role.Button) {
+                                haptics.crispClick()
+                                onCyclePlayMode()
+                            },
+                        contentAlignment = Alignment.CenterStart,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(pillShape)
+                                .background(palette.surfaceRecessed)
+                                .border(0.75.dp, palette.borderHairline, pillShape)
+                                .padding(horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
                                 imageVector = playModeIcon(playback.playMode),
                                 contentDescription = playback.playMode.labelZh,
-                                tint = modeTint,
-                                modifier = Modifier.size(18.dp),
+                                tint = modeIconTint,
+                                modifier = Modifier.size(16.dp),
                             )
                             Text(
                                 text = "${playback.playMode.labelZh} (${items.size})",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = palette.textPrimary,
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
                             )
                         }
                     }
-                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = source.displayOrigin(),
                         style = MaterialTheme.typography.bodySmall,
@@ -1775,9 +3324,9 @@ fun PlaybackQueueBottomSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
             HorizontalDivider(color = palette.borderSubtle)
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             if (items.isEmpty()) {
                 Box(
@@ -1790,100 +3339,234 @@ fun PlaybackQueueBottomSheet(
                         text = "当前播放队列为空，可在曲库或歌单中选择曲目播放或插队",
                         color = palette.textMuted,
                         style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center,
                     )
                 }
             } else {
-                LazyColumn(
-                    state = listState,
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 420.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                        .weight(1f, fill = false),
                 ) {
-                    itemsIndexed(
-                        items = items,
-                        key = { _, item -> item.id },
-                        contentType = { _, _ -> "queue_item" },
-                    ) { index, item ->
-                        val isCurrent = index == playback.queue.currentIndex
-                        var showReorderMenu by remember(item.id) { mutableStateOf(false) }
-                        BiliWaveSwipeActionRow(
-                            rowKey = "queue_${item.id}",
-                            endToStart = SwipeAction(
-                                "移出队列", Icons.Rounded.DeleteSweep, palette.accentWarning, destructive = true,
-                            ) { onRemoveIndex(index) },
-                        ) {
-                            BiliWaveTrackRow(
-                                title = item.playbackTitle,
-                                titleSuffix = item.playbackPartSuffix,
-                                subtitle = item.artist,
-                                coverUrl = item.cover,
-                                isPlayingCurrent = isCurrent,
-                                compact = true,
-                                badgeText = if (isCurrent) {
-                                    if (playback.isPlaying) "播放中" else "当前"
-                                } else {
-                                    null
-                                },
-                                onClick = { onSelectIndex(index) },
-                                trailingContent = {
-                                    Box {
-                                        IconButton(
-                                            onClick = { showReorderMenu = true },
-                                            modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
-                                        ) {
-                                            Icon(
-                                                Icons.Rounded.MoreVert,
-                                                contentDescription = "调序",
-                                                tint = if (isCurrent) palette.onBrandSoft else palette.textMuted,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                        }
-                                        DropdownMenu(
-                                            expanded = showReorderMenu,
-                                            onDismissRequest = { showReorderMenu = false },
-                                        ) {
-                                            DropdownMenuItem(
-                                                text = { Text("置顶为下一首") },
-                                                enabled = !isCurrent && index != currentIndex + 1,
-                                                onClick = {
-                                                    showReorderMenu = false
-                                                    onMoveToNext(index)
-                                                },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("上移") },
-                                                enabled = index > 0,
-                                                onClick = {
-                                                    showReorderMenu = false
-                                                    onMoveIndex(index, index - 1)
-                                                },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("下移") },
-                                                enabled = index < items.lastIndex,
-                                                onClick = {
-                                                    showReorderMenu = false
-                                                    onMoveIndex(index, index + 1)
-                                                },
-                                            )
-                                        }
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(bottom = 56.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        itemsIndexed(
+                            items = items,
+                            key = { _, item -> item.id },
+                            contentType = { _, _ -> "queue_item" },
+                        ) { index, item ->
+                            val isCurrent = index == playback.queue.currentIndex
+                            val isDragging = draggingTrackId == item.id
+                            var showReorderMenu by remember(item.id) { mutableStateOf(false) }
+
+                            val itemModifier = if (isDragging) {
+                                Modifier
+                                    .zIndex(2f)
+                                    .graphicsLayer {
+                                        translationY = draggingOffsetY
+                                        scaleX = if (reducedMotion) 1f else 1.02f
+                                        scaleY = if (reducedMotion) 1f else 1.02f
+                                        shadowElevation = 12f
                                     }
-                                    IconButton(
-                                        onClick = { onRemoveIndex(index) },
-                                        modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.Close,
-                                            contentDescription = "从队列移除",
-                                            tint = if (isCurrent) palette.onBrandSoft else palette.textMuted,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
-                                },
-                            )
+                            } else {
+                                Modifier.animateItem(
+                                    placementSpec = BiliWaveMotion.spatialSnappySpec<IntOffset>(reducedMotion),
+                                )
+                            }
+
+                            Box(modifier = itemModifier) {
+                                BiliWaveSwipeActionRow(
+                                    rowKey = "queue_${item.id}",
+                                    enabled = draggingTrackId == null,
+                                    endToStart = SwipeAction(
+                                        "移出队列",
+                                        Icons.Rounded.DeleteSweep,
+                                        palette.accentWarning,
+                                        destructive = true,
+                                    ) { onRemoveIndex(index) },
+                                ) {
+                                    BiliWaveTrackRow(
+                                        title = item.playbackTitle,
+                                        titleSuffix = item.playbackPartSuffix,
+                                        subtitle = item.artist,
+                                        coverUrl = item.cover,
+                                        isPlayingCurrent = isCurrent,
+                                        isAudioPlaying = playback.isPlaying,
+                                        compact = true,
+                                        badgeText = if (isCurrent) {
+                                            if (playback.isPlaying) "播放中" else "当前"
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            haptics.crispClick()
+                                            onSelectIndex(index)
+                                        },
+                                        trailingContent = {
+                                            // Direct drag-to-reorder handle (44dp touch target)
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(BiliWaveSpacing.MinTouchTarget)
+                                                    .pointerInput(item.id) {
+                                                        detectVerticalDragGestures(
+                                                            onDragStart = {
+                                                                val startIdx = latestItems.indexOfFirst { it.id == item.id }
+                                                                if (startIdx >= 0) {
+                                                                    draggingTrackId = item.id
+                                                                    draggingCurrentIndex = startIdx
+                                                                    draggingOffsetY = 0f
+                                                                    haptics.dragStart()
+                                                                }
+                                                            },
+                                                            onVerticalDrag = { change, dragAmount ->
+                                                                if (draggingTrackId != item.id) return@detectVerticalDragGestures
+                                                                change.consume()
+                                                                draggingOffsetY += dragAmount
+                                                                val currentIdx = draggingCurrentIndex
+                                                                val visibleItem = listState.layoutInfo.visibleItemsInfo
+                                                                    .firstOrNull { it.index == currentIdx }
+                                                                val stepPx = ((visibleItem?.size ?: 160) + 4).toFloat()
+                                                                val targetIdx = QueueReorderPolicy.computeTargetIndex(
+                                                                    currentIndex = currentIdx,
+                                                                    dragOffsetPx = draggingOffsetY,
+                                                                    itemStepPx = stepPx,
+                                                                    itemCount = latestItems.size,
+                                                                )
+                                                                if (targetIdx != currentIdx) {
+                                                                    latestOnMoveIndex(currentIdx, targetIdx)
+                                                                    draggingOffsetY -= (targetIdx - currentIdx) * stepPx
+                                                                    draggingCurrentIndex = targetIdx
+                                                                    haptics.microTick()
+                                                                }
+                                                            },
+                                                            onDragEnd = {
+                                                                draggingTrackId = null
+                                                                draggingCurrentIndex = -1
+                                                                draggingOffsetY = 0f
+                                                            },
+                                                            onDragCancel = {
+                                                                draggingTrackId = null
+                                                                draggingCurrentIndex = -1
+                                                                draggingOffsetY = 0f
+                                                            },
+                                                        )
+                                                    },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DragHandle,
+                                                    contentDescription = "拖动排序",
+                                                    tint = if (isDragging) {
+                                                        palette.brandPrimary
+                                                    } else if (isCurrent) {
+                                                        palette.onBrandSoft
+                                                    } else {
+                                                        palette.textMuted
+                                                    },
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                            Box {
+                                                IconButton(
+                                                    onClick = { showReorderMenu = true },
+                                                    modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.MoreVert,
+                                                        contentDescription = "调序",
+                                                        tint = if (isCurrent) palette.onBrandSoft else palette.textMuted,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                                DropdownMenu(
+                                                    expanded = showReorderMenu,
+                                                    onDismissRequest = { showReorderMenu = false },
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("置顶为下一首") },
+                                                        enabled = !isCurrent && index != currentIndex + 1,
+                                                        onClick = {
+                                                            haptics.crispClick()
+                                                            showReorderMenu = false
+                                                            onMoveToNext(index)
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("上移") },
+                                                        enabled = index > 0,
+                                                        onClick = {
+                                                            haptics.microTick()
+                                                            showReorderMenu = false
+                                                            onMoveIndex(index, index - 1)
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("下移") },
+                                                        enabled = index < items.lastIndex,
+                                                        onClick = {
+                                                            haptics.microTick()
+                                                            showReorderMenu = false
+                                                            onMoveIndex(index, index + 1)
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("从队列移出", color = palette.accentError) },
+                                                        onClick = {
+                                                            haptics.crispClick()
+                                                            showReorderMenu = false
+                                                            onRemoveIndex(index)
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
+
+                    // Floating "定位当前" pill when current track scrolls out of viewport
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isCurrentVisible && currentIndex in items.indices,
+                        enter = fadeIn(BiliWaveMotion.effectQuickSpec(reducedMotion)) +
+                            slideInVertically(BiliWaveMotion.spatialSnappySpec<IntOffset>(reducedMotion)) { it / 2 },
+                        exit = fadeOut(BiliWaveMotion.effectQuickSpec(reducedMotion)) +
+                            slideOutVertically(BiliWaveMotion.spatialSnappySpec<IntOffset>(reducedMotion)) { it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 4.dp, bottom = if (overlayUndoState != null) 62.dp else 8.dp),
+                    ) {
+                        CompactActionPill(
+                            label = "定位当前",
+                            leadingIcon = Icons.Rounded.MyLocation,
+                            containerColor = palette.surfaceElevated,
+                            contentColor = palette.textPrimary,
+                            borderColor = palette.borderHairline,
+                            pillHeightDp = 36,
+                            horizontalPaddingDp = 14,
+                            onClick = {
+                                haptics.crispClick()
+                                scope.launch {
+                                    listState.animateScrollToItem((currentIndex - 1).coerceAtLeast(0))
+                                }
+                            },
+                        )
+                    }
+
+                    // Overlay BiliWaveUndoBanner: floats cleanly over bottom without shifting list items
+                    BiliWaveUndoBanner(
+                        state = overlayUndoState,
+                        onUndo = { onUndo?.invoke() },
+                        onDismiss = { onDismissUndo?.invoke() },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 4.dp),
+                    )
                 }
             }
         }
@@ -1914,19 +3597,19 @@ fun PlaybackQueueBottomSheet(
                 }
             },
             confirmButton = {
-                Button(
+                BiliWavePrimaryButton(
+                    text = "保存",
                     onClick = {
                         val trimmed = savePlaylistName.trim()
                         if (trimmed.isNotEmpty()) {
+                            haptics.crispClick()
                             onSaveAsPlaylist(trimmed)
                             showSavePlaylistDialog = false
                             savePlaylistName = ""
                         }
                     },
                     enabled = savePlaylistName.isNotBlank(),
-                ) {
-                    Text("保存")
-                }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { showSavePlaylistDialog = false }) {
@@ -1942,19 +3625,20 @@ fun PlaybackQueueBottomSheet(
             title = { Text("清空当前播放队列？") },
             text = {
                 Text(
-                    text = "仅清空当前临时待播列表，不会删除曲库中的曲目或任何已保存的歌单。",
+                    text = "仅清空当前播放队列，不会删除曲库中的曲目或任何已保存的歌单。",
                     color = palette.textSecondary,
                 )
             },
             confirmButton = {
-                Button(
+                BiliWaveDestructiveButton(
+                    text = "确认清空",
+                    filled = true,
                     onClick = {
+                        haptics.errorReject()
                         showClearConfirmDialog = false
                         onClearQueue()
                     },
-                ) {
-                    Text("确认清空")
-                }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { showClearConfirmDialog = false }) {
@@ -1979,6 +3663,7 @@ private fun LyricsManagerDialog(
     onImportTrack: () -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
+    val haptics = rememberBiliWaveHaptics()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var searchQuery by rememberSaveable(track.id) { mutableStateOf(track.lyricsTitle) }
     var customLrc by rememberSaveable(track.id) { mutableStateOf("") }
@@ -2005,26 +3690,18 @@ private fun LyricsManagerDialog(
                             modifier = Modifier.padding(12.dp),
                         )
                     }
-                    Button(
+                    BiliWavePrimaryButton(
+                        text = "加入曲库以自定义歌词",
+                        leadingIcon = Icons.Rounded.Add,
                         onClick = onImportTrack,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = BiliWaveSpacing.MinTouchTarget),
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("加入曲库以自定义歌词")
-                    }
-                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    BiliWaveSecondaryButton(
+                        text = "重新匹配试听歌词",
+                        leadingIcon = Icons.Rounded.Refresh,
                         onClick = onDeleteAndRefresh,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = BiliWaveSpacing.MinTouchTarget),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("重新匹配试听歌词")
-                    }
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 } else {
                     BiliWaveSegmentedControl(
                         options = listOf("搜词换词", "粘贴歌词"),
@@ -2055,17 +3732,13 @@ private fun LyricsManagerDialog(
                                 shape = RoundedCornerShape(BiliWaveRadius.Sm),
                                 modifier = Modifier.weight(1f),
                             )
-                            FilledTonalButton(
+                            BiliWaveSecondaryButton(
+                                text = if (isSearching) "…" else "搜词",
+                                leadingIcon = if (isSearching) null else Icons.Rounded.Search,
                                 onClick = submitSearch,
                                 enabled = !isSearching,
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
-                                if (isSearching) {
-                                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                                } else {
-                                    Icon(Icons.Rounded.Search, contentDescription = "搜词")
-                                }
-                            }
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            )
                         }
 
                         if (lyricSearchResults.isEmpty()) {
@@ -2090,42 +3763,47 @@ private fun LyricsManagerDialog(
                                     key = { idx, item -> "${idx}_${item.id}" },
                                     contentType = { _, _ -> "lyric_candidate" },
                                 ) { _, cand ->
-                                    Surface(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(BiliWaveRadius.Sm),
-                                        color = palette.surfaceSubtle,
-                                        onClick = { onSelectCandidate(cand) },
-                                    ) {
-                                        Column(modifier = Modifier.padding(10.dp)) {
-                                            Text(
-                                                text = cand.title,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                color = palette.textPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = buildString {
-                                                    append(cand.artist)
-                                                    append(" · ")
-                                                    append(cand.source)
-                                                    if (cand.lineCount > 0) append(" · ${cand.lineCount}行")
-                                                    if (cand.hasTrans) append(" · 双语")
-                                                },
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = palette.accentInfo,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            if (cand.preview.isNotBlank()) {
-                                                Text(
-                                                    text = cand.preview,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = palette.textSecondary,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
+                                    val candShape = RoundedCornerShape(BiliWaveRadius.Sm)
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(candShape)
+                                            .background(palette.surfaceRecessed)
+                                            .border(0.5.dp, palette.borderSubtle, candShape)
+                                            .clickable(role = Role.Button) {
+                                                haptics.crispClick()
+                                                onSelectCandidate(cand)
                                             }
+                                            .padding(10.dp),
+                                    ) {
+                                        Text(
+                                            text = cand.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = buildString {
+                                                append(cand.artist)
+                                                append(" · ")
+                                                append(cand.source)
+                                                if (cand.lineCount > 0) append(" · ${cand.lineCount}行")
+                                                if (cand.hasTrans) append(" · 双语")
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.accentInfo,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (cand.preview.isNotBlank()) {
+                                            Text(
+                                                text = cand.preview,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = palette.textSecondary,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                         }
                                     }
                                 }
@@ -2141,27 +3819,23 @@ private fun LyricsManagerDialog(
                             shape = RoundedCornerShape(BiliWaveRadius.Sm),
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Button(
-                            onClick = { onSaveCustom(customLrc) },
+                        BiliWavePrimaryButton(
+                            text = "保存自定义歌词",
+                            onClick = {
+                                haptics.crispClick()
+                                onSaveCustom(customLrc)
+                            },
                             enabled = customLrc.isNotBlank(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = BiliWaveSpacing.MinTouchTarget),
-                        ) {
-                            Text("保存自定义歌词")
-                        }
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
 
-                    OutlinedButton(
+                    BiliWaveSecondaryButton(
+                        text = "删除缓存歌词并重新匹配",
+                        leadingIcon = Icons.Rounded.Refresh,
                         onClick = onDeleteAndRefresh,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = BiliWaveSpacing.MinTouchTarget),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("删除缓存歌词并重新匹配")
-                    }
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         },
@@ -2191,6 +3865,7 @@ fun TrimEditorDialog(
     onSave: (trimStart: Double, trimEnd: Double) -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
+    val haptics = rememberBiliWaveHaptics()
     var startInput by rememberSaveable(track.id) { mutableStateOf(formatTrimSec(track.trimStart)) }
     var endInput by rememberSaveable(track.id) { mutableStateOf(formatTrimSec(track.trimEnd)) }
     val canMarkCurrent = isCurrentTrack && progressStateFlow != null
@@ -2231,9 +3906,13 @@ fun TrimEditorDialog(
                     enabled = startValue != null,
                     canMarkCurrent = canMarkCurrent,
                     onDelta = { delta ->
+                        haptics.microTick()
                         startValue?.let { startInput = formatTrimSec((it + delta).coerceAtLeast(0.0)) }
                     },
-                    onMarkCurrent = { currentSec()?.let { startInput = formatTrimSec(it) } },
+                    onMarkCurrent = {
+                        haptics.crispClick()
+                        currentSec()?.let { startInput = formatTrimSec(it) }
+                    },
                 )
                 Text(
                     text = "终点（秒，0 表示完整结尾）",
@@ -2252,9 +3931,13 @@ fun TrimEditorDialog(
                     enabled = endValue != null,
                     canMarkCurrent = canMarkCurrent,
                     onDelta = { delta ->
+                        haptics.microTick()
                         endValue?.let { endInput = formatTrimSec((it + delta).coerceAtLeast(0.0)) }
                     },
-                    onMarkCurrent = { currentSec()?.let { endInput = formatTrimSec(it) } },
+                    onMarkCurrent = {
+                        haptics.crispClick()
+                        currentSec()?.let { endInput = formatTrimSec(it) }
+                    },
                 )
                 Text(
                     text = if (valid) {
@@ -2277,16 +3960,16 @@ fun TrimEditorDialog(
             }
         },
         confirmButton = {
-            Button(
+            BiliWavePrimaryButton(
+                text = "保存",
                 onClick = {
                     if (startValue != null && endValue != null) {
+                        haptics.crispClick()
                         onSave(startValue, endValue)
                     }
                 },
                 enabled = valid,
-            ) {
-                Text("保存")
-            }
+            )
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
@@ -2313,7 +3996,9 @@ private fun TrimAdjustRow(
                 onClick = { onDelta(delta) },
                 enabled = enabled,
                 contentPadding = PaddingValues(horizontal = 5.dp, vertical = 4.dp),
-                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 40.dp),
             ) {
                 Text(
                     text = if (delta > 0) "+${delta}s" else "${delta}s",
@@ -2341,9 +4026,23 @@ private fun TrimAdjustRow(
 private fun formatTrimSec(value: Double): String =
     String.format(Locale.US, "%.1f", value.coerceAtLeast(0.0))
 
+private fun extractDrawableBitmap(drawable: Drawable): Bitmap? {
+    if (drawable is BitmapDrawable) {
+        return drawable.bitmap
+    }
+    return runCatching {
+        drawable.toBitmap(
+            width = ArtworkAmbientExtractor.SAMPLE_DIMENSION,
+            height = ArtworkAmbientExtractor.SAMPLE_DIMENSION,
+            config = Bitmap.Config.ARGB_8888,
+        )
+    }.getOrNull()
+}
+
 /**
- * Real album / video cover artwork with optional crossfade, memory/disk caching via global
- * anti-hotlink Coil [coil.ImageLoader], and graceful gradient + music-note fallback.
+ * Real album / video cover artwork with Bilibili BFS WebP bucket downsampling, optional crossfade,
+ * zero-flash `placeholderMemoryCacheKey` handoff, neutral fallback (not overdrawn once loaded),
+ * and optional decoded [Bitmap] callback for [ArtworkAmbientExtractor].
  */
 @Composable
 fun ArtworkThumb(
@@ -2352,43 +4051,81 @@ fun ArtworkThumb(
     coverUrl: String? = null,
     cornerRadiusDp: Int = 12,
     contentDescription: String? = null,
-    enableCrossfade: Boolean = false,
+    enableCrossfade: Boolean = true,
+    placeholderMemoryCacheKey: String? = null,
+    memoryCacheKey: String? = null,
+    onBitmapLoaded: ((Bitmap) -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val reducedMotion = LocalReducedMotion.current
     val sizePx = with(LocalDensity.current) { sizeDp.dp.roundToPx().coerceAtLeast(1) }
     val palette = BiliWaveTheme.colors
-    val normalizedUrl = remember(coverUrl) { BiliImageHeaders.normalizeImageUrl(coverUrl) }
+    val normalizedUrl = remember(coverUrl, sizePx) {
+        BiliImageHeaders.normalizeImageUrl(coverUrl, sizePx, sizePx)
+    }
+    var imageReady by remember(normalizedUrl) { mutableStateOf(false) }
+    val latestOnBitmapLoaded by rememberUpdatedState(onBitmapLoaded)
+    val shape = RoundedCornerShape(cornerRadiusDp.dp)
 
     Box(
         modifier = modifier
             .size(sizeDp.dp)
-            .clip(RoundedCornerShape(cornerRadiusDp.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(palette.brandPrimaryFill, palette.accentViolet, palette.accentInfo),
-                ),
+            .clip(shape)
+            .then(
+                if (!imageReady) {
+                    Modifier.background(
+                        Brush.linearGradient(
+                            listOf(palette.surfaceRecessed, palette.surfaceElevated),
+                        ),
+                    )
+                } else {
+                    Modifier
+                },
             ),
         contentAlignment = Alignment.Center,
     ) {
-        // Keep the note visible underneath Coil throughout loading, failure and crossfade.
-        Icon(
-            imageVector = Icons.Rounded.MusicNote,
-            contentDescription = null,
-            tint = Color.White.copy(alpha = 0.92f),
-            modifier = Modifier.size((sizeDp * 0.46f).dp),
-        )
+        if (!imageReady) {
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = palette.textMuted.copy(alpha = 0.55f),
+                modifier = Modifier.size((sizeDp * 0.42f).dp),
+            )
+        }
         if (normalizedUrl != null) {
-            val request = remember(context, normalizedUrl, sizePx, enableCrossfade) {
+            val resolvedCrossfadeMs = if (enableCrossfade && !reducedMotion) 180 else 0
+            val resolvedMemoryKey = memoryCacheKey ?: normalizedUrl
+            val request = remember(
+                context,
+                normalizedUrl,
+                sizePx,
+                resolvedCrossfadeMs,
+                placeholderMemoryCacheKey,
+                resolvedMemoryKey,
+            ) {
                 ImageRequest.Builder(context)
                     .data(normalizedUrl)
                     .size(sizePx)
-                    .crossfade(if (enableCrossfade) 220 else 0)
+                    .memoryCacheKey(resolvedMemoryKey)
+                    .apply {
+                        if (!placeholderMemoryCacheKey.isNullOrBlank()) {
+                            placeholderMemoryCacheKey(placeholderMemoryCacheKey)
+                        }
+                    }
+                    .crossfade(resolvedCrossfadeMs)
                     .build()
             }
             AsyncImage(
                 model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
+                onSuccess = { state ->
+                    imageReady = true
+                    latestOnBitmapLoaded?.let { callback ->
+                        extractDrawableBitmap(state.result.drawable)?.let(callback)
+                    }
+                },
+                onError = { imageReady = false },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -2396,7 +4133,8 @@ fun ArtworkThumb(
 }
 
 /**
- * Circular user avatar for logged-in Bilibili accounts in Settings.
+ * Circular user avatar for logged-in Bilibili accounts in Settings,
+ * sized with explicit pixel decoding and BFS WebP downsampling.
  */
 @Composable
 fun UserAvatar(
@@ -2407,15 +4145,25 @@ fun UserAvatar(
 ) {
     val context = LocalContext.current
     val palette = BiliWaveTheme.colors
-    val normalizedUrl = remember(faceUrl) { BiliImageHeaders.normalizeImageUrl(faceUrl) }
+    val reducedMotion = LocalReducedMotion.current
+    val sizePx = with(LocalDensity.current) { sizeDp.dp.roundToPx().coerceAtLeast(1) }
+    val normalizedUrl = remember(faceUrl, sizePx) {
+        BiliImageHeaders.normalizeImageUrl(faceUrl, sizePx, sizePx)
+    }
     var imageLoaded by remember(normalizedUrl) { mutableStateOf(false) }
 
     Box(
         modifier = modifier
             .size(sizeDp.dp)
             .clip(CircleShape)
-            .background(
-                Brush.linearGradient(listOf(palette.brandPrimaryFill, palette.accentInfo)),
+            .then(
+                if (!imageLoaded) {
+                    Modifier.background(
+                        Brush.linearGradient(listOf(palette.brandPrimaryFill, palette.accentInfo)),
+                    )
+                } else {
+                    Modifier
+                },
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -2424,7 +4172,7 @@ fun UserAvatar(
             if (!initial.isNullOrBlank()) {
                 Text(
                     text = initial,
-                    color = Color.White,
+                    color = palette.onBrandPrimaryFill,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = (sizeDp * 0.4f).sp,
                 )
@@ -2432,16 +4180,18 @@ fun UserAvatar(
                 Icon(
                     imageVector = Icons.Rounded.Person,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = palette.onBrandPrimaryFill,
                     modifier = Modifier.size((sizeDp * 0.52f).dp),
                 )
             }
         }
         if (normalizedUrl != null) {
-            val request = remember(context, normalizedUrl) {
+            val crossfadeMs = if (reducedMotion) 0 else 200
+            val request = remember(context, normalizedUrl, sizePx, crossfadeMs) {
                 ImageRequest.Builder(context)
                     .data(normalizedUrl)
-                    .crossfade(220)
+                    .size(sizePx)
+                    .crossfade(crossfadeMs)
                     .build()
             }
             AsyncImage(
@@ -2462,33 +4212,46 @@ fun UserAvatar(
 @Composable
 private fun OffsetChip(label: String, onClick: () -> Unit) {
     val palette = BiliWaveTheme.colors
+    val chipShape = RoundedCornerShape(BiliWaveRadius.Xs)
     Box(
         modifier = Modifier
             .defaultMinSize(minWidth = 44.dp, minHeight = BiliWaveSpacing.MinTouchTarget)
-            .clip(RoundedCornerShape(BiliWaveRadius.Xs))
-            .clickable(onClick = onClick),
+            .clip(chipShape)
+            .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
-            shape = RoundedCornerShape(BiliWaveRadius.Xs),
-            color = palette.infoSoftContainer,
+        Box(
+            modifier = Modifier
+                .clip(chipShape)
+                .background(palette.surfaceRecessed)
+                .border(0.5.dp, palette.borderHairline, chipShape)
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = label,
                 style = BiliWaveTextStyles.numericLabelSmall,
-                color = palette.onInfoSoft,
+                color = palette.textPrimary,
                 maxLines = 1,
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
             )
         }
     }
 }
 
+/**
+ * Formats millisecond durations as `MM:SS` under 60 minutes and `H:MM:SS` at or above 60 minutes
+ * (`BiliWave 3.0` §4.2: prevents `419:38` formatting on long Bilibili compilations).
+ */
 fun formatMs(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
-    val min = totalSec / 60
-    val sec = totalSec % 60
-    return String.format(Locale.US, "%02d:%02d", min, sec)
+    val hours = totalSec / 3600L
+    val min = (totalSec % 3600L) / 60L
+    val sec = totalSec % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, min, sec)
+    } else {
+        String.format(Locale.US, "%02d:%02d", min, sec)
+    }
 }
 
 private fun formatSec(sec: Double): String = formatMs((sec * 1000.0).toLong())

@@ -410,8 +410,12 @@ data class PlaybackQueue(
 
     /**
      * Moves the item at [fromIndex] to [toIndex] while keeping the same logical current track.
-     * In both normal and shuffle modes the visible order becomes the canonical [originalItems]
-     * order so toggling shuffle off preserves the user's manual reorder (WYSIWYG).
+     *
+     * In non-shuffle modes the visible order is the canonical [originalItems] order so toggling
+     * shuffle off preserves the user's manual reorder (WYSIWYG). In [PlayMode.SHUFFLE] the
+     * canonical [originalItems] list MUST stay untouched: reordering is a session-only operation
+     * on the active shuffled list, and leaving shuffle must restore the pre-shuffle canonical
+     * order (L-08 / Batch V1).
      */
     fun moveItem(fromIndex: Int, toIndex: Int): PlaybackQueue {
         if (fromIndex !in items.indices || toIndex !in items.indices) return this
@@ -426,14 +430,15 @@ data class PlaybackQueue(
         return copy(
             items = nextItems,
             currentIndex = nextCurrentIndex,
-            originalItems = nextItems.toList(),
+            originalItems = if (playMode == PlayMode.SHUFFLE) originalItems else nextItems.toList(),
         )
     }
 
     /**
      * Moves the item at [index] immediately after the currently playing track. No-op when
      * [index] is already current or already the next item. Keeps [currentIndex] pinned to the
-     * same track and keeps the resulting visible order WYSIWYG in shuffle mode.
+     * same track. In [PlayMode.SHUFFLE] the canonical [originalItems] list is preserved so
+     * "play next" never destroys the pre-shuffle library order.
      */
     fun moveToPlayNext(index: Int): PlaybackQueue {
         if (index !in items.indices) return this
@@ -450,7 +455,7 @@ data class PlaybackQueue(
         return copy(
             items = nextItems,
             currentIndex = newCurrentIdx,
-            originalItems = nextItems.toList(),
+            originalItems = if (playMode == PlayMode.SHUFFLE) originalItems else nextItems.toList(),
         )
     }
 
@@ -496,6 +501,11 @@ data class PlaybackQueue(
         }
         val nextIndex = when {
             index < currentIndex -> currentIndex - 1
+            // L-08: removing the current tail track in list-loop/shuffle wraps to the head of
+            // the remaining queue instead of silently stepping BACK to the previous track.
+            // ORDER_ONCE keeps the previous item selected; the controller turns that into a
+            // clean paused "queue finished" state instead of replaying anything.
+            index == currentIndex && index == items.lastIndex && playMode != PlayMode.ORDER_ONCE -> 0
             index == currentIndex -> currentIndex.coerceAtMost(remaining.lastIndex)
             else -> currentIndex
         }

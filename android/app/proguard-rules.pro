@@ -33,31 +33,36 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 -keep,includedescriptorclasses class com.biliwave.android.**$$serializer { *; }
--keepclassmembers class com.biliwave.android.** {
-    *** Companion;
-}
--keepclasseswithmembers class com.biliwave.android.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
 -keep @kotlinx.serialization.Serializable class com.biliwave.android.** { *; }
--keep enum com.biliwave.android.core.QrLoginStatus { *; }
 -keepclassmembers @kotlinx.serialization.Serializable class com.biliwave.android.** {
+    *** Companion;
     <fields>;
     <init>(...);
 }
+-keepclasseswithmembers class com.biliwave.android.**$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep enum com.biliwave.android.core.QrLoginStatus { *; }
 
 # -----------------------------------------------------------------------------
-# 3. AndroidX Media3 (ExoPlayer, DASH, MediaSessionService, DataSource)
+# 3. AndroidX Media3 (Scoped rules; Media3 AAR ships its own consumer rules)
 # -----------------------------------------------------------------------------
--keep class androidx.media3.** { *; }
 -keep class com.biliwave.android.playback.BiliWavePlaybackService { *; }
+-keep class androidx.media3.exoplayer.dash.DashMediaSource$Factory {
+    public <init>(androidx.media3.datasource.DataSource$Factory);
+}
+-keepclassmembers class * extends androidx.media3.session.MediaSessionService {
+    public <init>();
+}
 -dontwarn androidx.media3.**
 
 # -----------------------------------------------------------------------------
-# 4. Coil & OkHttp / Okio
+# 4. Coil & OkHttp / Okio (Scoped rules; Coil AAR ships its own consumer rules)
 # -----------------------------------------------------------------------------
--keep class coil.** { *; }
--keep class coil3.** { *; }
+-keep class * implements coil.ImageLoaderFactory {
+    public coil.ImageLoader newImageLoader();
+}
+-keep class com.biliwave.android.BiliWaveApplication { *; }
 -keepnames class okhttp3.internal.publicsuffix.PublicSuffixDatabase
 -dontwarn okhttp3.**
 -dontwarn okio.**

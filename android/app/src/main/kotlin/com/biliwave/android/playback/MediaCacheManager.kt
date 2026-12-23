@@ -153,8 +153,9 @@ class MediaCacheManager(
     fun isTrackCached(track: TrackItem): Boolean {
         if (!track.localPath.isNullOrBlank()) return true
         val key = cacheKeyForTrack(track)
-        if (_cachedKeys.value.contains(key)) return true
-        return isKeyCachedOnDisk(key)
+        // F-03: UI/threads read ONLY the in-memory snapshot. Disk span scanning stays in
+        // `refreshStats()`/`computeStats()` on Dispatchers.IO, never on the main thread.
+        return _cachedKeys.value.contains(key)
     }
 
     fun isKeyCachedOnDisk(cacheKey: String): Boolean {

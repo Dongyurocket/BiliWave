@@ -5,6 +5,7 @@ import com.biliwave.android.playback.MediaCacheManager
 import com.biliwave.android.ui.theme.AppThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -53,7 +54,66 @@ class SettingsUxTest {
     }
 
     @Test
-    fun levelOneSettingsCopyContainsZeroEngineeringJargon() {
+    fun settingsOrganizedIntoFourMentalGroupsWithCorrectItemPlacement() {
+        val groups = SettingsMentalGroup.entries
+        assertEquals(4, groups.size)
+        assertEquals(
+            listOf("账号", "播放与缓存", "外观与交互", "关于与高级"),
+            groups.map { it.titleZh },
+        )
+        assertEquals(
+            listOf("播放与缓存", "外观与交互", "关于与高级"),
+            SettingsCopy.LEVEL_ONE_SECTION_HEADERS,
+        )
+        assertTrue(SettingsMentalGroup.PLAYBACK_CACHE.itemKeys.contains("battery_protection"))
+        assertTrue(SettingsMentalGroup.APPEARANCE_INTERACTION.itemKeys.contains("list_swipe"))
+        assertEquals(
+            listOf("backup", "check_update", "about_legal"),
+            SettingsMentalGroup.ABOUT_ADVANCED.itemKeys,
+        )
+    }
+
+    @Test
+    fun batteryProtectionStatusMapsEnabledAndDisabledCleanly() {
+        val enabled = resolveBatteryProtectionStatus(isIgnoringOptimizations = true)
+        assertTrue(enabled.isProtected)
+        assertEquals("已开启", enabled.badgeLabel)
+        assertTrue(enabled.subtitle.contains("白名单"))
+
+        val disabled = resolveBatteryProtectionStatus(isIgnoringOptimizations = false)
+        assertFalse(disabled.isProtected)
+        assertEquals("未开启", disabled.badgeLabel)
+        assertTrue(disabled.subtitle.contains("防止息屏"))
+    }
+
+    @Test
+    fun cacheUsageSummaryAndFractionFormatMbGbAndLimits() {
+        assertEquals(
+            "12 首 · 50.00 MB",
+            formatCacheUsageSummary(cachedCount = 12, cachedBytes = 50L * 1024L * 1024L),
+        )
+        assertEquals(
+            "80 首 · 1.50 GB",
+            formatCacheUsageSummary(cachedCount = 80, cachedBytes = 1536L * 1024L * 1024L),
+        )
+        assertEquals(
+            0.5f,
+            calculateCacheUsageFraction(
+                cachedBytes = 250L * 1024L * 1024L,
+                effectiveLimitMb = 500L,
+            )!!,
+            0.001f,
+        )
+        assertNull(
+            calculateCacheUsageFraction(
+                cachedBytes = 250L * 1024L * 1024L,
+                effectiveLimitMb = MediaCacheManager.UNLIMITED_CACHE_MB,
+            ),
+        )
+    }
+
+    @Test
+    fun levelOneAndBackupConfirmationCopyContainsZeroEngineeringJargonOrForbiddenGlossaryTerms() {
         val forbiddenTerms = listOf(
             "Keystore",
             "AES-GCM",
@@ -62,6 +122,7 @@ class SettingsUxTest {
             "DASH",
             "LRU",
             "library.json",
+            "local_path",
             "SESSDATA",
             "biliJct",
             "bili_jct",
@@ -72,24 +133,31 @@ class SettingsUxTest {
             "Material You",
             "Cookie",
             "JSON",
+            "播放列表",
             "语义主题与系统栏图标自适应对比度",
         )
 
-        val levelOneSamples = SettingsCopy.allLevelOneStrings() + listOf(
-            buildAccountDisplayTitle(hasCookie = false, user = null),
-            buildAccountDisplayTitle(
-                hasCookie = true,
-                user = BiliUserInfo(uname = "测试听众", vipType = 2, vipLabel = "年度大会员", level = 6),
-            ),
-            buildAccountDisplaySubtitle(hasCookie = false),
-            buildAccountDisplaySubtitle(hasCookie = true),
-            formatCacheUsageSummary(cachedCount = 12, cachedBytes = 50L * 1024L * 1024L),
-        ) + MediaCacheManager.CACHE_LIMIT_OPTIONS_MB.map(MediaCacheManager::formatCacheLimitLabel)
+        val userFacingSamples = SettingsCopy.allLevelOneStrings() +
+            SettingsCopy.allBackupAndConfirmationStrings() +
+            listOf(
+                buildAccountDisplayTitle(hasCookie = false, user = null),
+                buildAccountDisplayTitle(
+                    hasCookie = true,
+                    user = BiliUserInfo(uname = "测试听众", vipType = 2, vipLabel = "年度大会员", level = 6),
+                ),
+                buildAccountDisplaySubtitle(hasCookie = false),
+                buildAccountDisplaySubtitle(hasCookie = true),
+                formatCacheUsageSummary(cachedCount = 12, cachedBytes = 50L * 1024L * 1024L),
+                resolveBatteryProtectionStatus(isIgnoringOptimizations = true).badgeLabel,
+                resolveBatteryProtectionStatus(isIgnoringOptimizations = true).subtitle,
+                resolveBatteryProtectionStatus(isIgnoringOptimizations = false).badgeLabel,
+                resolveBatteryProtectionStatus(isIgnoringOptimizations = false).subtitle,
+            ) + MediaCacheManager.CACHE_LIMIT_OPTIONS_MB.map(MediaCacheManager::formatCacheLimitLabel)
 
-        for (text in levelOneSamples) {
+        for (text in userFacingSamples) {
             for (term in forbiddenTerms) {
                 assertFalse(
-                    "Level-1 settings copy must not contain '$term', found in: $text",
+                    "Settings copy must not contain '$term', found in: $text",
                     text.contains(term, ignoreCase = true),
                 )
             }

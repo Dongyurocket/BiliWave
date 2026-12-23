@@ -63,6 +63,7 @@ class TactileDepthThemeAndUiTest {
             "surfaceBase" to p.surfaceBase,
             "surfaceElevated" to p.surfaceElevated,
             "surfaceSubtle" to p.surfaceSubtle,
+            "surfaceRecessed" to p.surfaceRecessed,
             "surfaceFloating" to p.surfaceFloating.copy(alpha = 1f),
         )
         surfaces.forEach { (name, bg) ->
@@ -71,8 +72,11 @@ class TactileDepthThemeAndUiTest {
             assertWcagAA("dark textMuted on $name", p.textMuted, bg)
         }
 
+        assertWcagAA("dark onSurfaceFloating on surfaceFloating", p.onSurfaceFloating, p.surfaceFloating.copy(alpha = 1f))
         assertWcagAA("dark white on brandPrimaryFill", Color.White, p.brandPrimaryFill)
+        assertWcagAA("dark onErrorFill on errorFill", p.onErrorFill, p.errorFill)
         assertWcagAA("dark onBrandSoft on brandSoftContainer", p.onBrandSoft, p.brandSoftContainer)
+        assertWcagAA("dark navSelectedContent on brandSoftContainer", p.navSelectedContent, p.brandSoftContainer)
         assertWcagAA("dark onInfoSoft on infoSoftContainer", p.onInfoSoft, p.infoSoftContainer)
         assertWcagAA("dark onVioletSoft on violetSoftContainer", p.onVioletSoft, p.violetSoftContainer)
         assertWcagAA("dark onSuccessSoft on successSoftContainer", p.onSuccessSoft, p.successSoftContainer)
@@ -87,13 +91,14 @@ class TactileDepthThemeAndUiTest {
         val p = LightExtendedColors
         assertTrue("Light Toast surfaceFloating must be >= 94% opaque", p.surfaceFloating.alpha >= 0.94f)
         assertTrue("Light NavBar must be >= 95% opaque", p.navBarContainer.alpha >= 0.95f)
+        assertNotEquals("Light surfaceBase and surfaceElevated must remain distinct", p.surfaceBase, p.surfaceElevated)
 
         val surfaces = listOf(
             "bgCanvas" to p.bgCanvas,
             "surfaceBase" to p.surfaceBase,
             "surfaceElevated" to p.surfaceElevated,
             "surfaceSubtle" to p.surfaceSubtle,
-            "surfaceFloating" to p.surfaceFloating.copy(alpha = 1f),
+            "surfaceRecessed" to p.surfaceRecessed,
         )
         surfaces.forEach { (name, bg) ->
             assertWcagAA("light textPrimary on $name", p.textPrimary, bg)
@@ -101,8 +106,12 @@ class TactileDepthThemeAndUiTest {
             assertWcagAA("light textMuted on $name", p.textMuted, bg)
         }
 
+        // Porcelain 3.0 uses an inverted dark ink floating pill with high-contrast light text.
+        assertWcagAA("light onSurfaceFloating on inverted surfaceFloating", p.onSurfaceFloating, p.surfaceFloating.copy(alpha = 1f), minRatio = 7.0)
         assertWcagAA("light white on brandPrimaryFill", Color.White, p.brandPrimaryFill)
+        assertWcagAA("light onErrorFill on errorFill", p.onErrorFill, p.errorFill)
         assertWcagAA("light onBrandSoft on brandSoftContainer", p.onBrandSoft, p.brandSoftContainer)
+        assertWcagAA("light navSelectedContent on brandSoftContainer", p.navSelectedContent, p.brandSoftContainer)
         assertWcagAA("light onInfoSoft on infoSoftContainer", p.onInfoSoft, p.infoSoftContainer)
         assertWcagAA("light onVioletSoft on violetSoftContainer", p.onVioletSoft, p.violetSoftContainer)
         assertWcagAA("light onSuccessSoft on successSoftContainer", p.onSuccessSoft, p.successSoftContainer)
@@ -166,18 +175,21 @@ class TactileDepthThemeAndUiTest {
 
     @Test
     fun typographyDefinesCalibratedScaleAndTabularNumericStyles() {
-        assertEquals(26f, BiliWaveTypography.headlineMedium.fontSize.value, 0.01f)
-        assertEquals(20f, BiliWaveTypography.titleLarge.fontSize.value, 0.01f)
-        assertEquals(15.5f, BiliWaveTypography.titleMedium.fontSize.value, 0.01f)
+        assertEquals(28f, BiliWaveTypography.headlineLarge.fontSize.value, 0.01f)
+        assertEquals(24f, BiliWaveTypography.headlineMedium.fontSize.value, 0.01f)
+        assertEquals(21f, BiliWaveTypography.titleLarge.fontSize.value, 0.01f)
+        assertEquals(16f, BiliWaveTypography.titleMedium.fontSize.value, 0.01f)
         assertEquals(14.5f, BiliWaveTypography.titleSmall.fontSize.value, 0.01f)
         assertEquals(15f, BiliWaveTypography.bodyLarge.fontSize.value, 0.01f)
         assertEquals(13.5f, BiliWaveTypography.bodyMedium.fontSize.value, 0.01f)
-        assertEquals(12.5f, BiliWaveTypography.bodySmall.fontSize.value, 0.01f)
+        assertEquals(12f, BiliWaveTypography.bodySmall.fontSize.value, 0.01f)
         assertEquals(13.5f, BiliWaveTypography.labelLarge.fontSize.value, 0.01f)
         assertEquals(12f, BiliWaveTypography.labelMedium.fontSize.value, 0.01f)
         assertEquals(11f, BiliWaveTypography.labelSmall.fontSize.value, 0.01f)
         assertEquals("tnum", BiliWaveTextStyles.numericLabel.fontFeatureSettings)
         assertEquals("tnum", BiliWaveTextStyles.numericLabelSmall.fontFeatureSettings)
+        assertEquals(BiliWaveTextStyles.lyricActive.fontSize, BiliWaveTextStyles.lyricInactive.fontSize)
+        assertEquals(BiliWaveTextStyles.lyricActive.lineHeight, BiliWaveTextStyles.lyricInactive.lineHeight)
     }
 
     @Test

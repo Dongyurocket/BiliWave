@@ -3,6 +3,8 @@ package com.biliwave.android.playback
 import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -10,19 +12,23 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaController
+import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionToken
 import com.biliwave.android.core.BiliWaveCoreGateway
 import com.biliwave.android.core.LyricDocument
 import com.biliwave.android.core.LyricLineItem
 import com.biliwave.android.core.PREVIEW_ID_PREFIX
 import com.biliwave.android.core.PlayMode
+import com.biliwave.android.core.QueueModeOverride
 import com.biliwave.android.core.ResolvedStream
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.core.TrackPatch
 import com.biliwave.android.core.playbackLyrics
 import com.biliwave.android.core.playbackTitle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,14 +42,17 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.biliwave_ffi.FfiException
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -60,7 +69,35 @@ data class PersistedPlaybackSnapshot(
     val sourceLabel: String = "",
     val playModeWire: String? = null,
     val isModeOverride: Boolean = false,
-)
+    val modeOverrideKind: String? = null,
+    val modeOverrideId: String = "",
+) {
+    /** Rebuilds explicit [QueueModeOverride] provenance, tolerating pre-V1 snapshots. */
+    fun queueModeOverride(): QueueModeOverride = when (modeOverrideKind) {
+        MODE_OVERRIDE_PLAYLIST -> QueueModeOverride.PlaylistDefault(modeOverrideId)
+        MODE_OVERRIDE_COLLECTION -> QueueModeOverride.CollectionGuard(modeOverrideId)
+        MODE_OVERRIDE_NONE -> QueueModeOverride.None
+        else -> if (isModeOverride) QueueModeOverride.PlaylistDefault("") else QueueModeOverride.None
+    }
+
+    companion object {
+        const val MODE_OVERRIDE_NONE = "none"
+        const val MODE_OVERRIDE_PLAYLIST = "playlist_default"
+        const val MODE_OVERRIDE_COLLECTION = "collection_guard"
+
+        fun modeOverrideKindOf(override: QueueModeOverride): String = when (override) {
+            QueueModeOverride.None -> MODE_OVERRIDE_NONE
+            is QueueModeOverride.PlaylistDefault -> MODE_OVERRIDE_PLAYLIST
+            is QueueModeOverride.CollectionGuard -> MODE_OVERRIDE_COLLECTION
+        }
+
+        fun modeOverrideIdOf(override: QueueModeOverride): String = when (override) {
+            QueueModeOverride.None -> ""
+            is QueueModeOverride.PlaylistDefault -> override.playlistId
+            is QueueModeOverride.CollectionGuard -> override.collectionKey
+        }
+    }
+}
 
 /**
  * Storage seam for [PersistedPlaybackSnapshot] (SharedPreferences on Android, in-memory in JVM tests).
@@ -86,6 +123,8 @@ private class SharedPreferencesPlaybackStateStorage(
             .putString(KEY_LAST_QUEUE_SOURCE_LABEL, snapshot.sourceLabel)
             .putString(KEY_LAST_PLAY_MODE, snapshot.playModeWire)
             .putBoolean(KEY_MODE_OVERRIDE, snapshot.isModeOverride)
+            .putString(KEY_MODE_OVERRIDE_KIND, snapshot.modeOverrideKind)
+            .putString(KEY_MODE_OVERRIDE_ID, snapshot.modeOverrideId)
             .apply()
     }
 
@@ -105,6 +144,8 @@ private class SharedPreferencesPlaybackStateStorage(
             sourceLabel = prefs.getString(KEY_LAST_QUEUE_SOURCE_LABEL, "").orEmpty(),
             isModeOverride = prefs.getBoolean(KEY_MODE_OVERRIDE, false),
             playModeWire = prefs.getString(KEY_LAST_PLAY_MODE, null),
+            modeOverrideKind = prefs.getString(KEY_MODE_OVERRIDE_KIND, null),
+            modeOverrideId = prefs.getString(KEY_MODE_OVERRIDE_ID, "").orEmpty(),
         )
     }
 
@@ -118,6 +159,8 @@ private class SharedPreferencesPlaybackStateStorage(
         private const val KEY_LAST_QUEUE_SOURCE_ID = "last_queue_source_id"
         private const val KEY_LAST_QUEUE_SOURCE_LABEL = "last_queue_source_label"
         private const val KEY_MODE_OVERRIDE = "is_mode_override"
+        private const val KEY_MODE_OVERRIDE_KIND = "mode_override_kind"
+        private const val KEY_MODE_OVERRIDE_ID = "mode_override_id"
         private const val KEY_LAST_PLAY_MODE = "last_play_mode"
     }
 }
@@ -187,6 +230,13 @@ class PlaybackController internal constructor(
     private val connectServiceOnDemand: Boolean = true,
     private val stateStorage: PlaybackStateStorage? = appContext?.let { SharedPreferencesPlaybackStateStorage(it) },
     private val nanoTime: () -> Long = System::nanoTime,
+    /**
+     * Monotonic clock used by the sleep timer so device deep sleep never stretches the countdown
+     * (`L-07`). JVM tests inject a fake clock; production uses [SystemClock.elapsedRealtime].
+     */
+    private val elapsedRealtime: () -> Long = {
+        if (appContext == null) System.nanoTime() / 1_000_000L else SystemClock.elapsedRealtime()
+    },
     private val mediaUri: (TrackItem) -> Uri? = ::trackUri,
 ) {
     constructor(
@@ -220,12 +270,69 @@ class PlaybackController internal constructor(
 
     @Volatile
     private var mediaController: Player? = null
-    var isModeOverride: Boolean = false
-        private set
+
+    /**
+     * Explicit queue-mode provenance (`L-08`) replacing the ambiguous boolean flag so a
+     * playlist default or a collection anti-shuffle guard can never be confused with each other.
+     */
+    private var modeOverride: QueueModeOverride = QueueModeOverride.None
+
+    val currentModeOverride: QueueModeOverride
+        get() = modeOverride
+
+    val isModeOverride: Boolean
+        get() = modeOverride.isActive
+
+    /**
+     * Monotonic transition generation (`L-03`). Every path that changes the target track bumps it
+     * and cancels in-flight play/recovery jobs, so a slow 403 heal for the previous track can
+     * never overwrite the new track's state or resume audio against the user's intent.
+     */
+    private val transitionGeneration = AtomicLong(0L)
+
+    private val failureBreaker = ConsecutiveFailureCircuitBreaker()
+
+    @Volatile
+    private var connectionDeferred: CompletableDeferred<Player?> = CompletableDeferred()
+
+    private val _highPrecisionProgress = MutableStateFlow(false)
+
+    val isHighPrecisionProgressEnabled: Boolean
+        get() = _highPrecisionProgress.value
+
+    /**
+     * Enables/disables 100ms lyric-sync progress sampling (`Batch V6 §4.2 / §6.3`).
+     *
+     * Expanded full-screen Now-Playing turns this on for responsive lyric follow-along; collapsed
+     * or background states turn it off to revert to the 500ms power-saving cadence. Paused state
+     * stays fully suspended with zero wakeups regardless of this flag.
+     */
+    fun setHighPrecisionProgress(enabled: Boolean) {
+        _highPrecisionProgress.value = enabled
+    }
+
+    internal fun currentProgressPollIntervalMs(): Long =
+        if (_highPrecisionProgress.value) HIGH_PRECISION_PROGRESS_POLL_INTERVAL_MS else PROGRESS_POLL_INTERVAL_MS
+
+    private data class PendingPlaybackIntent(
+        val queue: PlaybackQueue,
+        val initialPositionMs: Long,
+        val autoPlay: Boolean,
+    )
+
+    private var pendingPlaybackIntent: PendingPlaybackIntent? = null
+
+    /**
+     * In-process playback is a pure JVM test double. Production (`appContext != null`) NEVER
+     * fakes "playing" audio: a missing MediaController surfaces a retryable error instead (`L-07`).
+     */
+    private val allowsInProcessFallback: Boolean = appContext == null
 
     private var pendingSeekUntilNs: Long? = null
     private var replacingCurrent = false
     private var resolving = false
+    /** True while a track failure is retrying/exhausted: player events must not clear the error. */
+    private var streamFailurePending = false
     private var lyricOffsetJob: Job? = null
     private val offsetMutex = Mutex()
     private val pendingOffsets = mutableMapOf<String, Double>()
@@ -237,9 +344,13 @@ class PlaybackController internal constructor(
     private var playJob: Job? = null
     private var lyricsJob: Job? = null
     private var recoveryJob: Job? = null
+    private var preResolveJob: Job? = null
+    private var preResolveGeneration: Long = -1L
+    private var preResolveTargetId: String? = null
     private var sleepTimerJob: Job? = null
     private var simPlaybackActive: Boolean = false
     private var knownTracksById: Map<String, TrackItem> = emptyMap()
+    private val controllerResolvedIds = mutableSetOf<String>()
     /** Media3 still reports the legacy preview mediaId after an in-place promotion. */
     private val mediaIdToCanonicalTrackId = mutableMapOf<String, String>()
     private val canonicalTrackIdToMediaId = mutableMapOf<String, String>()
@@ -264,7 +375,7 @@ class PlaybackController internal constructor(
 
     private fun acceptsPlayerEvent(): Boolean {
         val track = _state.value.currentTrack ?: return false
-        return !simPlaybackActive && !resolving && !replacingCurrent &&
+        return !simPlaybackActive && !resolving && !replacingCurrent && !streamFailurePending &&
             mediaIdMatchesTrack(mediaController?.currentMediaItem?.mediaId, track.id)
     }
 
@@ -274,6 +385,11 @@ class PlaybackController internal constructor(
             _state.update {
                 if (isPlaying) it.clearPlaybackNotice().copy(isPlaying = true)
                 else it.copy(isPlaying = false)
+            }
+            if (isPlaying) {
+                scheduleNextTrackPreResolveIfReady()
+            } else {
+                cancelPreResolve()
             }
         }
 
@@ -304,6 +420,9 @@ class PlaybackController internal constructor(
                 Player.STATE_READY -> {
                     val track = _state.value.currentTrack
                     track?.let { recoveryPolicy.reset(it.id) }
+                    // L-03: any actually playable track heals the consecutive-failure breaker.
+                    failureBreaker.onTrackReady()
+                    pendingPlaybackIntent = null
                     val bounds = track?.let { PlaybackQueue.computeTrimBoundsMs(it) } ?: TrimBoundsMs(0L, null)
                     val playerDur = mediaController?.duration?.takeIf { it > 0L } ?: 0L
                     val effEndMs = if (track != null) {
@@ -320,8 +439,12 @@ class PlaybackController internal constructor(
                             durationMs = effEndMs,
                         )
                     }
+                    if (mediaController?.isPlaying == true || _state.value.isPlaying) {
+                        scheduleNextTrackPreResolveIfReady()
+                    }
                 }
                 Player.STATE_ENDED -> {
+                    cancelPreResolve()
                     if (stopAfterCurrentTrack()) return
                     if (_state.value.playMode == PlayMode.ORDER_ONCE) {
                         mediaController?.pause()
@@ -337,7 +460,10 @@ class PlaybackController internal constructor(
                         _state.update { it.copy(isBuffering = false, isPlaying = false) }
                     }
                 }
-                Player.STATE_IDLE -> _state.update { it.copy(isBuffering = false) }
+                Player.STATE_IDLE -> {
+                    cancelPreResolve()
+                    _state.update { it.copy(isBuffering = false) }
+                }
             }
         }
 
@@ -349,12 +475,29 @@ class PlaybackController internal constructor(
     internal fun handleMediaItemTransition(rawMediaId: String, reason: Int, random: Random = Random.Default) {
         val mediaId = mediaIdToCanonicalTrackId[rawMediaId] ?: rawMediaId
         val prevTrackId = _state.value.currentTrack?.id
+        // Lazy promotion on single-track repeat: a still-preview item that has since been
+        // imported upgrades to the formal library identity without interrupting audio.
+        _state.value.currentTrack?.takeIf { it.isPreview }?.let { preview ->
+            knownTracksById.values.firstOrNull { candidate ->
+                !candidate.isPreview &&
+                    candidate.bvid == preview.bvid &&
+                    (preview.cid == 0L || candidate.cid == 0L || candidate.cid == preview.cid)
+            }?.let { real -> promotePreviewTrack(preview.id, real) }
+        }
 
         // AU-01: Track sleep-timer auto-stop so the transition preserves the notice and skips playCount++.
         val automatic = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
         val stoppedBySleepTimer = automatic && stopAfterCurrentTrack()
         if (mediaId != prevTrackId) {
+            // L-03: a real track change supersedes every in-flight recovery/load/pre-resolve generation,
+            // so a late 403 heal for the old track can never resume old audio or overwrite new state.
+            recoveryJob?.cancel()
+            recoveryJob = null
+            cancelPreResolve()
+            transitionGeneration.incrementAndGet()
+            resolving = false
+            pendingPlaybackIntent = null
             val currentQueue = _state.value.queue
             val prevIdx = currentQueue.currentIndex
             var syncedQueue = if (currentQueue.items.any { it.id == mediaId }) {
@@ -375,12 +518,18 @@ class PlaybackController internal constructor(
                 syncedQueue = syncedQueue.reshuffleTailAfterFirst(random)
                 mediaController?.let { syncControllerAroundCurrentItem(it, syncedQueue) }
             }
-            activateTrack(syncedQueue, rawMediaId, stoppedBySleepTimer)
+            activateTrack(
+                syncedQueue,
+                rawMediaId,
+                stoppedBySleepTimer,
+                countPlay = reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED,
+            )
         }
     }
 
     private fun stopAfterCurrentTrack(): Boolean {
         if (_sleepTimerState.value.option != SleepTimerOption.AFTER_CURRENT_TRACK) return false
+        cancelPreResolve()
         if (!simPlaybackActive) mediaController?.pause()
         clearSleepTimerInternal()
         _state.update {
@@ -394,12 +543,31 @@ class PlaybackController internal constructor(
         return true
     }
 
-    private fun activateTrack(syncedQueue: PlaybackQueue, rawMediaId: String, stoppedBySleepTimer: Boolean) {
+    private fun activateTrack(
+        syncedQueue: PlaybackQueue,
+        rawMediaId: String,
+        stoppedBySleepTimer: Boolean,
+        countPlay: Boolean = true,
+    ) {
+        var effectiveQueue = syncedQueue
+        val pendingPreview = effectiveQueue.currentTrack?.takeIf { it.isPreview }
+        if (pendingPreview != null) {
+            // Lazy promotion on auto-advance / switch-back: a preview that is now in the library
+            // upgrades in place to `biliwave://track/{id}` so caching and seek keep working.
+            knownTracksById.values.firstOrNull { candidate ->
+                !candidate.isPreview &&
+                    candidate.bvid == pendingPreview.bvid &&
+                    (pendingPreview.cid == 0L || candidate.cid == 0L || candidate.cid == pendingPreview.cid)
+            }?.let { real ->
+                promotePreviewTrack(pendingPreview.id, real)
+                effectiveQueue = _state.value.queue
+            }
+        }
         pendingSeekUntilNs = null
         cachedLyricTimesSec = emptyList()
-        val mediaId = syncedQueue.currentTrack?.id ?: return
+        val mediaId = effectiveQueue.currentTrack?.id ?: return
         recoveryPolicy.reset(mediaId)
-        val track = syncedQueue.currentTrack
+        val track = effectiveQueue.currentTrack
         val bounds = track?.let { PlaybackQueue.computeTrimBoundsMs(it) } ?: TrimBoundsMs(0L, null)
         val cachedQuality = StreamResolutionRegistry.getValid(mediaId)?.qualityLabel
             ?: StreamResolutionRegistry.getValid(rawMediaId)?.qualityLabel
@@ -409,7 +577,7 @@ class PlaybackController internal constructor(
         } ?: 0L
         _state.update {
             it.copy(
-                queue = syncedQueue,
+                queue = effectiveQueue,
                 lyrics = emptyList(),
                 lyricSource = "",
                 lyricOffsetSec = track?.lyricOffset ?: 0.0,
@@ -428,11 +596,44 @@ class PlaybackController internal constructor(
         )
         if (track != null) {
             loadLyricsForTrack(track)
-            if (!track.isPreview && !stoppedBySleepTimer) {
+            if (!track.isPreview && !stoppedBySleepTimer && countPlay) {
                 incrementTrackPlayCountAsync(track.id)
             }
-            persistLastPlaybackState(syncedQueue)
+            persistLastPlaybackState(effectiveQueue)
+            if (!stoppedBySleepTimer) {
+                scheduleNextTrackPreResolveIfReady()
+            }
         }
+    }
+
+    /**
+     * Selects [track] in a **paused** queue after a removal/edit: updates metadata, lyrics and
+     * progress bounds without ever auto-playing or incrementing `playCount` (`L-02`).
+     */
+    private fun applyPausedQueueSelection(queue: PlaybackQueue, track: TrackItem) {
+        val bounds = PlaybackQueue.computeTrimBoundsMs(track)
+        val endMs = TrimCoordinateMapper.effectiveEndMs(bounds, 0L, track.duration)
+        _state.update {
+            it.copy(
+                queue = queue,
+                isPlaying = false,
+                isBuffering = false,
+                qualityLabel = track.quality.orEmpty(),
+                lyrics = emptyList(),
+                lyricSource = "",
+                lyricOffsetSec = pendingOffsets[track.id] ?: track.lyricOffset ?: 0.0,
+                statusNotice = null,
+                isErrorNotice = false,
+            )
+        }
+        _progressState.value = PlaybackProgressState(
+            currentPositionMs = bounds.startMs,
+            bufferedPositionMs = bounds.startMs,
+            trimStartMs = bounds.startMs,
+            durationMs = endMs,
+            activeLyricIndex = -1,
+        )
+        loadLyricsForTrack(track)
     }
 
     private fun incrementTrackPlayCountAsync(trackId: String) {
@@ -450,6 +651,11 @@ class PlaybackController internal constructor(
         val ctx = appContext ?: return
         if (mediaController != null || connecting) return
         connecting = true
+        val activeDeferred = if (connectionDeferred.isCompleted) {
+            CompletableDeferred<Player?>().also { connectionDeferred = it }
+        } else {
+            connectionDeferred
+        }
         scope.launch {
             try {
                 val token = SessionToken(
@@ -459,6 +665,20 @@ class PlaybackController internal constructor(
                 val controller = MediaController.Builder(ctx, token).buildAsync().await()
                 attachPlayer(controller)
             } catch (_: Throwable) {
+                // L-07: cold-wake / service-not-yet-alive is a retryable error, never silent fake
+                // playback. A later attachPlayer automatically takes over the pending intent.
+                pendingPlaybackIntent?.let { intent ->
+                    _state.update {
+                        it.copy(
+                            isBuffering = false,
+                            isPlaying = false,
+                            statusNotice = CONNECTION_RETRY_NOTICE,
+                            isErrorNotice = true,
+                        )
+                    }
+                    persistLastPlaybackState(intent.queue)
+                }
+                if (!activeDeferred.isCompleted) activeDeferred.complete(null)
                 startProgressLoop()
             } finally {
                 connecting = false
@@ -470,7 +690,58 @@ class PlaybackController internal constructor(
         mediaController = controller
         controller.addListener(playerListener)
         if (resolving) controller.pause() else rehydrateFromController(controller)
+        if (!connectionDeferred.isCompleted) {
+            connectionDeferred.complete(controller)
+        } else {
+            connectionDeferred = CompletableDeferred(controller)
+        }
+        // Late-arriving service: resume the playback intent requested before the connection timed out.
+        val pending = pendingPlaybackIntent
+        if (pending != null && controller.mediaItemCount == 0) {
+            pendingPlaybackIntent = null
+            val track = pending.queue.currentTrack
+            if (track != null) {
+                _state.update { it.copy(queue = pending.queue) }
+                loadAndPlayQueue(
+                    pending.queue,
+                    track,
+                    initialPositionMs = pending.initialPositionMs,
+                    autoPlay = pending.autoPlay,
+                )
+            }
+        }
         startProgressLoop()
+    }
+
+    /**
+     * Event-driven connection awaiter (`Batch V6 §6.3`) replacing polling loops: suspends on
+     * [connectionDeferred] and resumes immediately when [attachPlayer] completes it.
+     */
+    internal suspend fun awaitConnectedPlayer(
+        timeoutMs: Long = CONNECTION_HANDSHAKE_TIMEOUT_MS,
+        triggerConnect: Boolean = connectServiceOnDemand,
+    ): Player? {
+        mediaController?.let { return it }
+        if (triggerConnect && appContext != null) {
+            connect()
+        }
+        val deferred = connectionDeferred
+        if (!connecting && mediaController == null && !deferred.isCompleted && appContext != null && triggerConnect) {
+            deferred.complete(null)
+        }
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: mediaController
+    }
+
+    /**
+     * Suspends until the Media3 service handshake resolves (`L-06`). Cold-start queue restoration
+     * must wait for this so it never races a live background session and "jumps" the user's queue.
+     *
+     * JVM tests (`appContext == null`) return immediately.
+     */
+    suspend fun awaitInitialConnection(): Player? {
+        mediaController?.let { return it }
+        if (appContext == null) return null
+        return awaitConnectedPlayer(timeoutMs = CONNECTION_HANDSHAKE_TIMEOUT_MS, triggerConnect = true)
     }
 
     /**
@@ -483,7 +754,7 @@ class PlaybackController internal constructor(
             return
         }
         val persisted = runCatching { stateStorage?.load() }.getOrNull()
-        isModeOverride = persisted?.isModeOverride ?: false
+        modeOverride = persisted?.queueModeOverride() ?: QueueModeOverride.None
         val playMode = when (controller.repeatMode) {
             Player.REPEAT_MODE_ONE -> PlayMode.REPEAT_ONE
             Player.REPEAT_MODE_OFF -> PlayMode.ORDER_ONCE
@@ -609,6 +880,7 @@ class PlaybackController internal constructor(
     fun restorePersistedQueueIfEmpty(
         tracks: List<TrackItem>,
         fallbackPlayMode: PlayMode = PlayMode.LIST_LOOP,
+        initialPositionMsFor: (TrackItem) -> Long = { 0L },
     ): Boolean {
         val trackById = tracks.associateBy { it.id }
         knownTracksById = trackById
@@ -666,11 +938,18 @@ class PlaybackController internal constructor(
             originalItems = restoredOriginalTracks,
             source = restoredSource,
         )
-        isModeOverride = snapshot.isModeOverride
+        modeOverride = snapshot.queueModeOverride()
         val activeTrack = restoredQueue.currentTrack
         val bounds = activeTrack?.let { PlaybackQueue.computeTrimBoundsMs(it) } ?: TrimBoundsMs(0L, null)
         val estEndMs = activeTrack?.let {
             TrimCoordinateMapper.effectiveEndMs(bounds, 0L, it.duration)
+        } ?: 0L
+        // L-08: cold start resumes the collection/episode breakpoint, not just the last index.
+        val resumeAbsMs = activeTrack?.let { track ->
+            initialPositionMsFor(track).coerceIn(
+                bounds.startMs,
+                (bounds.endMs ?: estEndMs).coerceAtLeast(bounds.startMs),
+            )
         } ?: 0L
 
         simPlaybackActive = false
@@ -685,8 +964,8 @@ class PlaybackController internal constructor(
             )
         }
         _progressState.value = PlaybackProgressState(
-            currentPositionMs = bounds.startMs,
-            bufferedPositionMs = bounds.startMs,
+            currentPositionMs = resumeAbsMs,
+            bufferedPositionMs = resumeAbsMs,
             trimStartMs = bounds.startMs,
             durationMs = estEndMs,
             activeLyricIndex = -1,
@@ -802,14 +1081,98 @@ class PlaybackController internal constructor(
     }
 
     fun onTrackDeleted(trackId: String) {
-        knownTracksById = knownTracksById - trackId
-        val legacyMediaId = canonicalTrackIdToMediaId.remove(trackId)
-        if (legacyMediaId != null) {
-            mediaIdToCanonicalTrackId.remove(legacyMediaId)
+        onTracksDeleted(setOf(trackId))
+    }
+
+    /**
+     * Atomically removes every [trackIds] hit from the queue and the ExoPlayer Timeline with ONE
+     * convergence (`L-02`), instead of repeatedly `onTrackDeleted` -> index shift -> play/pause.
+     *
+     * - The queue keeps its relative order; the currently playing track survives when untouched.
+     * - When the removed track was playing, playback continues ONLY if it was already playing
+     *   (paused queues stay paused, fixing the "delete in paused state starts audio" bug).
+     * - A deleted ID is never re-resolved or play-counted.
+     */
+    fun onTracksDeleted(trackIds: Set<String>) {
+        val ids = trackIds.filter { it.isNotBlank() }.toSet()
+        if (ids.isEmpty()) return
+
+        ids.forEach { id ->
+            knownTracksById = knownTracksById - id
+            val legacyMediaId = canonicalTrackIdToMediaId.remove(id)
+            if (legacyMediaId != null) mediaIdToCanonicalTrackId.remove(legacyMediaId)
         }
-        val idx = _state.value.queue.items.indexOfFirst { it.id == trackId }
-        if (idx >= 0) {
-            removeFromQueue(idx)
+
+        val before = _state.value
+        val currentQueue = before.queue
+        if (currentQueue.items.none { it.id in ids }) {
+            // Only non-queue tracks were deleted: keep the live timeline untouched.
+            persistLastPlaybackState(currentQueue)
+            return
+        }
+        val wasPlaying = before.isPlaying
+        val currentId = currentQueue.currentTrack?.id
+        val removedCurrent = currentId != null && currentId in ids
+        val oldIndex = currentQueue.currentIndex
+        val remaining = currentQueue.items.filterNot { it.id in ids }
+        if (remaining.isEmpty()) {
+            clearQueue()
+            return
+        }
+
+        val target = if (!removedCurrent) {
+            remaining.first { it.id == currentId }
+        } else {
+            currentQueue.items
+                .drop(oldIndex.coerceAtLeast(0))
+                .firstOrNull { it.id !in ids }
+                ?: currentQueue.items.lastOrNull { it.id !in ids }
+                ?: remaining.first()
+        }
+        val targetIndex = remaining.indexOfFirst { it.id == target.id }.coerceAtLeast(0)
+        val nextOriginal = currentQueue.originalItems
+            .filterNot { it.id in ids }
+            .ifEmpty { remaining }
+        val nextQueue = currentQueue.copy(
+            items = remaining,
+            currentIndex = targetIndex,
+            originalItems = nextOriginal,
+        )
+
+        beginTransition()
+        _state.update {
+            it.copy(
+                queue = nextQueue,
+                isBuffering = false,
+                isPlaying = if (removedCurrent) false else wasPlaying,
+                statusNotice = null,
+                isErrorNotice = false,
+            )
+        }
+        persistLastPlaybackState(nextQueue)
+
+        if (removedCurrent) {
+            when {
+                wasPlaying -> loadAndPlayQueue(nextQueue, target)
+                else -> {
+                    // Stay paused, but converge the Timeline exactly once.
+                    withLiveTimeline { controller, gen ->
+                        if (!generationStillCurrent(gen, target.id)) return@withLiveTimeline
+                        controller.setMediaItems(nextQueue.toMediaItems(), targetIndex, 0L)
+                        controller.prepare()
+                        controller.pause()
+                    }
+                    _progressState.value = PlaybackProgressState(
+                        trimStartMs = PlaybackQueue.computeTrimBoundsMs(target).startMs,
+                    )
+                    loadLyricsForTrack(target)
+                }
+            }
+        } else {
+            withLiveTimeline { controller, gen ->
+                if (!generationStillCurrent(gen, target.id)) return@withLiveTimeline
+                syncControllerAroundCurrentItem(controller, nextQueue)
+            }
         }
     }
 
@@ -854,9 +1217,12 @@ class PlaybackController internal constructor(
         initialPositionMs: Long = 0L,
         random: Random = Random.Default,
         isModeOverride: Boolean = false,
+        modeOverride: QueueModeOverride? = null,
+        startPaused: Boolean = false,
     ) {
         if (tracks.isEmpty()) return
-        this.isModeOverride = isModeOverride
+        this.modeOverride = modeOverride
+            ?: if (isModeOverride) QueueModeOverride.PlaylistDefault("") else QueueModeOverride.None
         val effectiveMode = playModeOverride ?: _state.value.playMode
         val nextQueue = _state.value.queue.withTracks(
             tracks = tracks,
@@ -865,10 +1231,17 @@ class PlaybackController internal constructor(
             playMode = effectiveMode,
             random = random,
         )
+        beginTransition()
+        failureBreaker.reset()
         _state.update { it.copy(queue = nextQueue, statusNotice = null, isErrorNotice = false) }
         val track = nextQueue.currentTrack ?: return
         recoveryPolicy.reset(track.id)
-        loadAndPlayQueue(nextQueue, track, initialPositionMs = initialPositionMs)
+        loadAndPlayQueue(
+            nextQueue,
+            track,
+            initialPositionMs = initialPositionMs,
+            autoPlay = !startPaused,
+        )
     }
 
     fun playQueueShuffled(
@@ -877,12 +1250,14 @@ class PlaybackController internal constructor(
         random: Random = Random.Default,
     ) {
         if (tracks.isEmpty()) return
-        isModeOverride = false
+        modeOverride = QueueModeOverride.None
         val nextQueue = _state.value.queue.withShuffledTracks(
             tracks = tracks,
             source = source,
             random = random,
         )
+        beginTransition()
+        failureBreaker.reset()
         _state.update { it.copy(queue = nextQueue, statusNotice = null, isErrorNotice = false) }
         val track = nextQueue.currentTrack ?: return
         recoveryPolicy.reset(track.id)
@@ -918,6 +1293,7 @@ class PlaybackController internal constructor(
             syncControllerAroundCurrentItem(controller, nextQueue)
         }
         persistLastPlaybackState(nextQueue)
+        scheduleNextTrackPreResolveIfReady()
     }
 
     /**
@@ -945,6 +1321,7 @@ class PlaybackController internal constructor(
             controller.addMediaItems(newlyAdded.map(::buildMediaItem))
         }
         persistLastPlaybackState(nextQueue)
+        scheduleNextTrackPreResolveIfReady()
         return addedCount
     }
 
@@ -952,13 +1329,16 @@ class PlaybackController internal constructor(
      * Clears the temporary playback queue without touching library tracks or playlists.
      */
     fun clearQueue() {
+        beginTransition()
         resolving = false
+        streamFailurePending = false
         pendingSeekUntilNs = null
-        isModeOverride = false
-        playJob?.cancel()
+        modeOverride = QueueModeOverride.None
+        failureBreaker.reset()
+        pendingPlaybackIntent = null
         lyricsJob?.cancel()
-        recoveryJob?.cancel()
         simPlaybackActive = false
+        applyPauseAtEndOfMediaItems(false)
         mediaController?.stop()
         mediaController?.clearMediaItems()
         cachedLyricTimesSec = emptyList()
@@ -983,8 +1363,20 @@ class PlaybackController internal constructor(
         val currentQueue = _state.value.queue
         if (index !in currentQueue.items.indices) return
         val controller = mediaController
+        // L-03: while the target is still resolving, never touch the stale Timeline; update the
+        // in-memory queue and re-enter the load path under a new transition generation.
+        if (resolving) {
+            val nextQueue = currentQueue.selectIndex(index)
+            val track = nextQueue.currentTrack ?: return
+            beginTransition()
+            _state.update { it.copy(queue = nextQueue, statusNotice = null, isErrorNotice = false) }
+            recoveryPolicy.reset(track.id)
+            loadAndPlayQueue(nextQueue, track)
+            return
+        }
         if (!simPlaybackActive && controller != null && index < controller.mediaItemCount) {
             val targetTrack = currentQueue.items[index]
+            beginTransition()
             recoveryPolicy.reset(targetTrack.id)
             controller.seekTo(index, 0L)
             controller.prepare()
@@ -993,7 +1385,9 @@ class PlaybackController internal constructor(
         }
         val nextQueue = currentQueue.selectIndex(index)
         val track = nextQueue.currentTrack ?: return
+        beginTransition()
         _state.update { it.copy(queue = nextQueue, statusNotice = null, isErrorNotice = false) }
+        recoveryPolicy.reset(track.id)
         loadAndPlayQueue(nextQueue, track)
     }
 
@@ -1001,47 +1395,80 @@ class PlaybackController internal constructor(
         val currentQueue = _state.value.queue
         if (index !in currentQueue.items.indices) return
         val removingCurrent = index == currentQueue.currentIndex
+        val removingTailCurrent = removingCurrent && index == currentQueue.items.lastIndex
+        val wasPlaying = _state.value.isPlaying
+        val removedTrackId = currentQueue.items[index].id
         val nextQueue = currentQueue.removeAt(index)
         if (nextQueue.isEmpty()) {
             clearQueue()
             return
         }
-        val controller = mediaController
-        val hasTimeline = !simPlaybackActive && controller != null &&
-            controller.mediaItemCount == currentQueue.items.size &&
-            mediaIdMatchesTrack(controller.getMediaItemAt(index).mediaId, currentQueue.items[index].id)
+        beginTransition()
         if (!removingCurrent) {
             _state.update { it.copy(queue = nextQueue) }
-            if (hasTimeline) controller.removeMediaItem(index)
+            withLiveTimeline { controller, gen ->
+                val activeId = nextQueue.currentTrack?.id.orEmpty()
+                if (!generationStillCurrent(gen, activeId)) return@withLiveTimeline
+                if (index < controller.mediaItemCount &&
+                    mediaIdMatchesTrack(controller.getMediaItemAt(index).mediaId, removedTrackId)
+                ) {
+                    controller.removeMediaItem(index)
+                } else {
+                    syncControllerAroundCurrentItem(controller, nextQueue)
+                }
+            }
             persistLastPlaybackState(nextQueue)
+            scheduleNextTrackPreResolveIfReady()
             return
         }
 
         val track = nextQueue.currentTrack ?: return
-        val resumePlaying = controller?.isPlaying == true
-        playJob?.cancel()
-        recoveryJob?.cancel()
-        if (!hasTimeline) {
-            _state.update { it.copy(queue = nextQueue) }
-            recoveryPolicy.reset(track.id)
-            loadAndPlayQueue(nextQueue, track)
+        recoveryPolicy.reset(track.id)
+        _state.update {
+            it.copy(
+                queue = nextQueue,
+                isBuffering = false,
+                isPlaying = false,
+                statusNotice = null,
+                isErrorNotice = false,
+            )
+        }
+        persistLastPlaybackState(nextQueue)
+
+        // L-02: removing the current tail in ORDER_ONCE must stop cleanly (queue finished),
+        // never wrap and replay the remaining head.
+        if (removingTailCurrent && currentQueue.playMode == PlayMode.ORDER_ONCE) {
+            withLiveTimeline { controller, gen ->
+                if (!generationStillCurrent(gen, track.id)) return@withLiveTimeline
+                controller.setMediaItems(nextQueue.toMediaItems(), nextQueue.currentIndex, 0L)
+                controller.prepare()
+                controller.pause()
+            }
+            applyPausedQueueSelection(nextQueue, track)
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    statusNotice = ORDER_ONCE_FINISHED_NOTICE,
+                    isErrorNotice = false,
+                )
+            }
             return
         }
 
-        // Removing the tail can briefly select index 0 or report ENDED.
-        replacingCurrent = true
-        try {
-            controller.removeMediaItem(index)
-            controller.seekTo(nextQueue.currentIndex, 0L)
-        } finally {
-            replacingCurrent = false
+        if (!wasPlaying) {
+            // Paused queue: converge the Timeline but NEVER auto-start audio.
+            withLiveTimeline { controller, gen ->
+                if (!generationStillCurrent(gen, track.id)) return@withLiveTimeline
+                controller.setMediaItems(nextQueue.toMediaItems(), nextQueue.currentIndex, 0L)
+                controller.prepare()
+                controller.pause()
+            }
+            applyPausedQueueSelection(nextQueue, track)
+            return
         }
-        activateTrack(nextQueue, controller.currentMediaItem?.mediaId ?: track.id, false)
-        controller.prepare()
-        if (resumePlaying) controller.play()
-        _state.update {
-            it.copy(isPlaying = controller.isPlaying, isBuffering = controller.playbackState == Player.STATE_BUFFERING)
-        }
+
+        loadAndPlayQueue(nextQueue, track)
     }
 
     /**
@@ -1055,6 +1482,8 @@ class PlaybackController internal constructor(
         index: Int,
         track: TrackItem,
         restoreAsCurrent: Boolean = false,
+        resumePositionMs: Long = 0L,
+        resumePlaying: Boolean = true,
     ) {
         val currentQueue = _state.value.queue
         var nextQueue = currentQueue.insertAt(index, track)
@@ -1070,14 +1499,28 @@ class PlaybackController internal constructor(
             val insertPos = insertedIndex.coerceIn(0, controller.mediaItemCount)
             controller.addMediaItems(insertPos, listOf(buildMediaItem(track)))
             if (restoreAsCurrent) {
-                controller.seekTo(insertPos, 0L)
+                val bounds = PlaybackQueue.computeTrimBoundsMs(track)
+                val relativePosMs = TrimCoordinateMapper.absolutePositionToPlayerMs(
+                    absolutePosMs = resumePositionMs.coerceAtLeast(bounds.startMs),
+                    bounds = bounds,
+                    totalAbsoluteDurationMs = TrimCoordinateMapper.effectiveEndMs(bounds, 0L, track.duration),
+                )
+                controller.seekTo(insertPos, relativePosMs)
                 controller.prepare()
-                controller.play()
+                if (resumePlaying) controller.play() else controller.pause()
                 loadLyricsForTrack(track)
+                if (resumePositionMs > 0L) {
+                    _progressState.update { it.copy(currentPositionMs = resumePositionMs) }
+                }
             }
             persistLastPlaybackState(nextQueue)
         } else if (wasEmpty || restoreAsCurrent) {
-            loadAndPlayQueue(nextQueue, nextQueue.currentTrack ?: track)
+            loadAndPlayQueue(
+                nextQueue,
+                nextQueue.currentTrack ?: track,
+                initialPositionMs = resumePositionMs,
+                autoPlay = resumePlaying,
+            )
         } else {
             persistLastPlaybackState(nextQueue)
         }
@@ -1097,6 +1540,7 @@ class PlaybackController internal constructor(
             syncControllerAroundCurrentItem(controller, nextQueue)
         }
         persistLastPlaybackState(nextQueue)
+        scheduleNextTrackPreResolveIfReady()
     }
 
     /** Moves queue row [index] to immediately after the currently playing track. */
@@ -1110,6 +1554,7 @@ class PlaybackController internal constructor(
             syncControllerAroundCurrentItem(controller, nextQueue)
         }
         persistLastPlaybackState(nextQueue)
+        scheduleNextTrackPreResolveIfReady()
     }
 
     fun retryCurrentTrack(forceRefresh: Boolean = true) {
@@ -1197,6 +1642,12 @@ class PlaybackController internal constructor(
         val currentQueue = _state.value.queue
         if (currentQueue.isEmpty()) return
 
+        // L-03: a new target while the previous one is still resolving must only update the
+        // in-memory queue and re-enter loading; the old Timeline is never touched.
+        if (resolving) {
+            moveToAdjacentQueueTrack(currentQueue, forward = true, isAutoAdvance = isAutoAdvance)
+            return
+        }
         if (!isAutoAdvance && currentQueue.items.size == 1 && mediaController?.mediaItemCount == 1 &&
             acceptsPlayerEvent()
         ) {
@@ -1233,6 +1684,8 @@ class PlaybackController internal constructor(
         ) {
             val reshuffled = currentQueue.reshuffleForNextRound()
             val track = reshuffled.currentTrack ?: return
+            beginTransition()
+            recoveryPolicy.reset(track.id)
             _state.update { it.copy(queue = reshuffled, statusNotice = null, isErrorNotice = false) }
             loadAndPlayQueue(reshuffled, track)
             return
@@ -1240,19 +1693,21 @@ class PlaybackController internal constructor(
 
         val controller = mediaController
         if (!simPlaybackActive && controller != null && controller.mediaItemCount > 1) {
+            beginTransition()
             controller.seekToNext()
             return
         }
-        val nextQueue = currentQueue.advanceNext(isAutoAdvance)
-        val track = nextQueue.currentTrack ?: return
-        _state.update { it.copy(queue = nextQueue, statusNotice = null, isErrorNotice = false) }
-        loadAndPlayQueue(nextQueue, track)
+        moveToAdjacentQueueTrack(currentQueue, forward = true, isAutoAdvance = isAutoAdvance)
     }
 
     fun skipPrevious() {
         val current = _state.value
         val currentQueue = current.queue
         if (currentQueue.isEmpty()) return
+        if (resolving) {
+            moveToAdjacentQueueTrack(currentQueue, forward = false, isAutoAdvance = false)
+            return
+        }
         val controller = mediaController
         if (!simPlaybackActive && controller != null && controller.mediaItemCount > 0) {
             if (controller.mediaItemCount == 1 ||
@@ -1262,6 +1717,7 @@ class PlaybackController internal constructor(
                 return
             }
             if (controller.mediaItemCount > 1) {
+                beginTransition()
                 controller.seekToPrevious()
                 return
             }
@@ -1277,10 +1733,42 @@ class PlaybackController internal constructor(
             seekTo(bounds.startMs)
             return
         }
-        val prevQueue = currentQueue.advancePrevious()
-        val prevTrack = prevQueue.currentTrack ?: return
-        _state.update { it.copy(queue = prevQueue, statusNotice = null, isErrorNotice = false) }
-        loadAndPlayQueue(prevQueue, prevTrack)
+        moveToAdjacentQueueTrack(currentQueue, forward = false, isAutoAdvance = false)
+    }
+
+    /**
+     * Shared generation-safe queue navigation used when Media3 cannot be asked directly
+     * (no controller, or a previous target is still resolving) (`L-03`).
+     */
+    private fun moveToAdjacentQueueTrack(
+        currentQueue: PlaybackQueue,
+        forward: Boolean,
+        isAutoAdvance: Boolean,
+    ) {
+        if (forward && currentQueue.playMode == PlayMode.ORDER_ONCE &&
+            currentQueue.currentIndex >= currentQueue.items.lastIndex
+        ) {
+            _state.update {
+                it.copy(isPlaying = false, isBuffering = false, statusNotice = ORDER_ONCE_FINISHED_NOTICE, isErrorNotice = false)
+            }
+            return
+        }
+        val nextQueue = when {
+            forward && currentQueue.playMode == PlayMode.SHUFFLE &&
+                currentQueue.currentIndex >= currentQueue.items.lastIndex &&
+                currentQueue.items.size > 1 -> currentQueue.reshuffleForNextRound()
+            forward -> currentQueue.advanceNext(isAutoAdvance)
+            else -> currentQueue.advancePrevious()
+        }
+        val track = nextQueue.currentTrack ?: return
+        if (nextQueue.currentIndex == currentQueue.currentIndex && !forward) {
+            seekTo(PlaybackQueue.computeTrimBoundsMs(track).startMs)
+            return
+        }
+        beginTransition()
+        recoveryPolicy.reset(track.id)
+        _state.update { it.copy(queue = nextQueue, statusNotice = null, isErrorNotice = false) }
+        loadAndPlayQueue(nextQueue, track)
     }
 
     fun cyclePlayMode(random: Random = Random.Default): PlayMode {
@@ -1290,7 +1778,8 @@ class PlaybackController internal constructor(
     }
 
     fun setPlayMode(mode: PlayMode, random: Random = Random.Default) {
-        isModeOverride = false
+        // User explicitly changes the mode: any playlist/collection override is superseded.
+        modeOverride = QueueModeOverride.None
         val prevQueue = _state.value.queue
         val nextQueue = prevQueue.withPlayMode(mode, random)
         _state.update { it.copy(queue = nextQueue) }
@@ -1304,6 +1793,25 @@ class PlaybackController internal constructor(
         if (!nextQueue.isEmpty()) {
             persistLastPlaybackState(nextQueue)
         }
+        scheduleNextTrackPreResolveIfReady()
+    }
+
+    /**
+     * Deleting a playlist downgrades a queue seeded from that same playlist to an unspecified
+     * temporary queue and drops its mode override (`L-08` / §5.3).
+     */
+    fun onPlaylistDeleted(playlistId: String) {
+        if (playlistId.isBlank()) return
+        if (modeOverride is QueueModeOverride.PlaylistDefault &&
+            (modeOverride as QueueModeOverride.PlaylistDefault).playlistId == playlistId
+        ) {
+            modeOverride = QueueModeOverride.None
+        }
+        val queue = _state.value.queue
+        if (queue.source.type != QueueSourceType.PLAYLIST || queue.source.id != playlistId) return
+        val nextQueue = queue.copy(source = QueueSource.NONE)
+        _state.update { it.copy(queue = nextQueue) }
+        if (!nextQueue.isEmpty()) persistLastPlaybackState(nextQueue)
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -1319,25 +1827,36 @@ class PlaybackController internal constructor(
         sleepTimerJob = null
         when (option) {
             SleepTimerOption.OFF -> {
+                applyPauseAtEndOfMediaItems(false)
                 val next = SleepTimerState(SleepTimerOption.OFF, 0)
                 _sleepTimerState.value = next
                 _state.update { it.copy(sleepTimer = next) }
             }
             SleepTimerOption.AFTER_CURRENT_TRACK -> {
+                // L-07: native Media3 pauseAtEndOfMediaItems stops exactly at the current item end
+                // without pre-fetching / briefly playing the next track.
+                applyPauseAtEndOfMediaItems(true)
                 val next = SleepTimerState(SleepTimerOption.AFTER_CURRENT_TRACK, 0)
                 _sleepTimerState.value = next
                 _state.update { it.copy(sleepTimer = next) }
             }
             else -> {
+                applyPauseAtEndOfMediaItems(false)
                 val totalSec = (option.durationMinutes ?: 15) * 60
                 val initial = SleepTimerState(option, totalSec)
                 _sleepTimerState.value = initial
                 _state.update { it.copy(sleepTimer = initial) }
                 sleepTimerJob = scope.launch {
                     var left = totalSec
+                    // Monotonic deadline prevents device deep-sleep from stretching the countdown.
+                    val deadlineMs = elapsedRealtime() + totalSec * 1_000L
                     while (isActive && left > 0) {
                         delay(1_000L)
                         left--
+                        val clockLeftSec = ((deadlineMs - elapsedRealtime() + 999L) / 1_000L)
+                            .toInt()
+                            .coerceAtLeast(0)
+                        if (clockLeftSec < left) left = clockLeftSec
                         if (left > 0) {
                             _sleepTimerState.value = SleepTimerState(option, left)
                         }
@@ -1365,6 +1884,7 @@ class PlaybackController internal constructor(
     private fun clearSleepTimerInternal() {
         sleepTimerJob?.cancel()
         sleepTimerJob = null
+        applyPauseAtEndOfMediaItems(false)
         val offState = SleepTimerState(SleepTimerOption.OFF, 0)
         _sleepTimerState.value = offState
         _state.update { it.copy(sleepTimer = offState) }
@@ -1469,17 +1989,24 @@ class PlaybackController internal constructor(
         val httpCode = extractHttpStatusCode(error)
         val isTransientIo = isTransientIoError(error)
         if (track != null) {
-            val resumeRelativePosMs = mediaController?.currentPosition?.coerceAtLeast(0L)
-                ?: run {
-                    val bounds = PlaybackQueue.computeTrimBoundsMs(track)
-                    TrimCoordinateMapper.absolutePositionToPlayerMs(_progressState.value.currentPositionMs, bounds)
-                }
-            recoverExpiredStream(
+            val bounds = PlaybackQueue.computeTrimBoundsMs(track)
+            val controllerPosMs = mediaController?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            // L-07: when Media3 reset its position to 0 during an error, resume from the cached
+            // absolute progress instead of restarting the track from the beginning.
+            val resumeRelativePosMs = if (controllerPosMs > 0L) {
+                controllerPosMs
+            } else {
+                TrimCoordinateMapper.absolutePositionToPlayerMs(
+                    absolutePosMs = _progressState.value.currentPositionMs,
+                    bounds = bounds,
+                )
+            }
+            handleTrackFailure(
                 trackId = track.id,
                 httpStatusCode = httpCode,
                 isTransientIo = isTransientIo,
+                detail = error.message ?: error.errorCodeName,
                 resumeRelativePosMs = resumeRelativePosMs,
-                fallbackErrorMessage = error.message ?: error.errorCodeName,
             )
             return
         }
@@ -1494,25 +2021,144 @@ class PlaybackController internal constructor(
         }
     }
 
+    /**
+     * Single entry point for any track-level stream failure (`L-03`), distinguishing permanent
+     * media loss from transient/expired CDN URLs before burning retries.
+     */
+    private fun handleTrackFailure(
+        trackId: String,
+        httpStatusCode: Int?,
+        isTransientIo: Boolean,
+        detail: String,
+        resumeRelativePosMs: Long,
+        failurePrefix: String = "音频流刷新失败",
+    ) {
+        if (_state.value.currentTrack?.id != trackId) return
+        streamFailurePending = true
+        if (!simPlaybackActive) mediaController?.pause()
+        val kind = BiliStreamFailureClassifier.classify(httpStatusCode, isTransientIo, detail)
+        if (kind == StreamFailureKind.PERMANENT) {
+            terminateTrackFailure(trackId, detail, kind, failurePrefix)
+            return
+        }
+        val failedTitle = _state.value.currentTrack?.title ?: "曲目"
+        _state.update {
+            it.copy(
+                isBuffering = true,
+                qualityLabel = "",
+                statusNotice = "「$failedTitle」音频流异常，正在自动重试…",
+                isErrorNotice = true,
+            )
+        }
+        recoverExpiredStream(
+            trackId = trackId,
+            httpStatusCode = httpStatusCode,
+            isTransientIo = isTransientIo,
+            resumeRelativePosMs = resumeRelativePosMs,
+            fallbackErrorMessage = detail,
+            failurePrefix = failurePrefix,
+        )
+    }
+
+    /**
+     * Exhausted-retry / permanently-dead track handling with the consecutive-failure breaker.
+     * Below the threshold the queue advances automatically; the third consecutive failure stops
+     * playback with a retryable error instead of looping forever over dead tracks.
+     */
+    private fun terminateTrackFailure(
+        trackId: String,
+        detail: String,
+        kind: StreamFailureKind,
+        failurePrefix: String = "音频流刷新失败",
+    ) {
+        if (_state.value.currentTrack?.id != trackId) return
+        val decision = failureBreaker.onFailure()
+        val failedTitle = _state.value.currentTrack?.title ?: "曲目"
+        if (decision == ConsecutiveFailureCircuitBreaker.Decision.TRIP) {
+            if (!simPlaybackActive) mediaController?.pause()
+            _state.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    qualityLabel = "",
+                    statusNotice = CIRCUIT_BREAKER_TRIPPED_NOTICE,
+                    isErrorNotice = true,
+                )
+            }
+            return
+        }
+        if (canAdvanceAfterFailure()) {
+            _state.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    qualityLabel = "",
+                    statusNotice = "「$failedTitle」播放失败，已跳到下一首",
+                    isErrorNotice = false,
+                )
+            }
+            scheduleAdvanceAfterFailure(trackId)
+            return
+        }
+        if (!simPlaybackActive) mediaController?.pause()
+        val prefix = if (kind == StreamFailureKind.PERMANENT) "曲目已失效" else failurePrefix
+        _state.update {
+            it.copy(
+                isBuffering = false,
+                isPlaying = false,
+                qualityLabel = "",
+                statusNotice = "$prefix：$detail",
+                isErrorNotice = true,
+            )
+        }
+    }
+
+    private fun canAdvanceAfterFailure(): Boolean {
+        val queue = _state.value.queue
+        if (queue.items.size <= 1) return false
+        if (queue.playMode == PlayMode.REPEAT_ONE) return false
+        if (queue.playMode == PlayMode.ORDER_ONCE && queue.currentIndex >= queue.items.lastIndex) return false
+        return true
+    }
+
+    /**
+     * Runs in a fresh coroutine because [beginTransition] cancels the job that detected the
+     * failure (play or recovery), and that cancellation must not eat the auto-advance.
+     */
+    private fun scheduleAdvanceAfterFailure(failedTrackId: String) {
+        scope.launch {
+            val queue = _state.value.queue
+            if (queue.currentTrack?.id != failedTrackId) return@launch
+            val nextQueue = queue.advanceNext(isAutoAdvance = true)
+            if (nextQueue.currentIndex == queue.currentIndex) return@launch
+            val track = nextQueue.currentTrack ?: return@launch
+            beginTransition()
+            recoveryPolicy.reset(track.id)
+            _state.update { it.copy(queue = nextQueue) }
+            loadAndPlayQueue(nextQueue, track, forceRefresh = true)
+        }
+    }
+
     private fun recoverExpiredStream(
         trackId: String,
         httpStatusCode: Int?,
         isTransientIo: Boolean,
         resumeRelativePosMs: Long,
         fallbackErrorMessage: String,
+        failurePrefix: String = "音频流刷新失败",
     ): Job {
         recoveryJob?.cancel()
-        val decision = recoveryPolicy.evaluate(trackId, httpStatusCode, isTransientIo)
+        val generation = transitionGeneration.get()
+        val failureKind = BiliStreamFailureClassifier.classify(httpStatusCode, isTransientIo, fallbackErrorMessage)
+        val decision = if (failureKind == StreamFailureKind.PERMANENT) {
+            StreamRecoveryPolicy.RetryDecision(shouldRetry = false, attemptNumber = 0, delayMs = 0L)
+        } else {
+            recoveryPolicy.evaluate(trackId, httpStatusCode, isTransientIo)
+        }
         return scope.launch {
             if (!decision.shouldRetry) {
-                _state.update {
-                    it.copy(
-                        isBuffering = false,
-                        isPlaying = false,
-                        qualityLabel = "",
-                        statusNotice = "音频流播放失败：$fallbackErrorMessage",
-                        isErrorNotice = true,
-                    )
+                if (generationStillCurrent(generation, trackId)) {
+                    terminateTrackFailure(trackId, fallbackErrorMessage, failureKind, failurePrefix)
                 }
                 return@launch
             }
@@ -1521,12 +2167,13 @@ class PlaybackController internal constructor(
                 it.copy(
                     isBuffering = true,
                     statusNotice = "流地址已过期或波动，正在自动刷新续播（第 ${decision.attemptNumber}/${recoveryPolicy.maxRetriesPerTrack} 次）…",
-                    isErrorNotice = false,
+                    isErrorNotice = true,
                 )
             }
             if (decision.delayMs > 0L) {
                 delay(decision.delayMs)
             }
+            if (!generationStillCurrent(generation, trackId)) return@launch
 
             // Clear stale cached URL for both canonical trackId and any promoted legacy preview mediaId (`AU-05`).
             val legacyMediaId = canonicalTrackIdToMediaId[trackId]
@@ -1549,25 +2196,24 @@ class PlaybackController internal constructor(
                 throw cancel
             } catch (err: Throwable) {
                 val detail = unwrapErrorDetail(err)
-                _state.update {
-                    it.copy(
-                        isBuffering = false,
-                        isPlaying = false,
-                        qualityLabel = "",
-                        statusNotice = "音频流刷新失败：$detail",
-                        isErrorNotice = true,
-                    )
+                if (generationStillCurrent(generation, trackId)) {
+                    val kind = BiliStreamFailureClassifier.classify(null, isTransientIo, detail)
+                    terminateTrackFailure(trackId, detail, kind, failurePrefix)
                 }
                 return@launch
             }
 
+            if (!generationStillCurrent(generation, trackId)) return@launch
+            streamFailurePending = false
+            controllerResolvedIds += trackId
             StreamResolutionRegistry.put(trackId, refreshed)
             if (legacyMediaId != null) {
+                controllerResolvedIds += legacyMediaId
                 StreamResolutionRegistry.put(legacyMediaId, refreshed)
             }
 
             val track = _state.value.currentTrack
-            if (track == null || track.id != trackId) return@launch
+            if (track == null || track.id != trackId || generation != transitionGeneration.get()) return@launch
             val bounds = PlaybackQueue.computeTrimBoundsMs(track)
             val resumeAbsMs = TrimCoordinateMapper.playerPositionToAbsoluteMs(resumeRelativePosMs, bounds)
 
@@ -1638,10 +2284,144 @@ class PlaybackController internal constructor(
         }
     }
 
+    /**
+     * `pauseAtEndOfMediaItems` lives on [ExoPlayer]; the UI holds a [MediaController]. When the
+     * controller already is a local ExoPlayer (JVM test double / same process) we set it directly,
+     * otherwise the intent is forwarded to the Service ExoPlayer via a custom session command.
+     */
+    private fun applyPauseAtEndOfMediaItems(enabled: Boolean) {
+        val controller = mediaController ?: return
+        if (controller is ExoPlayer) {
+            controller.pauseAtEndOfMediaItems = enabled
+            return
+        }
+        if (controller is MediaController) {
+            runCatching {
+                controller.sendCustomCommand(
+                    BiliWaveSessionCommands.SET_PAUSE_AT_END,
+                    Bundle().apply { putBoolean(BiliWaveSessionCommands.KEY_ENABLED, enabled) },
+                )
+            }
+        }
+    }
+
     private fun mediaIdMatchesTrack(mediaId: String?, trackId: String): Boolean =
         mediaId != null && (mediaId == trackId ||
             (mediaIdToCanonicalTrackId[mediaId] ?: mediaId) == trackId ||
             canonicalTrackIdToMediaId[trackId] == mediaId)
+
+    /**
+     * Bumps the transition generation and cancels every in-flight target-changing job (`L-03`).
+     * Callers that are themselves running inside [playJob]/[recoveryJob] must schedule follow-up
+     * work in a fresh coroutine (`scope.launch`) so cancellation cannot eat the transition.
+     */
+    private fun beginTransition(): Long {
+        val generation = transitionGeneration.incrementAndGet()
+        playJob?.cancel()
+        playJob = null
+        recoveryJob?.cancel()
+        recoveryJob = null
+        cancelPreResolve()
+        resolving = false
+        streamFailurePending = false
+        pendingSeekUntilNs = null
+        return generation
+    }
+
+    private fun cancelPreResolve() {
+        preResolveJob?.cancel()
+        preResolveJob = null
+        preResolveGeneration = -1L
+        preResolveTargetId = null
+    }
+
+    /**
+     * Silently resolves the next online track (`queue.nextIndex(isAutoAdvance = true)`) after
+     * [PRE_RESOLVE_STABLE_PLAYBACK_DELAY_MS] (3s) of steady `STATE_READY && isPlaying` playback
+     * (`Batch V6 §6.3`), caching only the signed stream URL & headers in [StreamResolutionRegistry]
+     * (40-min TTL) without pre-downloading audio bytes.
+     */
+    private fun scheduleNextTrackPreResolveIfReady() {
+        if (simPlaybackActive) return
+        val controller = mediaController ?: return
+        if (controller.playbackState != Player.STATE_READY || !controller.isPlaying) {
+            cancelPreResolve()
+            return
+        }
+        if (resolving || replacingCurrent || streamFailurePending) return
+        val queue = _state.value.queue
+        val currentTrackId = queue.currentTrack?.id ?: return
+        val candidate = selectPreResolveCandidate(
+            queue = queue,
+            isTrackCached = { mediaCacheManager?.isTrackCached(it) == true },
+            hasValidResolvedStream = { StreamResolutionRegistry.getValid(it) != null },
+        ) ?: run {
+            cancelPreResolve()
+            return
+        }
+        val generation = transitionGeneration.get()
+        if (preResolveJob?.isActive == true &&
+            preResolveGeneration == generation &&
+            preResolveTargetId == candidate.id
+        ) {
+            return
+        }
+        cancelPreResolve()
+        preResolveGeneration = generation
+        preResolveTargetId = candidate.id
+        preResolveJob = scope.launch {
+            delay(PRE_RESOLVE_STABLE_PLAYBACK_DELAY_MS)
+            if (!isActive || !generationStillCurrent(generation, currentTrackId)) return@launch
+            val liveController = mediaController ?: return@launch
+            if (liveController.playbackState != Player.STATE_READY || !liveController.isPlaying) return@launch
+            val latestCandidate = selectPreResolveCandidate(
+                queue = _state.value.queue,
+                isTrackCached = { mediaCacheManager?.isTrackCached(it) == true },
+                hasValidResolvedStream = { StreamResolutionRegistry.getValid(it) != null },
+            ) ?: return@launch
+            val resolved = try {
+                if (latestCandidate.isPreview) {
+                    gateway.resolvePreviewAudioStream(
+                        bvid = latestCandidate.bvid,
+                        cid = latestCandidate.cid,
+                        forceRefresh = false,
+                    )
+                } else {
+                    gateway.resolveAudioStream(latestCandidate.id, forceRefresh = false)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                // Silent prefetch: never interrupt active playback or trip the failure breaker.
+                return@launch
+            }
+            if (!isActive || resolved.url.isBlank()) return@launch
+            val cachedStream = ensurePreResolveTtl(resolved)
+            val cacheKey = if (latestCandidate.isPreview) {
+                MediaCacheManager.cacheKeyForTrackId(latestCandidate.id)
+            } else {
+                MediaCacheManager.cacheKeyForTrack(latestCandidate)
+            }
+            controllerResolvedIds += latestCandidate.id
+            StreamResolutionRegistry.put(latestCandidate.id, cachedStream, cacheKey = cacheKey)
+        }
+    }
+
+    /** True only while [generation] is still the live transition and [trackId] is still current. */
+    private fun generationStillCurrent(generation: Long, trackId: String): Boolean =
+        generation == transitionGeneration.get() && _state.value.currentTrack?.id == trackId
+
+    /**
+     * Runs [block] against a live Media3 controller only when no in-process test double is active.
+     * Production with a not-yet-connected service simply skips the timeline write.
+     */
+    private inline fun withLiveTimeline(block: (Player, Long) -> Unit) {
+        if (simPlaybackActive) return
+        val controller = mediaController ?: return
+        block(controller, transitionGeneration.get())
+    }
+
+    private fun PlaybackQueue.toMediaItems(): List<MediaItem> = items.map(::buildMediaItem)
 
     /**
      * Gaplessly synchronizes ExoPlayer's MediaItems BEFORE and AFTER `currentMediaItemIndex`
@@ -1730,17 +2510,35 @@ class PlaybackController internal constructor(
         activeTrack: TrackItem,
         forceRefresh: Boolean = false,
         initialPositionMs: Long = 0L,
+        autoPlay: Boolean = true,
     ) {
         playJob?.cancel()
         recoveryJob?.cancel()
-        val targetTrackId = queue.currentTrack?.id ?: return
+        var effectiveQueue = queue
+        var track = activeTrack
+        if (track.isPreview) {
+            // Lazy promotion on switch-back: if the preview was imported in the meantime, play
+            // the formal track (and keep caching) instead of the ephemeral preview URI.
+            knownTracksById.values.firstOrNull { candidate ->
+                !candidate.isPreview &&
+                    candidate.bvid == track.bvid &&
+                    (track.cid == 0L || candidate.cid == 0L || candidate.cid == track.cid)
+            }?.let { real ->
+                promotePreviewTrack(track.id, real)
+                effectiveQueue = _state.value.queue
+                track = real
+            }
+        }
+        val targetTrackId = effectiveQueue.currentTrack?.id ?: return
+        val generation = transitionGeneration.get()
         resolving = true
+        streamFailurePending = false
         pendingSeekUntilNs = null
         if (!simPlaybackActive) mediaController?.pause()
         simPlaybackActive = false
         cachedLyricTimesSec = emptyList()
-        val bounds = PlaybackQueue.computeTrimBoundsMs(activeTrack)
-        val fallbackEndMs = TrimCoordinateMapper.effectiveEndMs(bounds, 0L, activeTrack.duration)
+        val bounds = PlaybackQueue.computeTrimBoundsMs(track)
+        val fallbackEndMs = TrimCoordinateMapper.effectiveEndMs(bounds, 0L, track.duration)
         val startAbsMs = if (initialPositionMs > bounds.startMs) {
             initialPositionMs.coerceAtMost((fallbackEndMs - 1_000L).coerceAtLeast(bounds.startMs))
         } else {
@@ -1757,8 +2555,8 @@ class PlaybackController internal constructor(
                 isPlaying = false,
                 lyrics = emptyList(),
                 lyricSource = "",
-                lyricOffsetSec = pendingOffsets[activeTrack.id] ?: activeTrack.lyricOffset ?: 0.0,
-                qualityLabel = activeTrack.quality.orEmpty(),
+                lyricOffsetSec = pendingOffsets[track.id] ?: track.lyricOffset ?: 0.0,
+                qualityLabel = track.quality.orEmpty(),
                 statusNotice = null,
                 isErrorNotice = false,
             )
@@ -1770,72 +2568,98 @@ class PlaybackController internal constructor(
             durationMs = fallbackEndMs,
             activeLyricIndex = -1,
         )
-        loadLyricsForTrack(activeTrack)
+        loadLyricsForTrack(track)
 
-        // Wait briefly if MediaController is still connecting on cold start.
+        // Wait for the event-driven Media3 service handshake instead of polling.
         playJob = scope.launch {
             var controller = mediaController
             if (controller == null && connectServiceOnDemand) {
-                connect()
-                repeat(20) {
-                    if (mediaController != null) return@repeat
-                    delay(100L)
-                }
-                controller = mediaController
+                controller = awaitConnectedPlayer(
+                    timeoutMs = CONNECTION_HANDSHAKE_TIMEOUT_MS,
+                    triggerConnect = true,
+                )
             }
+            if (transitionGeneration.get() != generation) return@launch
 
             // Check if the active track is already cached locally on disk (offline-ready fast path)
-            val isLocalOrCached = !activeTrack.isPreview &&
-                (!activeTrack.localPath.isNullOrBlank() ||
-                    (!forceRefresh && mediaCacheManager?.isTrackCached(activeTrack) == true))
+            val isLocalOrCached = !track.isPreview &&
+                (!track.localPath.isNullOrBlank() ||
+                    (!forceRefresh && mediaCacheManager?.isTrackCached(track) == true))
 
             var resolvedActive: ResolvedStream? = null
             if (!isLocalOrCached || controller == null) {
-                resolvedActive = try {
-                    if (activeTrack.isPreview) {
+                val cachedResolved = if (!forceRefresh) {
+                    StreamResolutionRegistry.getValid(track.id)?.takeIf { it.url.isNotBlank() }
+                } else {
+                    null
+                }
+                resolvedActive = cachedResolved ?: try {
+                    if (track.isPreview) {
                         gateway.resolvePreviewAudioStream(
-                            bvid = activeTrack.bvid,
-                            cid = activeTrack.cid,
+                            bvid = track.bvid,
+                            cid = track.cid,
                             forceRefresh = forceRefresh,
                         )
                     } else {
-                        gateway.resolveAudioStream(activeTrack.id, forceRefresh = forceRefresh)
+                        gateway.resolveAudioStream(track.id, forceRefresh = forceRefresh)
                     }
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (err: Throwable) {
-                    if (!isActive) return@launch
-                    mediaController?.pause()
+                    if (!isActive || transitionGeneration.get() != generation) return@launch
                     resolving = false
-                    val detail = unwrapErrorDetail(err)
-                    _state.update {
-                        it.copy(
-                            isBuffering = false,
-                            isPlaying = false,
-                            qualityLabel = "",
-                            statusNotice = "音频流解析失败：$detail",
-                            isErrorNotice = true,
-                        )
-                    }
+                    handleTrackFailure(
+                        trackId = track.id,
+                        httpStatusCode = null,
+                        isTransientIo = true,
+                        detail = unwrapErrorDetail(err),
+                        resumeRelativePosMs = startRelativeMs,
+                        failurePrefix = "音频流解析失败",
+                    )
                     return@launch
                 }
-                StreamResolutionRegistry.put(activeTrack.id, resolvedActive)
+                if (cachedResolved == null) {
+                    val cacheKey = if (track.isPreview) {
+                        MediaCacheManager.cacheKeyForTrackId(track.id)
+                    } else {
+                        MediaCacheManager.cacheKeyForTrack(track)
+                    }
+                    controllerResolvedIds += track.id
+                    StreamResolutionRegistry.put(track.id, resolvedActive, cacheKey = cacheKey)
+                }
             }
 
-            if (!isActive) return@launch
+            if (!isActive || transitionGeneration.get() != generation) return@launch
             resolving = false
-            if (!mediaIdMatchesTrack(targetTrackId, _state.value.currentTrack?.id ?: return@launch)) return@launch
+            if (_state.value.queue.currentTrack?.id != targetTrackId) return@launch
             val liveQueue = _state.value.queue
 
             if (controller == null || (resolvedActive != null && resolvedActive.url.isBlank())) {
-                simPlaybackActive = true
+                if (allowsInProcessFallback) {
+                    // Pure JVM test double ONLY (never production, `L-07`).
+                    simPlaybackActive = true
+                    failureBreaker.onTrackReady()
+                    _state.update {
+                        it.copy(
+                            isBuffering = false,
+                            isPlaying = autoPlay,
+                            qualityLabel = resolvedActive?.qualityLabel ?: track.quality.orEmpty(),
+                            statusNotice = null,
+                            isErrorNotice = false,
+                        )
+                    }
+                    persistLastPlaybackState(liveQueue)
+                    return@launch
+                }
+                // Production: retryable error state; a late attachPlayer takes over this intent.
+                pendingPlaybackIntent = PendingPlaybackIntent(liveQueue, startAbsMs, autoPlay)
                 _state.update {
                     it.copy(
                         isBuffering = false,
-                        isPlaying = true,
-                        qualityLabel = resolvedActive?.qualityLabel ?: activeTrack.quality.orEmpty(),
-                        statusNotice = "音频服务未连接，已切换预览模式",
-                        isErrorNotice = false,
+                        isPlaying = false,
+                        qualityLabel = "",
+                        statusNotice = CONNECTION_RETRY_NOTICE,
+                        isErrorNotice = true,
                     )
                 }
                 persistLastPlaybackState(liveQueue)
@@ -1855,16 +2679,18 @@ class PlaybackController internal constructor(
             // the start of the media item to `bounds.startMs`.
             controller.setMediaItems(mediaItems, activeMediaIndex, startRelativeMs)
             controller.prepare()
-            controller.play()
-            _state.update { it.clearPlaybackNotice().copy(isPlaying = true, isBuffering = false) }
+            if (autoPlay) controller.play() else controller.pause()
+            failureBreaker.onTrackReady()
+            pendingPlaybackIntent = null
+            _state.update { it.clearPlaybackNotice().copy(isPlaying = autoPlay, isBuffering = false) }
 
             val effectiveQuality = resolvedActive?.qualityLabel
-                ?: activeTrack.quality?.takeIf { it.isNotBlank() }
+                ?: track.quality?.takeIf { it.isNotBlank() }
                 ?: if (isLocalOrCached) "已缓存" else ""
             _state.update { it.copy(qualityLabel = effectiveQuality, isErrorNotice = false) }
             persistLastPlaybackState(liveQueue)
-            if (!activeTrack.isPreview) {
-                incrementTrackPlayCountAsync(activeTrack.id)
+            if (!track.isPreview) {
+                incrementTrackPlayCountAsync(track.id)
             }
         }
     }
@@ -1921,6 +2747,34 @@ class PlaybackController internal constructor(
     }
 
     /**
+     * Builds the Media3 resumption payload for `MediaSession.Callback.onPlaybackResumption`
+     * (`L-07`): restores the persisted queue plus the last collection/episode position so a
+     * Bluetooth/system cold wake resumes exactly where the user left off.
+     */
+    fun buildResumptionMediaItems(
+        libraryTracks: List<TrackItem>,
+        resolveStartPositionMs: (TrackItem) -> Long = { 0L },
+    ): MediaSession.MediaItemsWithStartPosition? {
+        val snapshot = runCatching { stateStorage?.load() }.getOrNull() ?: return null
+        if (snapshot.queueIds.isEmpty()) return null
+        val byId = libraryTracks.associateBy { it.id }
+        val restoredTracks = snapshot.queueIds.mapNotNull { byId[it] }.distinctBy { it.id }
+        if (restoredTracks.isEmpty()) return null
+        val savedCurrentId = snapshot.queueIds.getOrNull(snapshot.currentIndex)
+        val startIndex = savedCurrentId
+            ?.let { id -> restoredTracks.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+            ?: snapshot.currentIndex.coerceIn(0, restoredTracks.lastIndex)
+        val active = restoredTracks[startIndex]
+        val startPositionMs = runCatching { resolveStartPositionMs(active) }.getOrDefault(0L)
+            .coerceAtLeast(0L)
+        return MediaSession.MediaItemsWithStartPosition(
+            restoredTracks.map(::buildMediaItem),
+            startIndex,
+            startPositionMs,
+        )
+    }
+
+    /**
      * Exposed internal helper for JVM tests verifying A-11 high-frequency progress updates
      * emit ONLY on [progressState] without touching [state].
      */
@@ -1944,65 +2798,80 @@ class PlaybackController internal constructor(
         }
     }
 
+    private suspend fun awaitProgressTick(intervalMs: Long) {
+        if (intervalMs <= HIGH_PRECISION_PROGRESS_POLL_INTERVAL_MS) {
+            delay(intervalMs)
+            return
+        }
+        // Wake immediately if full-screen high-precision lyric sync turns on during a 500ms sleep.
+        withTimeoutOrNull(intervalMs) {
+            _highPrecisionProgress.first { it }
+        }
+    }
+
     internal fun startProgressLoop() {
         if (progressJob != null) return
         progressJob = scope.launch {
             while (isActive) {
                 val st = _state.value
                 val track = st.currentTrack
-                if (track != null && st.isPlaying) {
-                    val bounds = PlaybackQueue.computeTrimBoundsMs(track)
-                    if (!simPlaybackActive && mediaController != null) {
-                        val ctrl = mediaController!!
-                        if (!acceptsPlayerEvent() || pendingSeekUntilNs?.let { nanoTime() < it } == true) {
-                            delay(PROGRESS_POLL_INTERVAL_MS)
-                            continue
-                        }
-                        val playerPosMs = ctrl.currentPosition.coerceAtLeast(0L)
-                        val playerBufferedMs = ctrl.bufferedPosition.coerceAtLeast(0L)
-                        val playerDurMs = ctrl.duration.takeIf { it > 0L } ?: 0L
-                        val absPosMs = TrimCoordinateMapper.playerPositionToAbsoluteMs(playerPosMs, bounds)
-                        val absBufferedMs = TrimCoordinateMapper.playerPositionToAbsoluteMs(playerBufferedMs, bounds)
-                        val effEndMs = TrimCoordinateMapper.effectiveEndMs(bounds, playerDurMs, track.duration)
+                // L-07 / F-01: fully suspend (no wakeups) whenever nothing is playing.
+                if (track == null || !st.isPlaying) {
+                    _state.first { it.currentTrack != null && it.isPlaying }
+                    continue
+                }
+                val intervalMs = currentProgressPollIntervalMs()
+                val bounds = PlaybackQueue.computeTrimBoundsMs(track)
+                if (!simPlaybackActive && mediaController != null) {
+                    val ctrl = mediaController!!
+                    if (!acceptsPlayerEvent() || pendingSeekUntilNs?.let { nanoTime() < it } == true) {
+                        awaitProgressTick(intervalMs)
+                        continue
+                    }
+                    val playerPosMs = ctrl.currentPosition.coerceAtLeast(0L)
+                    val playerBufferedMs = ctrl.bufferedPosition.coerceAtLeast(0L)
+                    val playerDurMs = ctrl.duration.takeIf { it > 0L } ?: 0L
+                    val absPosMs = TrimCoordinateMapper.playerPositionToAbsoluteMs(playerPosMs, bounds)
+                    val absBufferedMs = TrimCoordinateMapper.playerPositionToAbsoluteMs(playerBufferedMs, bounds)
+                    val effEndMs = TrimCoordinateMapper.effectiveEndMs(bounds, playerDurMs, track.duration)
+                    val lyricIdx = PlaybackQueue.activeLyricIndex(
+                        cachedLyricTimesSec,
+                        absPosMs,
+                        st.lyricOffsetSec,
+                    )
+                    _progressState.update { current ->
+                        current.copy(
+                            currentPositionMs = absPosMs,
+                            bufferedPositionMs = absBufferedMs,
+                            trimStartMs = bounds.startMs,
+                            durationMs = effEndMs,
+                            activeLyricIndex = lyricIdx,
+                        )
+                    }
+                } else {
+                    val currentProgress = _progressState.value
+                    val nextAbsMs = (currentProgress.currentPositionMs + intervalMs)
+                        .coerceAtMost(currentProgress.durationMs.coerceAtLeast(1L))
+                    if (PlaybackQueue.hasReachedTrimEnd(track, nextAbsMs, currentProgress.durationMs) ||
+                        (currentProgress.durationMs > 0L && nextAbsMs >= currentProgress.durationMs)
+                    ) {
+                        if (!stopAfterCurrentTrack()) skipNext(isAutoAdvance = true)
+                    } else {
                         val lyricIdx = PlaybackQueue.activeLyricIndex(
                             cachedLyricTimesSec,
-                            absPosMs,
+                            nextAbsMs,
                             st.lyricOffsetSec,
                         )
                         _progressState.update { current ->
                             current.copy(
-                                currentPositionMs = absPosMs,
-                                bufferedPositionMs = absBufferedMs,
-                                trimStartMs = bounds.startMs,
-                                durationMs = effEndMs,
+                                currentPositionMs = nextAbsMs,
+                                bufferedPositionMs = current.durationMs,
                                 activeLyricIndex = lyricIdx,
                             )
                         }
-                    } else {
-                        val currentProgress = _progressState.value
-                        val nextAbsMs = (currentProgress.currentPositionMs + PROGRESS_POLL_INTERVAL_MS)
-                            .coerceAtMost(currentProgress.durationMs.coerceAtLeast(1L))
-                        if (PlaybackQueue.hasReachedTrimEnd(track, nextAbsMs, currentProgress.durationMs) ||
-                            (currentProgress.durationMs > 0L && nextAbsMs >= currentProgress.durationMs)
-                        ) {
-                            if (!stopAfterCurrentTrack()) skipNext(isAutoAdvance = true)
-                        } else {
-                            val lyricIdx = PlaybackQueue.activeLyricIndex(
-                                cachedLyricTimesSec,
-                                nextAbsMs,
-                                st.lyricOffsetSec,
-                            )
-                            _progressState.update { current ->
-                                current.copy(
-                                    currentPositionMs = nextAbsMs,
-                                    bufferedPositionMs = current.durationMs,
-                                    activeLyricIndex = lyricIdx,
-                                )
-                            }
-                        }
                     }
                 }
-                delay(PROGRESS_POLL_INTERVAL_MS)
+                awaitProgressTick(intervalMs)
             }
         }
     }
@@ -2051,6 +2920,8 @@ class PlaybackController internal constructor(
             sourceLabel = queue.source.label,
             playModeWire = queue.playMode.wireValue,
             isModeOverride = isModeOverride,
+            modeOverrideKind = PersistedPlaybackSnapshot.modeOverrideKindOf(modeOverride),
+            modeOverrideId = PersistedPlaybackSnapshot.modeOverrideIdOf(modeOverride),
         )
         // SharedPreferences.apply schedules disk IO and preserves the order of edits.
         runCatching { storage.save(snapshot) }
@@ -2086,12 +2957,16 @@ class PlaybackController internal constructor(
 
     fun release() {
         StreamResolutionRegistry.removeListener(streamResolvedListener)
+        if (!connectionDeferred.isCompleted) connectionDeferred.complete(null)
         progressJob?.cancel()
         progressJob = null
         playJob?.cancel()
         lyricsJob?.cancel()
         recoveryJob?.cancel()
+        cancelPreResolve()
         sleepTimerJob?.cancel()
+        controllerResolvedIds.forEach { StreamResolutionRegistry.invalidate(it) }
+        controllerResolvedIds.clear()
         mediaController?.removeListener(playerListener)
         mediaController?.release()
         mediaController = null
@@ -2099,9 +2974,52 @@ class PlaybackController internal constructor(
     }
 
     companion object {
-        private const val PROGRESS_POLL_INTERVAL_MS = 500L
+        internal const val PROGRESS_POLL_INTERVAL_MS = 500L
+        internal const val HIGH_PRECISION_PROGRESS_POLL_INTERVAL_MS = 100L
+        internal const val PRE_RESOLVE_STABLE_PLAYBACK_DELAY_MS = 3_000L
+        internal const val PRE_RESOLVE_DEFAULT_TTL_SEC = 40L * 60L
+        private const val CONNECTION_HANDSHAKE_TIMEOUT_MS = 2_500L
         const val ORDER_ONCE_FINISHED_NOTICE = "当前列表已播放完毕"
         const val SLEEP_TIMER_AFTER_TRACK_NOTICE = "定时关闭：本首播放完毕，已自动暂停"
+        const val CONNECTION_RETRY_NOTICE = "音频服务连接超时，点击重试"
+        const val CIRCUIT_BREAKER_TRIPPED_NOTICE = "连续 3 首音频流失效，已暂停播放"
+
+        /**
+         * Pure selection policy for next-track silent pre-resolve (`Batch V6 §6.3`):
+         * - Skips single-track queues and `REPEAT_ONE` (`single`) mode.
+         * - Skips the tail track in `ORDER_ONCE` mode (`nextIndex(true) == null`).
+         * - Wraps around to index `0` at the tail in `LIST_LOOP` / `SHUFFLE`.
+         * - Skips local files, already-cached library tracks, and tracks with a valid non-expired
+         *   entry in [StreamResolutionRegistry].
+         */
+        internal fun selectPreResolveCandidate(
+            queue: PlaybackQueue,
+            isTrackCached: (TrackItem) -> Boolean = { false },
+            hasValidResolvedStream: (String) -> Boolean = { StreamResolutionRegistry.getValid(it) != null },
+        ): TrackItem? {
+            if (queue.items.size <= 1) return null
+            if (queue.playMode == PlayMode.REPEAT_ONE) return null
+            val nextIdx = queue.nextIndex(isAutoAdvance = true) ?: return null
+            if (nextIdx == queue.currentIndex) return null
+            val nextTrack = queue.items.getOrNull(nextIdx) ?: return null
+            if (nextTrack.id == queue.currentTrack?.id) return null
+            if (!nextTrack.localPath.isNullOrBlank()) return null
+            if (!nextTrack.isPreview && isTrackCached(nextTrack)) return null
+            if (hasValidResolvedStream(nextTrack.id)) return null
+            return nextTrack
+        }
+
+        /**
+         * Ensures a pre-resolved stream carries an explicit expiration timestamp (defaulting to
+         * 40 minutes when the upstream resolver omitted `expiresAtEpochSec`).
+         */
+        internal fun ensurePreResolveTtl(
+            stream: ResolvedStream,
+            nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        ): ResolvedStream {
+            if (stream.isLocalFile || stream.expiresAtEpochSec > 0L) return stream
+            return stream.copy(expiresAtEpochSec = nowEpochSec + PRE_RESOLVE_DEFAULT_TTL_SEC)
+        }
 
         /** Rounds lyric offset to nearest 0.1s (`AU-22`), normalizing `-0.0` to `0.0`. */
         internal fun roundOffsetToTenth(value: Double): Double {

@@ -35,8 +35,50 @@ class ShareUrlExtractorTest {
     }
 
     @Test
+    fun extractsB23ShortLinkWithHyphensAndUnderscores() {
+        val shared = "分享好歌 https://b23.tv/aB_12-cD?share_medium=android_i，快听！"
+        assertEquals(
+            "https://b23.tv/aB_12-cD?share_medium=android_i",
+            ShareUrlExtractor.extract(shared),
+        )
+        assertEquals(
+            "https://b23.tv/xY-9_z0",
+            ShareUrlExtractor.extract("点开 https://b23.tv/xY-9_z0）"),
+        )
+    }
+
+    @Test
+    fun extractsBili2233ShortLinkFromShareText() {
+        val shared = "【现场版】星海 https://bili2233.cn/Xy_99-ab。"
+        assertEquals(
+            "https://bili2233.cn/Xy_99-ab",
+            ShareUrlExtractor.extract(shared),
+        )
+        assertEquals(
+            "https://www.bili2233.cn/mN_01-PQ?share_source=copy_web",
+            ShareUrlExtractor.extract("链接：https://www.bili2233.cn/mN_01-PQ?share_source=copy_web】"),
+        )
+    }
+
+    @Test
+    fun extractsBilibiliListCollectionUrl() {
+        val desktopList = "收藏播单 https://www.bilibili.com/list/123456?sid=7890&desc=1)"
+        assertEquals(
+            "https://www.bilibili.com/list/123456?sid=7890&desc=1",
+            ShareUrlExtractor.extract(desktopList),
+        )
+        val mobileList = "合集 https://m.bilibili.com/list/ml998877?oid=12345，推荐"
+        assertEquals(
+            "https://m.bilibili.com/list/ml998877?oid=12345",
+            ShareUrlExtractor.extract(mobileList),
+        )
+    }
+
+    @Test
     fun returnsNullForNonBilibiliText() {
         assertNull(ShareUrlExtractor.extract("https://example.com/music/123"))
+        assertNull(ShareUrlExtractor.extract("https://evil-bili2233.cn/abc_123"))
+        assertNull(ShareUrlExtractor.extract("https://notb23.tv/abc-123"))
         assertNull(ShareUrlExtractor.extract("   "))
         assertNull(ShareUrlExtractor.extract(null))
     }

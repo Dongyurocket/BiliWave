@@ -1,13 +1,13 @@
 package com.biliwave.android.core
 
 /**
- * Extracts Bilibili video URLs, short links (`b23.tv`), or raw BV/av identifiers from
- * Android `ACTION_SEND` shared text or user clipboard input.
+ * Extracts Bilibili video/list URLs, short links (`b23.tv` / `bili2233.cn`), or raw BV/av
+ * identifiers from Android `ACTION_SEND` shared text or user clipboard input.
  */
 object ShareUrlExtractor {
 
     private val BILI_URL_REGEX = Regex(
-        """https?://(?:(?:www|m)\.)?(?:bilibili\.com/(?:video|audio|festival)/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+|b23\.tv/[A-Za-z0-9]+)""",
+        """https?://(?:(?:www|m)\.)?(?:bilibili\.com/(?:video|audio|festival|list)/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+|(?:b23\.tv|bili2233\.cn)/[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-]+)*(?:\?[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*)?)""",
         RegexOption.IGNORE_CASE,
     )
 

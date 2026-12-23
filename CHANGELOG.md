@@ -6,6 +6,41 @@
 
 ---
 
+## [3.0.0] - 2026-12-23
+
+基于 [BiliWave Android 3.0 全面体验重塑总架构与实施计划](doc/plan/2026-12-23-android-v3-ux-aesthetics-fluidity-master-plan.md)（Batch V1–V6 全量落地 + 模拟器一/二/三级界面与前后对照全链路审阅验收）完成 Android 端视觉美学、人机交互、播放舞台、状态机逻辑与流畅度的代际跃迁，并同步纳入 Windows 桌面端底部播放 Dock 精调：
+
+### Added
+- **BiliWave Android 3.0 视觉设计系统与物理动效基座（`Batch V2` / `Batch V5`）**：
+  - 建立 **Warm Obsidian（`#09090C`）× Porcelain（`#F3F4F6`）** 四级 Surface 色阶、`9+3` 排版字阶、三档语义 Scrim 与三层语义按钮家族（`BiliWavePrimaryButton` / `SecondaryButton` / `DestructiveButton`）。
+  - 新增 `Motion.kt`（9 类弹簧 Token 与 `LocalReducedMotion` 监听 `ANIMATOR_DURATION_SCALE` 无障碍降级）、`Haptics.kt`（5 级 `BiliWaveHaptics` 原生分层触觉）与 `ArtworkAmbientExtractor.kt`（零重依赖 24×24 降采样 + HSL AA/AAA 安全钳位 + LRU-32 动态封面氛围引擎）。
+  - 新增独立 5 秒安全网 `BiliWaveUndoBanner`（覆盖队列删曲原位续播、清空队列完整快照撤销、歌单移出）、歌单独立二级详情页、从曲库多选加歌抽屉、歌单曲目拖拽排序与 2 步剪贴板感知 `ImportMusicBottomSheet`。
+- **播放器连续舞台与专业级交互（`Batch V4`）**：
+  - 新增 `PlayerOverlayHost`（单 `AnchoredDraggable` 连续跟手展开/下拉 + 底层视差缩放/圆角 + Android 14+ `PredictiveBackHandler`）。
+  - 新增自定义纤细三档 Scrubbing 进度条 `BiliWaveSeekBar`（`4dp→8dp` 弹簧扩轨、缓冲进度层、裁剪斜纹、竖向 `1.0x / 0.5x / 0.25x` 精细微调与 `≥ 60` 分钟 `H:MM:SS` 格式化）。
+  - 新增 `BatchV1StateAndLogicTest`、`DesignSystemV3Test`、`AppShellAndPlaylistOpsTest`、`BatchV6PerfAndPreResolveTest` 等离线 JVM 测试套件（Android JVM 单测由 180 项扩充至 **235 项全绿**）。
+
+### Changed
+- **全端壳层与四大核心页面交互重塑（`Batch V3`）**：
+  - **彻底根治全仓 `Surface(onClick)` 48dp 隐形撑胖畸变**：重写统一 `BiliWaveSegmentedControl`（涵盖播放页「封面/歌词」、发现页、设置页主题与裁剪弹窗）与全仓筛选/工具胶囊，实现 `32dp` 紧凑视觉与 `44dp` 无障碍热区解耦。
+  - 底部 Chrome 瘦身为 `58dp` 紧凑自定义导航栏 + `56dp` 悬浮 `MiniPlayerBar`（消除进度条圆角红点穿帮），多选态自动收起底栏与 MiniPlayer 彻底消除三层叠盖；以 `TabFadeThrough` 替代 `HorizontalPager` 消除跨页横扫与隐藏页重组；升级单击当前 Tab 智能退二级/回顶与完整分层返回栈。
+  - **曲库**：筛选与排序两层解耦、长按单曲直入多选、多 P 合集改中性纸张叠层并进入独立全高详情 Sheet、智能洗歌名增加前后预览确认。
+  - **发现**：顶栏合并 `推荐 | 收藏夹` + 搜索/导入释放首屏空间、单行频道条、纯净封面精选大卡（移除封面四角遮挡按钮）、双区搜索（本地曲库+在线结果）、移除 `1.8x touchSlop` 改定向轴锁。
+  - **歌单**：升级 2 列四宫格封面网格 + 独立二级详情页 + 贴底多选 `AddToPlaylistSheet`；**设置**：4 大心智分组重排、1 步整合扫码+折叠 Cookie 登录抽屉、退出登录二次确认、后台播放保护实时检测电池白名单、拆掉关于抽屉 6 枚粉色按钮墙、清零内部字段术语。
+- **播放器无界歌词与队列升级**：全屏背景与光晕随封面动态渐变、播停封面弹簧缩放、双行歌词预览去框透明化、底部主控去三色拼盘与圆形主钮光学右移居中；歌词舞台去卡片粉框并接入 `DstIn` 上下渐隐、`graphicsLayer` 景深衰减与手滚时间瞄准尺；队列抽屉支持动态高度、右侧手柄直拖排序、`animateItem()` 与「定位当前」浮钮。
+- **120Hz 渲染流畅度、图片管道与 TTFA 音频起播工程（`Batch V6`）**：
+  - B 站图床封面接入 `@w_h_1c.webp` 分档缩略图降采样与 OkHttp 12 并发连接池；Coil 开启 `RGB565` 与 20% 内存配额；锁屏/通知栏接入 `CoilMediaBitmapLoader` 复用本地缓存；`ExoPlayer` 注入音频级 `DefaultLoadControl`（`600ms` 首播起播缓冲）、共享 HTTP/2 `OkHttpStreamDataSource`、下一首 3 秒稳播静默预解析、单 Key 增量缓存刷新与按需 `100ms` 歌词同步；引入 `compose_stability.conf` 并安全收窄 `proguard-rules.pro`。
+  - 模拟器 `bench_android_jank.ps1` 同口径前后实测：冷启动 `2487ms → 1753ms`（`-29.5%`）、主题切换掉帧 `7.53% → 2.08%`（`-72%`）、在播空转 `0.52% → 0.00%`、发现页滚动 `1.18% → 0.48%`。
+- **Windows 桌面端底部播放 Dock 视觉精调**：圆形播放/暂停主钮锁定 `1:1` 防变形、播放三角光学右移微调、高光微质感阴影、中窄屏响应式断点折叠优化与 `prefers-reduced-motion` 动效归零。
+
+### Fixed
+- **根治 Android 7 项 P0 状态机与并发逻辑隐患（`Batch V1`）**：
+  - 引入 `LibraryMutationQueue`（Mutex + 单调版本号）串行化曲库/歌单 RMW 并提供乐观收藏与防重入，杜绝连点丢曲；消除播放期每 500ms 主线程全库扫描与每 5s 写盘击穿根重组；冷启动 2× `loadLibrary` / 3× `SimpleCache` 扫盘压至 1× 异步按需。
+  - `PlaybackController` 落地 `onTracksDeleted` 原子批量删曲防连环重启与暂停误开播、`transitionGeneration` 切歌代际锁与连续 3 次失败熔断器、修复 `StreamResolutionRegistry` `byCacheKey` 索引恢复章节切片 `backupUrls` 备用 CDN 切换、移除生产静默假播死锁；`AuthSessionCoordinator` 确认 Cookie `-101` 失效后真注销防僵尸复活；`BiliWavePlaybackService` 覆写 `onPlaybackResumption` 支持后台/蓝牙冷唤醒恢复队列。
+  - 修复暗色危险钮 `2.77:1`、浅色底栏 `4.24:1` 与动态取色 `textMuted` 亮度反转对比度问题；`BiliWaveSwipeActionRow` 增设左右 `28dp` 系统边缘返回排除带与真实多行互斥；扩展 `ShareUrlExtractor` 支持 `bili2233.cn` 与 `bilibili.com/list/...`。
+
+---
+
 ## [2.7.0] - 2026-12-23
 
 基于 [全端体验升级、Android 18 项压测 + 38 项逻辑与交互深度审计及桌面端「B 站收藏夹」总方案](doc/plan/2026-12-23-desktop-favorites-and-android-full-audit-plan.md) 完成 Windows 桌面端「B 站收藏夹」一级视图、Android 播放器手势与全端渲染流畅度根治、38 项操作逻辑与人机交互修复及长效自动化测试体系建设：
