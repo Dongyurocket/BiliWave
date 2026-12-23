@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -94,7 +95,10 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     val scope = rememberCoroutineScope()
     val libraryListState = rememberLazyListState()
     val discoverListState = rememberLazyListState()
+    val discoverFavListState = rememberLazyListState()
+    val discoverSearchListState = rememberLazyListState()
     val playlistsListState = rememberLazyListState()
+    val settingsListState = rememberLazyListState()
     val pagerState = rememberPagerState(
         initialPage = state.selectedTab.ordinal,
         pageCount = { MainTab.entries.size },
@@ -105,10 +109,17 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     }
     var libraryMultiSelecting by remember { mutableStateOf(false) }
     var playlistsMultiSelecting by remember { mutableStateOf(false) }
+    // BUG-04: favorites batch mode lives inside Discover; the shell mirrors its batch bar visibility.
+    var favBatchBarVisible by remember { mutableStateOf(false) }
     val pagerScrollEnabled = activeRowSwipes.isEmpty() &&
         !libraryMultiSelecting &&
         !playlistsMultiSelecting &&
-        !(state.discoverSubTab == DiscoverSubTab.FAVORITES && state.favSelectionMode)
+        !(state.selectedTab == MainTab.DISCOVER &&
+            state.discoverSubTab == DiscoverSubTab.FAVORITES &&
+            (state.favSelectionMode || favBatchBarVisible))
+    val anyBottomBatchBarVisible = (state.selectedTab == MainTab.LIBRARY && libraryMultiSelecting) ||
+        (state.selectedTab == MainTab.PLAYLISTS && playlistsMultiSelecting) ||
+        (state.selectedTab == MainTab.DISCOVER && favBatchBarVisible)
     var lastTabTapMs by remember { mutableStateOf(0L) }
     var lastTappedTab by remember { mutableStateOf<MainTab?>(null) }
 
@@ -144,13 +155,22 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                 MainTab.LIBRARY -> if (libraryListState.layoutInfo.totalItemsCount > 0) {
                     libraryListState.animateScrollToItem(0)
                 }
-                MainTab.DISCOVER -> if (discoverListState.layoutInfo.totalItemsCount > 0) {
-                    discoverListState.animateScrollToItem(0)
+                MainTab.DISCOVER -> {
+                    val activeState = when (state.discoverSubTab) {
+                        DiscoverSubTab.RECOMMEND -> discoverListState
+                        DiscoverSubTab.FAVORITES -> discoverFavListState
+                        DiscoverSubTab.SEARCH -> discoverSearchListState
+                    }
+                    if (activeState.layoutInfo.totalItemsCount > 0) {
+                        activeState.animateScrollToItem(0)
+                    }
                 }
                 MainTab.PLAYLISTS -> if (playlistsListState.layoutInfo.totalItemsCount > 0) {
                     playlistsListState.animateScrollToItem(0)
                 }
-                MainTab.SETTINGS -> Unit
+                MainTab.SETTINGS -> if (settingsListState.layoutInfo.totalItemsCount > 0) {
+                    settingsListState.animateScrollToItem(0)
+                }
             }
         }
     }
@@ -234,6 +254,11 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                     onOpenQueue = { viewModel.openQueueSheet(true) },
                                 )
                             }
+                            // BUG-16 polish: hairline separation keeps the bottom bar legible in light mode.
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = palette.listDividerSubtle,
+                            )
                             NavigationBar(containerColor = palette.navBarContainer) {
                                 MainTab.entries.forEach { tab ->
                                     NavigationBarItem(
@@ -306,6 +331,8 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onSyncCollectionParts = viewModel::checkAndSyncCollectionParts,
                                 onSelectionModeChanged = { libraryMultiSelecting = it },
                                 progressStateFlow = viewModel.playbackProgress,
+                                pendingExpandCollectionKey = state.pendingExpandCollectionKey,
+                                onConsumePendingExpandCollectionKey = viewModel::consumePendingExpandCollectionKey,
                             )
                             MainTab.DISCOVER -> DiscoverScreen(
                                 state = state,
@@ -348,6 +375,11 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onToggleFavItemSelected = viewModel::toggleFavItemSelected,
                                 onSelectAllFavItemsOnPage = viewModel::selectAllFavItemsOnPage,
                                 onImportSelectedFavItems = viewModel::importSelectedFavItems,
+                                recommendListState = discoverListState,
+                                favoritesListState = discoverFavListState,
+                                searchListState = discoverSearchListState,
+                                currentPlayingTrack = playback.currentTrack,
+                                onFavBatchBarVisibleChanged = { favBatchBarVisible = it },
                             )
                             MainTab.PLAYLISTS -> PlaylistsScreen(
                                 state = state,
@@ -372,6 +404,9 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onFavoriteTracks = viewModel::favoriteTracks,
                                 onRemoveTracksFromPlaylist = viewModel::removeTracksFromPlaylist,
                                 onSelectionModeChanged = { playlistsMultiSelecting = it },
+                                onToggleFavorite = viewModel::toggleFavorite,
+                                onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
+                                onCreatePlaylistAndAddTrack = viewModel::createPlaylistAndAddTrack,
                             )
                             MainTab.SETTINGS -> SettingsScreen(
                                 state = state,
@@ -398,6 +433,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onCheckUpdates = viewModel::checkForUpdatesManual,
                                 onToggleAutoCheckUpdate = viewModel::setAutoCheckUpdate,
                                 onOpenUpdateDialog = viewModel::openUpdateDialog,
+                                listState = settingsListState,
                             )
                         }
                     }
@@ -437,6 +473,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                             viewModel.updateTrackTrim(track.id, trimStart, trimEnd)
                         },
                         onRetry = { viewModel.playbackController.retryCurrentTrack(forceRefresh = true) },
+                        sleepTimerStateFlow = viewModel.sleepTimerState,
                     )
                 }
 
@@ -503,10 +540,12 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
         }
 
         // DEC-1 Option 1: Liquid-glass floating pill centered above MiniPlayer / BottomNav (or bottom controls in NowPlaying).
+        // BUG-11: when a floating batch bar is docked, lift the toast above it instead of covering its actions.
+        val baseToastBottomPadding = if (playback.currentTrack != null) 164.dp else 92.dp
         val toastBottomPadding = when {
             state.showNowPlayingSheet -> 96.dp
-            playback.currentTrack != null -> 164.dp
-            else -> 92.dp
+            anyBottomBatchBarVisible -> baseToastBottomPadding + 72.dp
+            else -> baseToastBottomPadding
         }
         BiliWaveToastBanner(
             notice = state.toastNotice,

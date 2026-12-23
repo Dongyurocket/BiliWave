@@ -51,6 +51,10 @@ val LightTextMuted = Color(0xFF64748B)
 val DarkError = Color(0xFFFCA5A5)
 val LightError = Color(0xFFDC2626)
 
+// Semantic warning tokens (swipe-to-remove, destructive hints)
+val AmberWarningDark = Color(0xFFF59E0B)
+val AmberWarningLight = Color(0xFFD97706)
+
 // Legacy aliases retained for any external callers while UI migrates to MaterialTheme.colorScheme
 val GlassFill = GlassFillDark
 val GlassFillStrong = GlassFillStrongDark

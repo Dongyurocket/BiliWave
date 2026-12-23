@@ -10,8 +10,10 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,7 +28,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -57,10 +62,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -74,11 +79,12 @@ import com.biliwave.android.core.BiliUserInfo
 import com.biliwave.android.core.QrLoginStatus
 import com.biliwave.android.playback.MediaCacheManager
 import com.biliwave.android.ui.BiliWaveUiState
+import com.biliwave.android.ui.components.BiliWaveTopBar
 import com.biliwave.android.ui.components.QrCodeImage
+import com.biliwave.android.ui.components.SoftCardContainer
 import com.biliwave.android.ui.components.UserAvatar
 import com.biliwave.android.ui.theme.AppThemeMode
 import com.biliwave.android.ui.theme.BiliWaveTheme
-import com.biliwave.android.ui.theme.GlassCard
 import com.biliwave.android.ui.theme.ThemePreferenceState
 
 internal object SettingsCopy {
@@ -220,6 +226,7 @@ fun SettingsScreen(
     onCheckUpdates: () -> Unit = {},
     onToggleAutoCheckUpdate: (Boolean) -> Unit = {},
     onOpenUpdateDialog: () -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
@@ -281,19 +288,16 @@ fun SettingsScreen(
     val effectiveCacheLimitMb = MediaCacheManager.effectiveActiveCacheLimitMb(state.settings.maxCacheMB)
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
+        contentPadding = PaddingValues(top = 10.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Level-1 header: title only, no filler subtitle
+        // Level-1 header: shared BiliWaveTopBar aligned to Library/Discover/Playlists baseline
         item(key = "settings_header", contentType = "header") {
-            Text(
-                text = SettingsCopy.PAGE_TITLE,
-                style = MaterialTheme.typography.headlineMedium,
-                color = colorScheme.onBackground,
-            )
+            BiliWaveTopBar(title = SettingsCopy.PAGE_TITLE)
         }
 
         // Compact single-row top account summary card
@@ -301,8 +305,9 @@ fun SettingsScreen(
             val user = state.settings.user
             val title = buildAccountDisplayTitle(state.settings.hasCookie, user)
             val subtitle = buildAccountDisplaySubtitle(state.settings.hasCookie)
-            GlassCard(
+            SoftCardContainer(
                 modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 18.dp,
                 onClick = { showAccountSheet = true },
             ) {
                 Row(
@@ -325,17 +330,30 @@ fun SettingsScreen(
                         Text(
                             text = title,
                             style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                            color = if (state.settings.hasCookie) palette.accentSuccess else colorScheme.onSurface,
+                            color = colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (state.settings.hasCookie) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.accentSuccess),
+                                )
+                            }
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     if (state.settings.hasCookie) {
@@ -520,19 +538,33 @@ fun SettingsScreen(
                             sizeDp = 48,
                         )
                         Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
                             Text(
                                 text = buildAccountDisplayTitle(hasCookie = true, user = user),
                                 style = MaterialTheme.typography.titleMedium,
-                                color = palette.accentSuccess,
+                                color = colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = SettingsCopy.ACCOUNT_LOGGED_IN_SUBTITLE,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colorScheme.onSurfaceVariant,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.accentSuccess),
+                                )
+                                Text(
+                                    text = SettingsCopy.ACCOUNT_LOGGED_IN_SUBTITLE,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                     Button(
@@ -1065,9 +1097,10 @@ fun SettingsScreen(
     }
 
     if (state.showCookieDialog) {
-        var sessdata by rememberSaveable { mutableStateOf("") }
-        var biliJct by rememberSaveable { mutableStateOf("") }
-        var dedeUserId by rememberSaveable { mutableStateOf("") }
+        // BUG-01: keep sensitive credentials in memory only, never SavedInstanceState Bundle.
+        var sessdata by remember { mutableStateOf("") }
+        var biliJct by remember { mutableStateOf("") }
+        var dedeUserId by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { onOpenCookieDialog(false) },
             title = { Text("Cookie 登录（本地加密）") },
@@ -1115,7 +1148,8 @@ fun SettingsScreen(
     }
 
     if (state.showExportImportDialog) {
-        var editableJson by rememberSaveable(state.exportedLibraryJson) {
+        // BUG-01: keep potentially large library JSON out of SavedInstanceState Bundle (avoid TransactionTooLargeException).
+        var editableJson by remember(state.exportedLibraryJson) {
             mutableStateOf(state.exportedLibraryJson)
         }
         AlertDialog(
@@ -1135,6 +1169,26 @@ fun SettingsScreen(
                         maxLines = 12,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("BiliWave Library JSON", editableJson))
+                                    onShowMessage("已复制脱敏备份文本")
+                                }.onFailure {
+                                    onShowMessage("复制文本失败")
+                                }
+                            },
+                            enabled = editableJson.isNotBlank(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("复制文本")
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -1164,7 +1218,10 @@ private fun SettingsGroupSection(
             color = colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 6.dp),
         )
-        GlassCard(modifier = Modifier.fillMaxWidth()) {
+        SoftCardContainer(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 18.dp,
+        ) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 content = content,
@@ -1177,7 +1234,7 @@ private fun SettingsGroupSection(
 private fun SettingsRowDivider() {
     HorizontalDivider(
         modifier = Modifier.padding(horizontal = 16.dp),
-        color = MaterialTheme.colorScheme.outlineVariant,
+        color = BiliWaveTheme.colors.listDividerSubtle,
     )
 }
 

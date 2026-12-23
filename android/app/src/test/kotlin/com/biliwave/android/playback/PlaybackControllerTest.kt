@@ -18,7 +18,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -561,6 +563,88 @@ class PlaybackControllerTest {
             controller.playQueue(tracks, 0, QueueSource.libraryAll(), step4.playModeOverride)
             advanceUntilIdle()
             assertEquals(PlayMode.LIST_LOOP, controller.state.value.playMode)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Test
+    fun sleepTimerCountdownTicksOnlyEmitSleepTimerStateAndNotPlaybackUiState() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val baseGateway = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false)
+        val stubGateway = object : BiliWaveCoreGateway by baseGateway {
+            override suspend fun resolveAudioStream(trackId: String, forceRefresh: Boolean): ResolvedStream =
+                ResolvedStream(trackId = trackId, url = "https://upos-sz-mirrorcos.bilivideo.com/$trackId.m4s", qualityLabel = "192K AAC")
+
+            override suspend fun getLyrics(trackId: String, refresh: Boolean): LyricDocument =
+                LyricDocument(trackId = trackId)
+        }
+
+        val controller = PlaybackController(
+            appContext = null,
+            gateway = stubGateway,
+            dispatcher = dispatcher,
+            connectServiceOnDemand = false,
+        )
+        try {
+            val track = TrackItem(id = "t_sleep", title = "Sleep Track", duration = 600L)
+            controller.playQueue(listOf(track), startIndex = 0)
+            advanceUntilIdle()
+            assertTrue(controller.state.value.isPlaying)
+
+            val uiStateEmissions = mutableListOf<PlaybackUiState>()
+            val timerEmissions = mutableListOf<SleepTimerState>()
+
+            val uiCollectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+                controller.state.collect { uiStateEmissions += it }
+            }
+            val timerCollectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+                controller.sleepTimerState.collect { timerEmissions += it }
+            }
+
+            // Clear initial replay emissions
+            uiStateEmissions.clear()
+            timerEmissions.clear()
+
+            // Start 15-minute countdown: emits once on both state & sleepTimerState
+            controller.setSleepTimer(SleepTimerOption.MIN_15)
+            assertEquals(1, uiStateEmissions.size)
+            assertEquals(SleepTimerState(SleepTimerOption.MIN_15, 900), controller.state.value.sleepTimer)
+            assertEquals(SleepTimerState(SleepTimerOption.MIN_15, 900), controller.sleepTimerState.value)
+
+            uiStateEmissions.clear()
+            timerEmissions.clear()
+
+            // Advance 5 seconds: ONLY sleepTimerState updates per second, PlaybackUiState receives ZERO emissions
+            advanceTimeBy(5_100L)
+            runCurrent()
+            assertEquals(
+                "PlaybackUiState must receive ZERO emissions during per-second sleep timer ticks",
+                0,
+                uiStateEmissions.size,
+            )
+            assertEquals(listOf(899, 898, 897, 896, 895), timerEmissions.map { it.remainingSec })
+            assertEquals(SleepTimerState(SleepTimerOption.MIN_15, 895), controller.sleepTimerState.value)
+
+            // Advance remaining 895 seconds to trigger auto-pause transition
+            advanceTimeBy(895_000L)
+            runCurrent()
+            assertEquals(
+                "PlaybackUiState should emit exactly once on countdown expiry auto-pause",
+                1,
+                uiStateEmissions.size,
+            )
+            assertFalse(controller.state.value.isPlaying)
+            assertEquals(SleepTimerState(SleepTimerOption.OFF, 0), controller.state.value.sleepTimer)
+            assertEquals(SleepTimerState(SleepTimerOption.OFF, 0), controller.sleepTimerState.value)
+            assertEquals("定时关闭已触发，已暂停播放", controller.state.value.statusNotice)
+
+            uiCollectJob.cancel()
+            timerCollectJob.cancel()
         } finally {
             controller.release()
         }

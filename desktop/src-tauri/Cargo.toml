@@ -1,6 +1,6 @@
 [package]
 name = "biliwave-desktop"
-version = "2.4.0"
+version = "2.5.0"
 description = "BiliWave Windows Tauri v2 desktop shell"
 authors = ["Dongyurocket", "BiliWave Contributors"]
 license = "MIT"

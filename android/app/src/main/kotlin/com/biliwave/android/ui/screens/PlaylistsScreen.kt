@@ -1,7 +1,9 @@
 package com.biliwave.android.ui.screens
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,27 +13,32 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.LibraryAdd
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shuffle
@@ -40,14 +47,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
@@ -71,7 +75,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -81,13 +84,54 @@ import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.ui.BiliWaveUiState
+import com.biliwave.android.ui.BiliWaveViewModel
+import com.biliwave.android.ui.components.AddToPlaylistDialog
 import com.biliwave.android.ui.components.ArtworkThumb
+import com.biliwave.android.ui.components.BiliWaveBatchAction
+import com.biliwave.android.ui.components.BiliWaveBatchBar
+import com.biliwave.android.ui.components.BiliWaveCircleIconButton
+import com.biliwave.android.ui.components.BiliWaveEmptyState
+import com.biliwave.android.ui.components.BiliWaveMultiSelectTopBar
+import com.biliwave.android.ui.components.BiliWavePlayPillButton
+import com.biliwave.android.ui.components.BiliWaveTopBar
+import com.biliwave.android.ui.components.DrawerMetaBadge
+import com.biliwave.android.ui.components.DrawerQuickActionTile
+import com.biliwave.android.ui.components.DrawerSheetActionRow
+import com.biliwave.android.ui.components.SoftCardContainer
+import com.biliwave.android.ui.components.formatMs
 import com.biliwave.android.ui.components.playModeIcon
 import com.biliwave.android.ui.theme.BiliWaveTheme
-import com.biliwave.android.ui.theme.GlassCard
 import kotlin.math.abs
 
-@OptIn(ExperimentalMaterial3Api::class)
+internal data class PlaylistUiStateSnapshot(
+    val expandedPlaylistId: String?,
+    val multiSelectPlaylistId: String?,
+    val selectedTrackIds: Set<String>,
+)
+
+internal fun reconcilePlaylistUiState(
+    playlists: List<PlaylistItem>,
+    expandedPlaylistId: String?,
+    multiSelectPlaylistId: String?,
+    selectedTrackIds: Set<String>,
+): PlaylistUiStateSnapshot {
+    val playlistById = playlists.associateBy { it.id }
+    val nextExpanded = expandedPlaylistId?.takeIf { it in playlistById }
+    val nextMultiSelect = multiSelectPlaylistId?.takeIf { it in playlistById }
+    val nextSelected = if (nextMultiSelect == null) {
+        emptySet()
+    } else {
+        val validTrackIds = playlistById[nextMultiSelect]?.trackIds?.toHashSet().orEmpty()
+        selectedTrackIds.filterTo(LinkedHashSet()) { it in validTrackIds }
+    }
+    return PlaylistUiStateSnapshot(
+        expandedPlaylistId = nextExpanded,
+        multiSelectPlaylistId = nextMultiSelect,
+        selectedTrackIds = nextSelected,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun PlaylistsScreen(
     state: BiliWaveUiState,
@@ -110,6 +154,9 @@ fun PlaylistsScreen(
     onFavoriteTracks: (List<TrackItem>) -> Unit = {},
     onRemoveTracksFromPlaylist: (String, List<String>) -> Unit = { _, _ -> },
     onSelectionModeChanged: (Boolean) -> Unit = {},
+    onToggleFavorite: (TrackItem) -> Unit = {},
+    onAddTrackToPlaylist: (playlistId: String, trackId: String) -> Unit = { _, _ -> },
+    onCreatePlaylistAndAddTrack: (name: String, trackId: String) -> Unit = { _, _ -> },
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
@@ -123,6 +170,7 @@ fun PlaylistsScreen(
     var playlistPendingModeConfig by remember { mutableStateOf<PlaylistItem?>(null) }
     var drawerPlaylist by remember { mutableStateOf<PlaylistItem?>(null) }
     var drawerTrackItem by remember { mutableStateOf<Pair<PlaylistItem, TrackItem>?>(null) }
+    var trackPendingAddOtherPlaylist by remember { mutableStateOf<Pair<PlaylistItem, TrackItem>?>(null) }
     var multiSelectPlaylistId by remember { mutableStateOf<String?>(null) }
     var selectedPlaylistTrackIds by remember { mutableStateOf(setOf<String>()) }
     var renameInput by rememberSaveable { mutableStateOf("") }
@@ -133,6 +181,25 @@ fun PlaylistsScreen(
         multiSelectPlaylistId = null
         selectedPlaylistTrackIds = emptySet()
     }
+
+    // `BUG-15`: defensively clear stale expanded/multi-select IDs if playlists are deleted/changed.
+    LaunchedEffect(state.playlists) {
+        val reconciled = reconcilePlaylistUiState(
+            playlists = state.playlists,
+            expandedPlaylistId = expandedPlaylistId,
+            multiSelectPlaylistId = multiSelectPlaylistId,
+            selectedTrackIds = selectedPlaylistTrackIds,
+        )
+        if (reconciled.expandedPlaylistId != expandedPlaylistId) {
+            expandedPlaylistId = reconciled.expandedPlaylistId
+        }
+        if (reconciled.multiSelectPlaylistId != multiSelectPlaylistId) {
+            multiSelectPlaylistId = reconciled.multiSelectPlaylistId
+        }
+        if (reconciled.selectedTrackIds != selectedPlaylistTrackIds) {
+            selectedPlaylistTrackIds = reconciled.selectedTrackIds
+        }
+    }
     LaunchedEffect(multiSelectPlaylistId) {
         onSelectionModeChanged(multiSelectPlaylistId != null)
     }
@@ -140,51 +207,73 @@ fun PlaylistsScreen(
         onDispose { onSelectionModeChanged(false) }
     }
 
+    val activeMultiSelectPlaylist = remember(state.playlists, multiSelectPlaylistId) {
+        multiSelectPlaylistId?.let { id -> state.playlists.firstOrNull { it.id == id } }
+    }
+    val activeMultiSelectTracks = remember(activeMultiSelectPlaylist, trackById) {
+        activeMultiSelectPlaylist?.trackIds?.mapNotNull { trackById[it] }.orEmpty()
+    }
+    val selectedTracksInActivePlaylist = remember(activeMultiSelectTracks, selectedPlaylistTrackIds) {
+        activeMultiSelectTracks.filter { it.id in selectedPlaylistTrackIds }
+    }
+    val allSelectedInActivePlaylist = activeMultiSelectTracks.isNotEmpty() &&
+        activeMultiSelectTracks.all { it.id in selectedPlaylistTrackIds }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
     ) {
-        Spacer(modifier = Modifier.height(12.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column {
-                Text("歌单", style = MaterialTheme.typography.headlineMedium, color = colorScheme.onBackground)
-                Text(
-                    text = "共 ${state.playlists.size} 个自建歌单",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colorScheme.onSurfaceVariant,
-                )
-            }
-            FilledTonalButton(onClick = { showCreateDialog = true }) {
-                Icon(Icons.Rounded.Add, contentDescription = null)
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("新建歌单")
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (multiSelectPlaylistId != null) {
+            BiliWaveMultiSelectTopBar(
+                selectedCount = selectedTracksInActivePlaylist.size,
+                allSelected = allSelectedInActivePlaylist,
+                onToggleSelectAll = {
+                    selectedPlaylistTrackIds = if (allSelectedInActivePlaylist) {
+                        emptySet()
+                    } else {
+                        activeMultiSelectTracks.map { it.id }.toSet()
+                    }
+                },
+                onDone = { exitPlaylistMultiSelect() },
+            )
+        } else {
+            BiliWaveTopBar(
+                title = "歌单",
+                countText = state.playlists.size.takeIf { it > 0 }?.toString(),
+            ) {
+                IconButton(onClick = { showCreateDialog = true }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "新建歌单",
+                        tint = colorScheme.onSurface,
+                    )
+                }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-
         if (state.playlists.isEmpty()) {
-            Box(
+            BiliWaveEmptyState(
+                icon = Icons.AutoMirrored.Rounded.QueueMusic,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("还没有歌单，点击右上角创建一个吧", color = palette.textMuted)
-            }
+                title = "还没有自建歌单",
+                subtitle = "可以把喜欢的曲目分类整理成主题歌单，支持独立默认播放模式",
+                primaryActionLabel = "新建歌单",
+                primaryActionIcon = Icons.Rounded.Add,
+                onPrimaryAction = { showCreateDialog = true },
+            )
         } else {
             // A-11: Flatten expanded playlist tracks into top-level LazyColumn items so 500+ track
             // playlists recycle lazily at 60fps+ instead of eagerly rendering inside one item.
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(top = 6.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 state.playlists.forEach { playlist ->
                     val expanded = expandedPlaylistId == playlist.id
@@ -200,27 +289,33 @@ fun PlaylistsScreen(
                         val toggleExpanded: () -> Unit = {
                             val nextExpanded = if (expanded) null else playlist.id
                             expandedPlaylistId = nextExpanded
-                            if (nextExpanded == null || multiSelectPlaylistId != playlist.id) {
+                            if (nextExpanded == null || multiSelectPlaylistId != nextExpanded) {
                                 exitPlaylistMultiSelect()
                             }
                         }
-                        GlassCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            cornerRadius = 18.dp,
-                            strong = expanded || isPlayingPlaylist,
-                            onLongClick = { drawerPlaylist = playlist },
+                        SoftCardContainer(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            cornerRadius = 16.dp,
+                            highlighted = expanded || isPlayingPlaylist,
                             onClick = toggleExpanded,
+                            onLongClick = if (multiSelectPlaylistId != null) {
+                                null
+                            } else {
+                                { drawerPlaylist = playlist }
+                            },
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 12.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
+                                    .padding(start = 10.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 ArtworkThumb(
                                     coverUrl = playlistCover,
-                                    sizeDp = 48,
-                                    cornerRadiusDp = 12,
+                                    sizeDp = 50,
+                                    cornerRadiusDp = 11,
                                     contentDescription = playlist.name,
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
@@ -233,25 +328,16 @@ fun PlaylistsScreen(
                                             text = playlist.name,
                                             style = MaterialTheme.typography.titleMedium,
                                             color = if (isPlayingPlaylist) palette.accentPink else colorScheme.onSurface,
-                                            fontWeight = if (isPlayingPlaylist) FontWeight.SemiBold else FontWeight.Medium,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false),
                                         )
                                         if (isPlayingPlaylist) {
-                                            Surface(
-                                                shape = RoundedCornerShape(999.dp),
-                                                color = palette.accentPink.copy(alpha = 0.16f),
-                                            ) {
-                                                Text(
-                                                    text = "播放中",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = palette.accentPink,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                )
-                                            }
+                                            DrawerMetaBadge("播放中", palette.accentPink)
                                         }
                                     }
+                                    Spacer(modifier = Modifier.height(3.dp))
                                     Text(
                                         text = buildString {
                                             append("${playlistTracks.size} 首曲目")
@@ -259,199 +345,142 @@ fun PlaylistsScreen(
                                                 append(" · 默认：${defaultMode.labelZh}")
                                             }
                                         },
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        style = MaterialTheme.typography.bodySmall,
                                         color = colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                IconButton(onClick = { onPlayPlaylist(playlist) }) {
-                                    Icon(
-                                        Icons.Rounded.PlayArrow,
-                                        contentDescription = "播放歌单",
-                                        tint = palette.accentPink,
-                                    )
-                                }
-                                IconButton(
+                                BiliWaveCircleIconButton(
+                                    icon = Icons.Rounded.PlayArrow,
+                                    contentDescription = "播放歌单",
+                                    onClick = { onPlayPlaylist(playlist) },
+                                    tint = palette.accentPink,
+                                    sizeDp = 38,
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                BiliWaveCircleIconButton(
+                                    icon = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (expanded) "收起歌单" else "展开歌单",
                                     onClick = toggleExpanded,
-                                ) {
-                                    Icon(
-                                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                        contentDescription = if (expanded) "收起歌单" else "展开歌单",
-                                        tint = palette.textMuted,
-                                    )
-                                }
-                                IconButton(onClick = { drawerPlaylist = playlist }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreVert,
-                                        contentDescription = "歌单更多操作",
-                                        tint = colorScheme.onSurfaceVariant,
-                                    )
-                                }
+                                    sizeDp = 36,
+                                )
                             }
                         }
                     }
 
                     if (expanded) {
                         val selectionModeForPlaylist = multiSelectPlaylistId == playlist.id
-                        if (selectionModeForPlaylist) {
-                            item(
-                                key = "playlist_selection_${playlist.id}",
-                                contentType = "playlist_selection",
-                            ) {
-                                val selectedTracks = playlistTracks.filter {
-                                    it.id in selectedPlaylistTrackIds
-                                }
-                                val allSelected = playlistTracks.isNotEmpty() &&
-                                    playlistTracks.all { it.id in selectedPlaylistTrackIds }
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = "已选 ${selectedPlaylistTrackIds.size} 首",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = colorScheme.onSurface,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        TextButton(
-                                            onClick = {
-                                                selectedPlaylistTrackIds = if (allSelected) {
-                                                    emptySet()
-                                                } else {
-                                                    playlistTracks.map { it.id }.toSet()
-                                                }
-                                            },
-                                        ) {
-                                            Text(if (allSelected) "取消全选" else "全选")
-                                        }
-                                        TextButton(onClick = { exitPlaylistMultiSelect() }) {
-                                            Text("完成")
-                                        }
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        FilledTonalButton(
-                                            onClick = {
-                                                onAppendTracksToQueue(selectedTracks)
-                                                exitPlaylistMultiSelect()
-                                            },
-                                            enabled = selectedTracks.isNotEmpty(),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                        ) {
-                                            Text("加入队列")
-                                        }
-                                        OutlinedButton(
-                                            onClick = {
-                                                onFavoriteTracks(selectedTracks)
-                                                exitPlaylistMultiSelect()
-                                            },
-                                            enabled = selectedTracks.isNotEmpty(),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                        ) {
-                                            Text("收藏")
-                                        }
-                                        OutlinedButton(
-                                            onClick = {
-                                                onRemoveTracksFromPlaylist(
-                                                    playlist.id,
-                                                    selectedPlaylistTrackIds.toList(),
-                                                )
-                                                exitPlaylistMultiSelect()
-                                            },
-                                            enabled = selectedTracks.isNotEmpty(),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                        ) {
-                                            Text("移出歌单")
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            // Expanded compact toolbar above tracks
+                        if (!selectionModeForPlaylist) {
+                            // Lightweight expanded control strip aligned with Library's CollectionExpandedControls.
                             item(
                                 key = "playlist_toolbar_${playlist.id}",
                                 contentType = "playlist_toolbar",
                             ) {
-                                LazyRow(
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(start = 16.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    item(key = "tb_play_${playlist.id}") {
-                                        FilledTonalButton(
-                                            onClick = { onPlayPlaylist(playlist) },
-                                            enabled = playlistTracks.isNotEmpty(),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("顺序播放")
-                                        }
-                                    }
-                                    item(key = "tb_shuffle_${playlist.id}") {
-                                        OutlinedButton(
-                                            onClick = { onShufflePlaylist(playlist) },
-                                            enabled = playlistTracks.isNotEmpty(),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("随机播放")
-                                        }
-                                    }
-                                    item(key = "tb_append_${playlist.id}") {
-                                        OutlinedButton(
-                                            onClick = { onAppendPlaylistToQueue(playlist) },
-                                            enabled = playlistTracks.isNotEmpty(),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        ) {
-                                            Icon(
-                                                Icons.AutoMirrored.Rounded.PlaylistAdd,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("加入队列")
-                                        }
+                                    BiliWavePlayPillButton(
+                                        text = "顺序播放",
+                                        enabled = playlistTracks.isNotEmpty(),
+                                        onClick = { onPlayPlaylist(playlist) },
+                                    )
+                                    BiliWaveCircleIconButton(
+                                        icon = Icons.Rounded.Shuffle,
+                                        contentDescription = "随机播放",
+                                        onClick = { onShufflePlaylist(playlist) },
+                                        enabled = playlistTracks.isNotEmpty(),
+                                        sizeDp = 32,
+                                    )
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    IconButton(
+                                        onClick = { onAppendPlaylistToQueue(playlist) },
+                                        enabled = playlistTracks.isNotEmpty(),
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                                            contentDescription = "加入队列",
+                                            tint = if (playlistTracks.isNotEmpty()) {
+                                                colorScheme.onSurfaceVariant
+                                            } else {
+                                                colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                            },
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
                                     if (defaultMode != null) {
-                                        item(key = "tb_mode_${playlist.id}") {
-                                            FilterChip(
-                                                selected = true,
-                                                onClick = { playlistPendingModeConfig = playlist },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        imageVector = playModeIcon(defaultMode),
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(16.dp),
-                                                    )
-                                                },
-                                                label = { Text("默认：${defaultMode.labelZh}") },
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = palette.subtleItemFill,
+                                            onClick = { playlistPendingModeConfig = playlist },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = playModeIcon(defaultMode),
+                                                    contentDescription = "默认播放模式",
+                                                    tint = palette.accentCyan,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Text(
+                                                    text = defaultMode.labelZh,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.accentCyan,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        IconButton(
+                                            onClick = { playlistPendingModeConfig = playlist },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Tune,
+                                                contentDescription = "设置默认播放模式",
+                                                tint = colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp),
                                             )
                                         }
                                     }
-                                    item(key = "tb_multiselect_${playlist.id}") {
-                                        OutlinedButton(
-                                            onClick = {
-                                                multiSelectPlaylistId = playlist.id
-                                                selectedPlaylistTrackIds = emptySet()
+                                    IconButton(
+                                        onClick = {
+                                            multiSelectPlaylistId = playlist.id
+                                            selectedPlaylistTrackIds = emptySet()
+                                        },
+                                        enabled = playlistTracks.isNotEmpty(),
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Checklist,
+                                            contentDescription = "多选整理",
+                                            tint = if (playlistTracks.isNotEmpty()) {
+                                                colorScheme.onSurfaceVariant
+                                            } else {
+                                                colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                                             },
-                                            enabled = playlistTracks.isNotEmpty(),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        ) {
-                                            Text("多选管理")
-                                        }
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { drawerPlaylist = playlist },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MoreHoriz,
+                                            contentDescription = "歌单管理",
+                                            tint = colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
                                 }
                             }
@@ -462,11 +491,11 @@ fun PlaylistsScreen(
                                 key = "playlist_empty_${playlist.id}",
                                 contentType = "playlist_empty",
                             ) {
-                                GlassCard(
+                                SoftCardContainer(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(start = 16.dp),
-                                    cornerRadius = 14.dp,
+                                        .padding(start = 14.dp),
+                                    cornerRadius = 12.dp,
                                 ) {
                                     Text(
                                         text = "歌单暂无曲目，可在曲库点击「加入歌单」添加",
@@ -484,6 +513,8 @@ fun PlaylistsScreen(
                             ) { _, track ->
                                 val isCurrentTrack = isPlayingPlaylist && track.id == currentTrackId
                                 val selected = track.id in selectedPlaylistTrackIds
+                                val highlight = isCurrentTrack || (selectionModeForPlaylist && selected)
+                                val isCached = BiliWaveViewModel.isTrackCachedForUi(track, state.cachedTrackKeys)
                                 val rowKey = "playlist_${playlist.id}_${track.id}"
                                 val dismissState = rememberSwipeToDismissBoxState(
                                     confirmValueChange = { target ->
@@ -520,7 +551,7 @@ fun PlaylistsScreen(
                                     state = dismissState,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(start = 16.dp),
+                                        .padding(start = 14.dp),
                                     backgroundContent = {
                                         PlaylistTrackSwipeBackground(dismissState)
                                     },
@@ -528,31 +559,39 @@ fun PlaylistsScreen(
                                     enableDismissFromEndToStart = true,
                                     gesturesEnabled = !selectionModeForPlaylist,
                                 ) {
-                                    GlassCard(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        cornerRadius = 14.dp,
-                                        strong = isCurrentTrack || (selectionModeForPlaylist && selected),
-                                        onClick = {
-                                            if (selectionModeForPlaylist) {
-                                                selectedPlaylistTrackIds = if (selected) {
-                                                    selectedPlaylistTrackIds - track.id
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .combinedClickable(
+                                                onClick = {
+                                                    if (selectionModeForPlaylist) {
+                                                        selectedPlaylistTrackIds = if (selected) {
+                                                            selectedPlaylistTrackIds - track.id
+                                                        } else {
+                                                            selectedPlaylistTrackIds + track.id
+                                                        }
+                                                    } else {
+                                                        onPlayTrackInPlaylist(playlist, track)
+                                                    }
+                                                },
+                                                onLongClick = if (selectionModeForPlaylist) {
+                                                    null
                                                 } else {
-                                                    selectedPlaylistTrackIds + track.id
-                                                }
-                                            } else {
-                                                onPlayTrackInPlaylist(playlist, track)
-                                            }
-                                        },
-                                        onLongClick = if (selectionModeForPlaylist) {
-                                            null
-                                        } else {
-                                            { drawerTrackItem = playlist to track }
-                                        },
+                                                    {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        drawerTrackItem = playlist to track
+                                                    }
+                                                },
+                                            ),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (highlight) palette.activeHighlightFill else Color.Transparent,
+                                        contentColor = colorScheme.onSurface,
                                     ) {
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                                .padding(start = 6.dp, end = 2.dp, top = 7.dp, bottom = 7.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             if (selectionModeForPlaylist) {
@@ -566,11 +605,11 @@ fun PlaylistsScreen(
                                                         }
                                                     },
                                                 )
-                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Spacer(modifier = Modifier.width(2.dp))
                                             }
                                             ArtworkThumb(
                                                 coverUrl = track.cover,
-                                                sizeDp = 38,
+                                                sizeDp = 44,
                                                 cornerRadiusDp = 10,
                                                 contentDescription = track.title,
                                             )
@@ -578,26 +617,65 @@ fun PlaylistsScreen(
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     text = track.title,
-                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    style = MaterialTheme.typography.bodyLarge,
                                                     color = if (isCurrentTrack) palette.accentPink else colorScheme.onSurface,
-                                                    fontWeight = if (isCurrentTrack) FontWeight.SemiBold else FontWeight.Normal,
+                                                    fontWeight = if (isCurrentTrack) FontWeight.SemiBold else FontWeight.Medium,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
-                                                Text(
-                                                    text = track.artist,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                ) {
+                                                    if (isCached || !track.localPath.isNullOrBlank()) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.DownloadDone,
+                                                            contentDescription = "离线可用",
+                                                            tint = palette.accentSuccess.copy(alpha = 0.85f),
+                                                            modifier = Modifier.size(13.dp),
+                                                        )
+                                                    }
+                                                    val metaText = buildString {
+                                                        append(track.artist)
+                                                        if (track.duration > 0L) {
+                                                            append(" · ")
+                                                            append(formatMs(track.duration * 1000L))
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = metaText,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = if (isCurrentTrack) {
+                                                            palette.accentCyan
+                                                        } else {
+                                                            colorScheme.onSurfaceVariant
+                                                        },
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
                                             }
                                             if (!selectionModeForPlaylist) {
-                                                IconButton(onClick = { drawerTrackItem = playlist to track }) {
+                                                if (track.favorite) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Favorite,
+                                                        contentDescription = "已收藏",
+                                                        tint = palette.accentPink,
+                                                        modifier = Modifier
+                                                            .padding(start = 4.dp)
+                                                            .size(15.dp),
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = { drawerTrackItem = playlist to track },
+                                                    modifier = Modifier.size(36.dp),
+                                                ) {
                                                     Icon(
                                                         Icons.Rounded.MoreVert,
                                                         contentDescription = "曲目操作",
                                                         tint = palette.textMuted,
+                                                        modifier = Modifier.size(20.dp),
                                                     )
                                                 }
                                             }
@@ -610,8 +688,51 @@ fun PlaylistsScreen(
                 }
             }
         }
+
+        if (multiSelectPlaylistId != null && activeMultiSelectPlaylist != null) {
+            val targetPlaylist = activeMultiSelectPlaylist
+            val batchEnabled = selectedTracksInActivePlaylist.isNotEmpty()
+            Spacer(modifier = Modifier.height(6.dp))
+            BiliWaveBatchBar(
+                actions = listOf(
+                    BiliWaveBatchAction(
+                        label = "加入队列",
+                        icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        enabled = batchEnabled,
+                        onClick = {
+                            onAppendTracksToQueue(selectedTracksInActivePlaylist)
+                            exitPlaylistMultiSelect()
+                        },
+                    ),
+                    BiliWaveBatchAction(
+                        label = "收藏",
+                        icon = Icons.Rounded.FavoriteBorder,
+                        enabled = batchEnabled,
+                        onClick = {
+                            onFavoriteTracks(selectedTracksInActivePlaylist)
+                            exitPlaylistMultiSelect()
+                        },
+                    ),
+                    BiliWaveBatchAction(
+                        label = "移出歌单",
+                        icon = Icons.Rounded.Close,
+                        enabled = batchEnabled,
+                        isDestructive = true,
+                        onClick = {
+                            onRemoveTracksFromPlaylist(
+                                targetPlaylist.id,
+                                selectedTracksInActivePlaylist.map { it.id },
+                            )
+                            exitPlaylistMultiSelect()
+                        },
+                    ),
+                ),
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
     }
 
+    // 2-tier playlist bottom sheet
     drawerPlaylist?.let { target ->
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val drawerTracks = target.trackIds.mapNotNull { trackById[it] }
@@ -627,10 +748,10 @@ fun PlaylistsScreen(
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
-                    modifier = Modifier.padding(bottom = 10.dp),
+                    modifier = Modifier.padding(bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ArtworkThumb(
@@ -653,65 +774,97 @@ fun PlaylistsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant,
                         )
-                        Row(
-                            modifier = Modifier.padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (drawerPlaying) {
-                                PlaylistDrawerBadge("播放中", palette.accentPink)
-                            }
-                            target.resolvedDefaultPlayMode?.let { mode ->
-                                PlaylistDrawerBadge("默认：${mode.labelZh}", palette.accentCyan)
+                        if (drawerPlaying || target.resolvedDefaultPlayMode != null) {
+                            Row(
+                                modifier = Modifier.padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (drawerPlaying) {
+                                    DrawerMetaBadge("播放中", palette.accentPink)
+                                }
+                                target.resolvedDefaultPlayMode?.let { mode ->
+                                    DrawerMetaBadge("默认：${mode.labelZh}", palette.accentCyan)
+                                }
                             }
                         }
                     }
                 }
-                PlaylistDrawerAction(
-                    label = "顺序播放",
-                    icon = Icons.Rounded.PlayArrow,
-                    tint = palette.accentPink,
+
+                // Tier 1: 4-grid high-frequency playlist actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    onPlayPlaylist(target)
-                    drawerPlaylist = null
+                    DrawerQuickActionTile(
+                        label = "顺序播放",
+                        icon = Icons.Rounded.PlayArrow,
+                        tint = palette.accentPink,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        onPlayPlaylist(target)
+                        drawerPlaylist = null
+                    }
+                    DrawerQuickActionTile(
+                        label = "随机播放",
+                        icon = Icons.Rounded.Shuffle,
+                        tint = palette.accentCyan,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        onShufflePlaylist(target)
+                        drawerPlaylist = null
+                    }
+                    DrawerQuickActionTile(
+                        label = "加入队列",
+                        icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        tint = palette.accentCyan,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        onAppendPlaylistToQueue(target)
+                        drawerPlaylist = null
+                    }
+                    DrawerQuickActionTile(
+                        label = "播放模式",
+                        icon = Icons.Rounded.Tune,
+                        tint = palette.accentCyan,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        playlistPendingModeConfig = target
+                        drawerPlaylist = null
+                    }
                 }
-                PlaylistDrawerAction(
-                    label = "随机播放",
-                    icon = Icons.Rounded.Shuffle,
-                    tint = palette.accentCyan,
-                ) {
-                    onShufflePlaylist(target)
-                    drawerPlaylist = null
-                }
-                PlaylistDrawerAction(
-                    label = "追加到当前队列",
-                    icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                    tint = palette.accentCyan,
-                ) {
-                    onAppendPlaylistToQueue(target)
-                    drawerPlaylist = null
-                }
-                PlaylistDrawerAction(
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = palette.listDividerSubtle,
+                )
+
+                // Tier 2: Compact management & destructive actions
+                DrawerSheetActionRow(
                     label = "重命名",
                     icon = Icons.Rounded.Edit,
-                    tint = palette.accentCyan,
+                    tint = colorScheme.onSurfaceVariant,
                 ) {
                     playlistPendingRename = target
                     renameInput = target.name
                     drawerPlaylist = null
                 }
-                PlaylistDrawerAction(
-                    label = "设置默认播放模式",
-                    icon = Icons.Rounded.Tune,
-                    tint = palette.accentCyan,
-                ) {
-                    playlistPendingModeConfig = target
-                    drawerPlaylist = null
+                if (drawerTracks.isNotEmpty()) {
+                    DrawerSheetActionRow(
+                        label = "进入多选整理",
+                        icon = Icons.Rounded.Check,
+                        tint = colorScheme.onSurfaceVariant,
+                    ) {
+                        expandedPlaylistId = target.id
+                        multiSelectPlaylistId = target.id
+                        selectedPlaylistTrackIds = emptySet()
+                        drawerPlaylist = null
+                    }
                 }
                 HorizontalDivider(
                     modifier = Modifier.padding(vertical = 4.dp),
-                    color = palette.subtleItemFill,
+                    color = palette.listDividerSubtle,
                 )
-                PlaylistDrawerAction(
+                DrawerSheetActionRow(
                     label = "删除歌单",
                     icon = Icons.Rounded.DeleteOutline,
                     tint = colorScheme.error,
@@ -724,9 +877,11 @@ fun PlaylistsScreen(
         }
     }
 
+    // 2-tier playlist track bottom sheet
     drawerTrackItem?.let { (playlist, track) ->
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val isCurrent = activeQueueSourceId == playlist.id && currentTrackId == track.id
+        val trackCached = BiliWaveViewModel.isTrackCachedForUi(track, state.cachedTrackKeys)
         ModalBottomSheet(
             onDismissRequest = { drawerTrackItem = null },
             sheetState = sheetState,
@@ -737,10 +892,10 @@ fun PlaylistsScreen(
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
-                    modifier = Modifier.padding(bottom = 10.dp),
+                    modifier = Modifier.padding(bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ArtworkThumb(
@@ -759,56 +914,99 @@ fun PlaylistsScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = track.artist,
+                            text = buildString {
+                                append(track.artist)
+                                if (track.duration > 0L) {
+                                    append(" · ")
+                                    append(formatMs(track.duration * 1000L))
+                                }
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Row(
-                            modifier = Modifier.padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (isCurrent) {
-                                PlaylistDrawerBadge("播放中", palette.accentPink)
-                            }
-                            if (!track.quality.isNullOrBlank()) {
-                                PlaylistDrawerBadge(track.quality, palette.accentCyan)
+                        if (isCurrent || !track.quality.isNullOrBlank() || !track.localPath.isNullOrBlank() || trackCached) {
+                            Row(
+                                modifier = Modifier.padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (isCurrent) {
+                                    DrawerMetaBadge("播放中", palette.accentPink)
+                                }
+                                if (!track.quality.isNullOrBlank()) {
+                                    DrawerMetaBadge(track.quality, palette.accentCyan)
+                                }
+                                if (!track.localPath.isNullOrBlank()) {
+                                    DrawerMetaBadge("本地", palette.accentSuccess)
+                                } else if (trackCached) {
+                                    DrawerMetaBadge("已缓存", palette.accentSuccess)
+                                }
                             }
                         }
                     }
                 }
-                PlaylistDrawerAction(
-                    label = "下一首播放",
-                    icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
-                    tint = palette.accentCyan,
+
+                // Tier 1: 4-grid high-frequency track actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    onPlayNextTrack(track)
-                    drawerTrackItem = null
+                    DrawerQuickActionTile(
+                        label = "下一首",
+                        icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                        tint = palette.accentCyan,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        onPlayNextTrack(track)
+                        drawerTrackItem = null
+                    }
+                    DrawerQuickActionTile(
+                        label = "加队列",
+                        icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        tint = palette.accentCyan,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        onAppendTrackToQueue(track)
+                        drawerTrackItem = null
+                    }
+                    DrawerQuickActionTile(
+                        label = if (track.favorite) "已收藏" else "收藏",
+                        icon = if (track.favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                        tint = palette.accentPink,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        onToggleFavorite(track)
+                        drawerTrackItem = null
+                    }
+                    DrawerQuickActionTile(
+                        label = "加其他歌单",
+                        icon = Icons.Rounded.LibraryAdd,
+                        tint = palette.accentCyan,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        trackPendingAddOtherPlaylist = playlist to track
+                        drawerTrackItem = null
+                    }
                 }
-                PlaylistDrawerAction(
-                    label = "加入播放队列",
-                    icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                    tint = palette.accentCyan,
-                ) {
-                    onAppendTrackToQueue(track)
-                    drawerTrackItem = null
-                }
-                PlaylistDrawerAction(
-                    label = "多选管理",
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    color = palette.listDividerSubtle,
+                )
+
+                // Tier 2: Compact secondary actions
+                DrawerSheetActionRow(
+                    label = "进入多选整理",
                     icon = Icons.Rounded.Check,
-                    tint = palette.accentCyan,
+                    tint = colorScheme.onSurfaceVariant,
                 ) {
                     expandedPlaylistId = playlist.id
                     multiSelectPlaylistId = playlist.id
                     selectedPlaylistTrackIds = setOf(track.id)
                     drawerTrackItem = null
                 }
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 4.dp),
-                    color = palette.subtleItemFill,
-                )
-                PlaylistDrawerAction(
+                DrawerSheetActionRow(
                     label = "移出本歌单",
                     icon = Icons.Rounded.Close,
                     tint = colorScheme.error,
@@ -821,6 +1019,23 @@ fun PlaylistsScreen(
         }
     }
 
+    trackPendingAddOtherPlaylist?.let { (_, targetTrack) ->
+        AddToPlaylistDialog(
+            trackTitle = targetTrack.title,
+            playlists = state.playlists,
+            existingTrackId = targetTrack.id,
+            onDismiss = { trackPendingAddOtherPlaylist = null },
+            onSelectPlaylist = { targetPlaylist ->
+                onAddTrackToPlaylist(targetPlaylist.id, targetTrack.id)
+                trackPendingAddOtherPlaylist = null
+            },
+            onCreateAndAdd = { name ->
+                onCreatePlaylistAndAddTrack(name, targetTrack.id)
+                trackPendingAddOtherPlaylist = null
+            },
+        )
+    }
+
     if (showCreateDialog) {
         AlertDialog(
             onDismissRequest = { showCreateDialog = false },
@@ -831,6 +1046,7 @@ fun PlaylistsScreen(
                     onValueChange = { newPlaylistName = it },
                     label = { Text("歌单名称") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
@@ -843,6 +1059,7 @@ fun PlaylistsScreen(
                             showCreateDialog = false
                         }
                     },
+                    enabled = newPlaylistName.isNotBlank(),
                 ) {
                     Text("创建")
                 }
@@ -881,6 +1098,7 @@ fun PlaylistsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
                                 .clickable {
                                     onSetPlaylistDefaultPlayMode(target.id, mode)
                                     playlistPendingModeConfig = null
@@ -924,6 +1142,7 @@ fun PlaylistsScreen(
                     onValueChange = { renameInput = it },
                     label = { Text("新歌单名称") },
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
@@ -935,6 +1154,7 @@ fun PlaylistsScreen(
                             playlistPendingRename = null
                         }
                     },
+                    enabled = renameInput.isNotBlank(),
                 ) {
                     Text("保存")
                 }
@@ -947,7 +1167,7 @@ fun PlaylistsScreen(
         )
     }
 
-    // A-09: Delete playlist confirmation dialog
+    // A-09 + BUG-15: Delete playlist confirmation dialog with stale state cleanup
     playlistPendingDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { playlistPendingDelete = null },
@@ -961,6 +1181,12 @@ fun PlaylistsScreen(
             confirmButton = {
                 Button(
                     onClick = {
+                        if (expandedPlaylistId == target.id) {
+                            expandedPlaylistId = null
+                        }
+                        if (multiSelectPlaylistId == target.id) {
+                            exitPlaylistMultiSelect()
+                        }
                         onDeletePlaylist(target)
                         playlistPendingDelete = null
                     },
@@ -983,7 +1209,7 @@ private fun PlaylistTrackSwipeBackground(state: SwipeToDismissBoxState) {
     val direction = state.dismissDirection
     val background = when (direction) {
         SwipeToDismissBoxValue.StartToEnd -> palette.accentCyan
-        SwipeToDismissBoxValue.EndToStart -> Color(0xFFD97706)
+        SwipeToDismissBoxValue.EndToStart -> palette.accentWarning
         else -> Color.Transparent
     }
     val alignment = when (direction) {
@@ -999,7 +1225,7 @@ private fun PlaylistTrackSwipeBackground(state: SwipeToDismissBoxState) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(background)
             .padding(horizontal = 16.dp),
         contentAlignment = alignment,
@@ -1027,51 +1253,5 @@ private fun PlaylistTrackSwipeBackground(state: SwipeToDismissBoxState) {
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun PlaylistDrawerBadge(text: String, tint: Color) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = tint.copy(alpha = 0.16f),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = tint,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-        )
-    }
-}
-
-@Composable
-private fun PlaylistDrawerAction(
-    label: String,
-    icon: ImageVector,
-    tint: Color,
-    labelColor: Color = MaterialTheme.colorScheme.onSurface,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(22.dp),
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = labelColor,
-        )
     }
 }

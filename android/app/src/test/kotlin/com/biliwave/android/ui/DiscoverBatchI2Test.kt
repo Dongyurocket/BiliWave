@@ -16,6 +16,8 @@ import com.biliwave.android.core.toPreviewTrackItem
 import com.biliwave.android.security.AndroidKeystoreCredentialStore
 import com.biliwave.android.security.InMemoryAesGcmCipherBackend
 import com.biliwave.android.security.InMemoryEncryptedStorage
+import com.biliwave.android.ui.screens.formatDiscoverSubtitle
+import com.biliwave.android.ui.screens.isDiscoverItemPlaying
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,6 +43,93 @@ class DiscoverBatchI2Test {
         return LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false).apply {
             initPaths(dataDir.absolutePath, cacheDir.absolutePath)
         }
+    }
+
+    @Test
+    fun discoverItemPlayingMatchesBvidCidAndFallsBackWhenDiscoverCidIsZero() {
+        val playing = TrackItem(id = "tr_playing", bvid = "BV1PLAY", cid = 42L, title = "Playing")
+
+        assertTrue(
+            "Exact bvid + cid must highlight",
+            isDiscoverItemPlaying(
+                DiscoverItem(bvid = "BV1PLAY", cid = 42L, title = "", artist = ""),
+                playing,
+            ),
+        )
+        assertTrue(
+            "Single-part discover cards (cid == 0) fall back to bvid",
+            isDiscoverItemPlaying(
+                DiscoverItem(bvid = "BV1PLAY", cid = 0L, title = "", artist = ""),
+                playing,
+            ),
+        )
+        assertFalse(
+            "Another part of the same video must not highlight",
+            isDiscoverItemPlaying(
+                DiscoverItem(bvid = "BV1PLAY", cid = 43L, title = "", artist = ""),
+                playing,
+            ),
+        )
+        assertFalse(
+            "Unrelated bvid must not highlight",
+            isDiscoverItemPlaying(
+                DiscoverItem(bvid = "BV1OTHER", cid = 42L, title = "", artist = ""),
+                playing,
+            ),
+        )
+        assertFalse(
+            "Nothing is playing when the current track is null",
+            isDiscoverItemPlaying(
+                DiscoverItem(bvid = "BV1PLAY", cid = 42L, title = "", artist = ""),
+                null,
+            ),
+        )
+        assertFalse(
+            "Blank bvids never match",
+            isDiscoverItemPlaying(
+                DiscoverItem(bvid = "", cid = 0L, title = "", artist = ""),
+                TrackItem(id = "tr_blank", bvid = "", cid = 0L, title = "Blank"),
+            ),
+        )
+    }
+
+    @Test
+    fun discoverSubtitleOmitsTagAlreadyShownBySelectedUpBadge() {
+        val base = DiscoverItem(
+            bvid = "BV1SUB",
+            cid = 1L,
+            title = "晴天",
+            artist = "VV音乐局",
+            duration = 269L,
+            playCount = 123_000L,
+        )
+
+        assertEquals(
+            "VV音乐局 · 04:29 · 12.3万播放 · Hi-Res",
+            formatDiscoverSubtitle(base.copy(tag = "Hi-Res")),
+        )
+        assertEquals(
+            "精选 UP badge already carries the tag, so it must not repeat in the subtitle",
+            "VV音乐局 · 04:29 · 12.3万播放",
+            formatDiscoverSubtitle(base.copy(tag = "精选 UP")),
+        )
+        assertEquals(
+            "优先 tag is also represented by the badge",
+            "VV音乐局 · 04:29 · 12.3万播放",
+            formatDiscoverSubtitle(base.copy(tag = "优先推荐")),
+        )
+        assertEquals(
+            "Empty metadata degrades to just the artist",
+            "VV音乐局",
+            formatDiscoverSubtitle(
+                DiscoverItem(bvid = "BV1SUB", cid = 1L, title = "晴天", artist = "VV音乐局"),
+            ),
+        )
+        assertEquals(
+            "Nothing to show stays blank",
+            "",
+            formatDiscoverSubtitle(DiscoverItem(bvid = "BV1SUB", cid = 1L, title = "", artist = "")),
+        )
     }
 
     @Test

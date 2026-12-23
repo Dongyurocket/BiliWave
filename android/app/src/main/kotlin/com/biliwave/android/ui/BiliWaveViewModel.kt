@@ -18,6 +18,7 @@ import com.biliwave.android.core.DiscoverRecommendMode
 import com.biliwave.android.core.FavFolderItem
 import com.biliwave.android.core.LibraryCollectionGrouper
 import com.biliwave.android.core.LibraryCollectionItem
+import com.biliwave.android.core.LibraryDisplayEntry
 import com.biliwave.android.core.LibraryFilterTab
 import com.biliwave.android.core.LyricSearchResult
 import com.biliwave.android.core.PlayMode
@@ -48,6 +49,7 @@ import com.biliwave.android.playback.PlaybackUiState
 import com.biliwave.android.playback.QueueSource
 import com.biliwave.android.playback.QueueSourceType
 import com.biliwave.android.playback.SleepTimerOption
+import com.biliwave.android.playback.SleepTimerState
 import com.biliwave.android.playback.StreamHeaderRegistry
 import com.biliwave.android.playback.StreamResolutionRegistry
 import com.biliwave.android.ui.components.NoticeTone
@@ -180,6 +182,7 @@ data class BiliWaveUiState(
     val librarySortOrder: LibrarySortOrder = LibrarySortOrder.ADDED_DESC,
     val reversedCollectionKeys: Set<String> = emptySet(),
     val collectionProgressMap: Map<String, CollectionProgress> = emptyMap(),
+    val pendingExpandCollectionKey: String? = null,
     // Discover / Search / Favorites with pagination, loading & error states (A-12)
     val discoverSubTab: DiscoverSubTab = DiscoverSubTab.RECOMMEND,
     val discoverItems: List<DiscoverItem> = emptyList(),
@@ -251,6 +254,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     val initState: StateFlow<CoreInitState> = app.initState
     val playbackState: StateFlow<PlaybackUiState> get() = playbackController.state
     val playbackProgress: StateFlow<PlaybackProgressState> get() = playbackController.progressState
+    val sleepTimerState: StateFlow<SleepTimerState> get() = playbackController.sleepTimerState
     val themePreference: StateFlow<ThemePreferenceState> get() = app.themePreferences.state
 
     fun setThemeMode(mode: AppThemeMode) {
@@ -389,11 +393,17 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun selectTab(tab: MainTab) {
-        _uiState.update { it.copy(selectedTab = tab) }
+        _uiState.update { stateAfterSelectTab(it, tab) }
         if (tab == MainTab.SETTINGS) {
             viewModelScope.launch(Dispatchers.IO) {
                 mediaCacheManager.refreshStats()
             }
+        }
+    }
+
+    fun consumePendingExpandCollectionKey() {
+        if (_uiState.value.pendingExpandCollectionKey != null) {
+            _uiState.update { it.copy(pendingExpandCollectionKey = null) }
         }
     }
 
@@ -1235,13 +1245,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    /** Opens the existing Library import dialog to resolve all parts of a shared BV/link. */
+    /** Opens the root import dialog in place to resolve all parts of a shared BV/link without switching tabs. */
     fun openImportResolverFromDiscover(input: String) {
         val clean = input.trim()
         if (clean.isEmpty()) return
         _uiState.update {
             it.copy(
-                selectedTab = MainTab.LIBRARY,
                 showImportDialog = true,
                 importInputText = clean,
                 resolvedCandidates = emptyList(),
@@ -1265,7 +1274,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun playTrack(track: TrackItem) {
         val current = _uiState.value
-        val list = filterLibraryTracks(current)
+        val list = visibleLibraryTracksForPlayback(current)
         val inFiltered = list.any { it.id == track.id }
         val queueList = if (inFiltered) list else current.tracks
         val source = if (inFiltered) resolveLibraryQueueSource(current) else QueueSource.libraryAll()
@@ -1384,7 +1393,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun deleteCollection(collection: LibraryCollectionItem) {
-        val allMembers = _uiState.value.tracks.filter {
+        val allTracksBeforeDelete = _uiState.value.tracks
+        val allMembers = allTracksBeforeDelete.filter {
             LibraryCollectionGrouper.groupKeyForTrack(it) == collection.key
         }.ifEmpty { collection.tracks }
         if (allMembers.isEmpty()) return
@@ -1392,7 +1402,15 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             runCatching {
                 LibraryBatchOps.deleteTracks(gateway, allMembers.map { it.id })
                 allMembers.forEach { playbackController.onTrackDeleted(it.id) }
-                collectionProgressStore.clearProgress(collection.key)
+                withContext(Dispatchers.IO) {
+                    cleanupDeletedTrackResources(
+                        deletedTracks = allMembers,
+                        allTracksBeforeDelete = allTracksBeforeDelete,
+                        collectionKey = collection.key,
+                        clearProgress = collectionProgressStore::clearProgress,
+                        removeTrackCache = mediaCacheManager::removeTrackCache,
+                    )
+                }
                 val snapshot = gateway.loadLibrary()
                 playbackController.syncLibraryTracks(snapshot.tracks)
                 _uiState.update { it.copy(tracks = snapshot.tracks, playlists = snapshot.playlists) }
@@ -1420,7 +1438,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun playVisibleLibraryTracks(shuffle: Boolean = false) {
         val current = _uiState.value
-        val list = filterLibraryTracks(current)
+        val list = visibleLibraryTracksForPlayback(current)
         if (list.isEmpty()) {
             postMessage("当前筛选下暂无可播放曲目", NoticeTone.INFO)
             return
@@ -1598,15 +1616,16 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun deleteTrack(track: TrackItem) {
         viewModelScope.launch {
             runCatching {
+                val allTracksBeforeDelete = _uiState.value.tracks
                 gateway.deleteTrack(track.id)
                 playbackController.onTrackDeleted(track.id)
                 withContext(Dispatchers.IO) {
-                    val hasSibling = _uiState.value.tracks.any {
-                        it.id != track.id && !track.cacheKey.isNullOrBlank() && it.cacheKey == track.cacheKey
-                    }
-                    if (!hasSibling) {
-                        mediaCacheManager.removeTrackCache(track)
-                    }
+                    cleanupDeletedTrackResources(
+                        deletedTracks = listOf(track),
+                        allTracksBeforeDelete = allTracksBeforeDelete,
+                        clearProgress = collectionProgressStore::clearProgress,
+                        removeTrackCache = mediaCacheManager::removeTrackCache,
+                    )
                 }
                 val snapshot = gateway.loadLibrary()
                 playbackController.syncLibraryTracks(snapshot.tracks)
@@ -1699,19 +1718,16 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         if (tracks.isEmpty()) return
         viewModelScope.launch {
             runCatching {
-                val deleteIds = tracks.map { it.id }.toSet()
+                val allTracksBeforeDelete = _uiState.value.tracks
                 LibraryBatchOps.deleteTracks(gateway, tracks.map { it.id })
                 tracks.forEach { playbackController.onTrackDeleted(it.id) }
-                val remainingTracks = _uiState.value.tracks.filterNot { it.id in deleteIds }
                 withContext(Dispatchers.IO) {
-                    tracks.forEach { track ->
-                        val hasSibling = remainingTracks.any {
-                            !track.cacheKey.isNullOrBlank() && it.cacheKey == track.cacheKey
-                        }
-                        if (!hasSibling) {
-                            mediaCacheManager.removeTrackCache(track)
-                        }
-                    }
+                    cleanupDeletedTrackResources(
+                        deletedTracks = tracks,
+                        allTracksBeforeDelete = allTracksBeforeDelete,
+                        clearProgress = collectionProgressStore::clearProgress,
+                        removeTrackCache = mediaCacheManager::removeTrackCache,
+                    )
                 }
                 val snapshot = gateway.loadLibrary()
                 playbackController.syncLibraryTracks(snapshot.tracks)
@@ -1777,15 +1793,16 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 .onSuccess { result ->
                     val snapshot = gateway.loadLibrary()
                     playbackController.syncLibraryTracks(snapshot.tracks)
+                    val chapterKey = track.bvid.trim().takeIf { it.isNotEmpty() }?.let { "chapter:$it" }
                     _uiState.update {
                         it.copy(
                             tracks = snapshot.tracks,
                             playlists = snapshot.playlists,
                             settings = snapshot.settings,
-                            selectedTab = MainTab.PLAYLISTS,
+                            pendingExpandCollectionKey = chapterKey,
                         )
                     }
-                    postSuccess("已拆出 ${result.count} 首章节曲目并创建歌单「${result.playlist.name}」")
+                    postSuccess("已拆出 ${result.count} 集章节合集（并同步创建歌单「${result.playlist.name}」）")
                 }
                 .onFailure { err ->
                     postError("章节拆分失败：${err.message ?: "未知错误"}")
@@ -3158,6 +3175,84 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 state.favoritesOnly -> QueueSource.libraryFavorites()
                 state.cachedOnly -> QueueSource.libraryCached()
                 else -> QueueSource.libraryAll()
+            }
+        }
+
+        internal fun stateAfterSelectTab(current: BiliWaveUiState, tab: MainTab): BiliWaveUiState =
+            if (tab != MainTab.DISCOVER) {
+                current.copy(
+                    selectedTab = tab,
+                    favSelectionMode = false,
+                    favSelectedKeys = emptySet(),
+                )
+            } else {
+                current.copy(selectedTab = tab)
+            }
+
+        /**
+         * Returns the subset of [deletedTracks] that have no remaining sibling in
+         * [allTracksBeforeDelete] sharing the same non-blank `cacheKey`.
+         */
+        fun tracksWithoutRemainingCacheSibling(
+            deletedTracks: List<TrackItem>,
+            allTracksBeforeDelete: List<TrackItem>,
+        ): List<TrackItem> {
+            if (deletedTracks.isEmpty()) return emptyList()
+            val deleteIds = deletedTracks.mapTo(HashSet()) { it.id }
+            val remainingTracks = allTracksBeforeDelete.filterNot { it.id in deleteIds }
+            return deletedTracks.filter { track ->
+                val key = track.cacheKey
+                key.isNullOrBlank() || remainingTracks.none { it.cacheKey == key }
+            }
+        }
+
+        /**
+         * Post-delete cleanup shared by [deleteTrack], [deleteTracks], and [deleteCollection]:
+         * clears collection progress (when provided), each deleted track's long-audio progress key,
+         * and evicts audio cache only for tracks with no remaining sibling sharing `cacheKey`.
+         */
+        internal fun cleanupDeletedTrackResources(
+            deletedTracks: List<TrackItem>,
+            allTracksBeforeDelete: List<TrackItem>,
+            collectionKey: String? = null,
+            clearProgress: (String) -> Unit,
+            removeTrackCache: (TrackItem) -> Unit,
+        ) {
+            if (!collectionKey.isNullOrBlank()) {
+                clearProgress(collectionKey)
+            }
+            deletedTracks.forEach { track ->
+                clearProgress("track:${track.id}")
+            }
+            tracksWithoutRemainingCacheSibling(deletedTracks, allTracksBeforeDelete)
+                .forEach(removeTrackCache)
+        }
+
+        /**
+         * Flattens grouped Library entries into the exact playback order shown by `LibraryScreen`,
+         * preserving intra-collection episode ordering under every sort order.
+         */
+        fun visibleLibraryTracksForPlayback(state: BiliWaveUiState): List<TrackItem> {
+            val effectiveFilterTab =
+                if (state.libraryFilterTab == LibraryFilterTab.COLLECTIONS &&
+                    !LibraryCollectionGrouper.hasAnyCollections(state.tracks)
+                ) {
+                    LibraryFilterTab.ALL
+                } else {
+                    state.libraryFilterTab
+                }
+            return LibraryCollectionGrouper.buildEntries(
+                allTracks = state.tracks,
+                sortOrder = state.librarySortOrder,
+                filterTab = effectiveFilterTab,
+                cachedTrackKeys = state.cachedTrackKeys,
+                searchQuery = state.librarySearchQuery,
+                reversedCollectionKeys = state.reversedCollectionKeys,
+            ).flatMap { entry ->
+                when (entry) {
+                    is LibraryDisplayEntry.SingleTrack -> listOf(entry.track)
+                    is LibraryDisplayEntry.Collection -> entry.collection.tracks
+                }
             }
         }
 

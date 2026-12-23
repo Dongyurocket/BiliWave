@@ -7,7 +7,7 @@
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
 - [GLOSSARY.md](../GLOSSARY.md) — Windows 与 Android 双端共享领域术语表（含三列表与 4 态播放模式定义）
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.4.0` → `[Unreleased]`）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.5.0` → `[Unreleased]`）
 
 ## 架构决策（ADR）与交付记录
 
@@ -26,6 +26,8 @@
 - （当前无进行中专题规划）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
+
+- [2026-12-23-android-ui-unification-and-audit-plan.md](plan/2026-12-23-android-ui-unification-and-audit-plan.md) — Android 端全页面风格统一（对齐曲库标杆）与 UI/逻辑深度审计优化方案（Batch A1–A5 已验收，随 `v2.5.0` 发布）
 
 - [2026-12-23-library-ux-redesign-and-multipart-collection-plan.md](plan/2026-12-23-library-ux-redesign-and-multipart-collection-plan.md) — 曲库界面美学减负与多 P / 有声书合集体系优化方案（Batch C1–C4 及 `.so` 重编已验收）
 

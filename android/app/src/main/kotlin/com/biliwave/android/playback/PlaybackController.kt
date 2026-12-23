@@ -188,6 +188,9 @@ class PlaybackController internal constructor(
     private val _progressState = MutableStateFlow(PlaybackProgressState())
     val progressState: StateFlow<PlaybackProgressState> = _progressState.asStateFlow()
 
+    private val _sleepTimerState = MutableStateFlow(SleepTimerState())
+    val sleepTimerState: StateFlow<SleepTimerState> = _sleepTimerState.asStateFlow()
+
     @Volatile
     private var mediaController: MediaController? = null
 
@@ -233,7 +236,7 @@ class PlaybackController internal constructor(
             val prevTrackId = _state.value.currentTrack?.id
 
             // Handle "stop after current track" sleep timer on auto transition
-            if (_state.value.sleepTimer.option == SleepTimerOption.AFTER_CURRENT_TRACK &&
+            if (_sleepTimerState.value.option == SleepTimerOption.AFTER_CURRENT_TRACK &&
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
                 prevTrackId != null &&
                 prevTrackId != mediaId
@@ -334,7 +337,7 @@ class PlaybackController internal constructor(
                     }
                 }
                 Player.STATE_ENDED -> {
-                    if (_state.value.sleepTimer.option == SleepTimerOption.AFTER_CURRENT_TRACK) {
+                    if (_sleepTimerState.value.option == SleepTimerOption.AFTER_CURRENT_TRACK) {
                         clearSleepTimerInternal()
                         _state.update {
                             it.copy(
@@ -1094,29 +1097,39 @@ class PlaybackController internal constructor(
         sleepTimerJob = null
         when (option) {
             SleepTimerOption.OFF -> {
-                _state.update { it.copy(sleepTimer = SleepTimerState(SleepTimerOption.OFF, 0)) }
+                val next = SleepTimerState(SleepTimerOption.OFF, 0)
+                _sleepTimerState.value = next
+                _state.update { it.copy(sleepTimer = next) }
             }
             SleepTimerOption.AFTER_CURRENT_TRACK -> {
-                _state.update { it.copy(sleepTimer = SleepTimerState(SleepTimerOption.AFTER_CURRENT_TRACK, 0)) }
+                val next = SleepTimerState(SleepTimerOption.AFTER_CURRENT_TRACK, 0)
+                _sleepTimerState.value = next
+                _state.update { it.copy(sleepTimer = next) }
             }
             else -> {
                 val totalSec = (option.durationMinutes ?: 15) * 60
-                _state.update { it.copy(sleepTimer = SleepTimerState(option, totalSec)) }
+                val initial = SleepTimerState(option, totalSec)
+                _sleepTimerState.value = initial
+                _state.update { it.copy(sleepTimer = initial) }
                 sleepTimerJob = scope.launch {
                     var left = totalSec
                     while (isActive && left > 0) {
                         delay(1_000L)
                         left--
-                        _state.update { it.copy(sleepTimer = SleepTimerState(option, left)) }
+                        if (left > 0) {
+                            _sleepTimerState.value = SleepTimerState(option, left)
+                        }
                     }
                     if (isActive) {
                         if (!simPlaybackActive) {
                             mediaController?.pause()
                         }
+                        val offState = SleepTimerState(SleepTimerOption.OFF, 0)
+                        _sleepTimerState.value = offState
                         _state.update {
                             it.copy(
                                 isPlaying = false,
-                                sleepTimer = SleepTimerState(SleepTimerOption.OFF, 0),
+                                sleepTimer = offState,
                                 statusNotice = "定时关闭已触发，已暂停播放",
                                 isErrorNotice = false,
                             )
@@ -1130,7 +1143,9 @@ class PlaybackController internal constructor(
     private fun clearSleepTimerInternal() {
         sleepTimerJob?.cancel()
         sleepTimerJob = null
-        _state.update { it.copy(sleepTimer = SleepTimerState(SleepTimerOption.OFF, 0)) }
+        val offState = SleepTimerState(SleepTimerOption.OFF, 0)
+        _sleepTimerState.value = offState
+        _state.update { it.copy(sleepTimer = offState) }
     }
 
     fun adjustLyricOffset(deltaSec: Double) {

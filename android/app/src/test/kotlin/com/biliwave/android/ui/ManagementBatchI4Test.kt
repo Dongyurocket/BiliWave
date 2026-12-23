@@ -2,15 +2,19 @@ package com.biliwave.android.ui
 
 import com.biliwave.android.core.LocalDemoCoreGateway
 import com.biliwave.android.core.PlayMode
+import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.TrackImportInput
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.playback.PlaybackQueue
 import com.biliwave.android.security.AndroidKeystoreCredentialStore
 import com.biliwave.android.security.InMemoryAesGcmCipherBackend
 import com.biliwave.android.security.InMemoryEncryptedStorage
+import com.biliwave.android.ui.components.isTrackAlreadyInPlaylist
+import com.biliwave.android.ui.screens.reconcilePlaylistUiState
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -286,5 +290,46 @@ class ManagementBatchI4Test {
             shuffleMoved.items.map { it.id },
             shuffleMoved.withPlayMode(PlayMode.LIST_LOOP, Random(11)).items.map { it.id },
         )
+    }
+
+    @Test
+    fun addToPlaylistDialogDetectsExistingTrackMembership() {
+        val playlist = PlaylistItem(
+            id = "pl_1",
+            name = "通勤听歌",
+            trackIds = listOf("t1", "t2"),
+        )
+        assertTrue(isTrackAlreadyInPlaylist(playlist, "t1"))
+        assertTrue(isTrackAlreadyInPlaylist(playlist, "t2"))
+        assertFalse(isTrackAlreadyInPlaylist(playlist, "t3"))
+        assertFalse(isTrackAlreadyInPlaylist(playlist, null))
+    }
+
+    @Test
+    fun reconcilePlaylistUiStateClearsDeletedPlaylistAndStaleSelections() {
+        val pl1 = PlaylistItem(id = "pl_1", name = "歌单1", trackIds = listOf("t1", "t2"))
+        val pl2 = PlaylistItem(id = "pl_2", name = "歌单2", trackIds = listOf("t3"))
+
+        // Deleting the active expanded + multi-select playlist clears both IDs and selections.
+        val afterDeleteActive = reconcilePlaylistUiState(
+            playlists = listOf(pl2),
+            expandedPlaylistId = "pl_1",
+            multiSelectPlaylistId = "pl_1",
+            selectedTrackIds = setOf("t1", "t2"),
+        )
+        assertNull(afterDeleteActive.expandedPlaylistId)
+        assertNull(afterDeleteActive.multiSelectPlaylistId)
+        assertTrue(afterDeleteActive.selectedTrackIds.isEmpty())
+
+        // Keeping the active playlist preserves IDs while pruning tracks removed from it.
+        val afterPartialRemove = reconcilePlaylistUiState(
+            playlists = listOf(pl1.copy(trackIds = listOf("t2")), pl2),
+            expandedPlaylistId = "pl_1",
+            multiSelectPlaylistId = "pl_1",
+            selectedTrackIds = setOf("t1", "t2"),
+        )
+        assertEquals("pl_1", afterPartialRemove.expandedPlaylistId)
+        assertEquals("pl_1", afterPartialRemove.multiSelectPlaylistId)
+        assertEquals(setOf("t2"), afterPartialRemove.selectedTrackIds)
     }
 }

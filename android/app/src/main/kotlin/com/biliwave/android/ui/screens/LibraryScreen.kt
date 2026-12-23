@@ -10,7 +10,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,7 +34,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
@@ -80,7 +78,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
@@ -106,14 +103,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -123,7 +118,6 @@ import com.biliwave.android.core.LibraryCollectionItem
 import com.biliwave.android.core.LibraryCollectionKind
 import com.biliwave.android.core.LibraryDisplayEntry
 import com.biliwave.android.core.LibraryFilterTab
-import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.ResolvedBiliCandidate
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.playback.PlaybackProgressState
@@ -132,10 +126,21 @@ import com.biliwave.android.ui.BiliWaveViewModel
 import com.biliwave.android.ui.LibrarySortOrder
 import com.biliwave.android.ui.components.AddToPlaylistDialog
 import com.biliwave.android.ui.components.ArtworkThumb
+import com.biliwave.android.ui.components.BiliWaveBatchAction
+import com.biliwave.android.ui.components.BiliWaveBatchBar
+import com.biliwave.android.ui.components.BiliWaveCircleIconButton
+import com.biliwave.android.ui.components.BiliWaveEmptyState
+import com.biliwave.android.ui.components.BiliWaveMultiSelectTopBar
+import com.biliwave.android.ui.components.BiliWavePillChip
+import com.biliwave.android.ui.components.BiliWavePlayPillButton
+import com.biliwave.android.ui.components.BiliWaveTopBar
+import com.biliwave.android.ui.components.DrawerMetaBadge
+import com.biliwave.android.ui.components.DrawerQuickActionTile
+import com.biliwave.android.ui.components.DrawerSheetActionRow
+import com.biliwave.android.ui.components.SoftCardContainer
 import com.biliwave.android.ui.components.TrimEditorDialog
 import com.biliwave.android.ui.components.formatMs
 import com.biliwave.android.ui.theme.BiliWaveTheme
-import com.biliwave.android.ui.theme.GlassCard
 import kotlin.math.abs
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -178,11 +183,12 @@ fun LibraryScreen(
     onSyncCollectionParts: (LibraryCollectionItem) -> Unit = {},
     onSelectionModeChanged: (Boolean) -> Unit = {},
     progressStateFlow: StateFlow<PlaybackProgressState>? = null,
+    pendingExpandCollectionKey: String? = null,
+    onConsumePendingExpandCollectionKey: () -> Unit = {},
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
     val hasAnyCollections = remember(state.tracks) {
@@ -230,6 +236,8 @@ fun LibraryScreen(
 
     // Single-open accordion state (`DEC-2`); search auto-expansion overrides cleanly.
     var expandedCollectionKey by rememberSaveable { mutableStateOf<String?>(null) }
+    // `BUG-08`: a search-auto-expanded collection can be collapsed manually until the query changes.
+    var manuallyCollapsedSearchKeys by remember { mutableStateOf(setOf<String>()) }
     var showAllMatchedCollectionKeys by remember { mutableStateOf(setOf<String>()) }
     var partSearchActiveForKey by remember { mutableStateOf<String?>(null) }
     var partSearchQuery by remember { mutableStateOf("") }
@@ -261,10 +269,21 @@ fun LibraryScreen(
     }
 
     LaunchedEffect(state.librarySearchQuery) {
+        // `BUG-08`: a new query always re-enables search-driven auto expansion.
+        manuallyCollapsedSearchKeys = emptySet()
         if (state.librarySearchQuery.isNotBlank()) {
             searchBarExpanded = true
         } else {
             showAllMatchedCollectionKeys = emptySet()
+        }
+    }
+    // `DEC-4`: Wave 2 can ask a freshly split chapter collection to expand in place.
+    LaunchedEffect(pendingExpandCollectionKey) {
+        val key = pendingExpandCollectionKey
+        if (!key.isNullOrBlank()) {
+            expandedCollectionKey = key
+            manuallyCollapsedSearchKeys = manuallyCollapsedSearchKeys - key
+            onConsumePendingExpandCollectionKey()
         }
     }
     LaunchedEffect(state.tracks) {
@@ -310,76 +329,37 @@ fun LibraryScreen(
     ) {
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Level-1 Compact Top Bar (~52dp): Title + Count pill + 3 clean icon actions (`DEC-1`)
+        // Level-1 shared compact top bar (`BiliWavePrimitives`): title + count pill + icon actions.
         if (multiSelectMode) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "已选 ${selectedTrackIds.size} 首",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colorScheme.onBackground,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    onClick = {
-                        selectedTrackIds = if (allVisibleSelected) {
-                            emptySet()
-                        } else {
-                            visibleTracks.map { it.id }.toSet()
-                        }
-                    },
-                ) {
-                    Text(if (allVisibleSelected) "取消全选" else "全选")
-                }
-                TextButton(onClick = { exitMultiSelect() }) {
-                    Text("完成")
-                }
-            }
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "曲库",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = colorScheme.onBackground,
-                    )
-                    if (state.tracks.isNotEmpty()) {
-                        val countLabel = if (
-                            effectiveFilterTab != LibraryFilterTab.ALL ||
-                            state.librarySearchQuery.isNotBlank()
-                        ) {
-                            "${visibleTracks.size} / ${state.tracks.size}"
-                        } else {
-                            "${state.tracks.size}"
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = palette.subtleItemFill,
-                        ) {
-                            Text(
-                                text = countLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                            )
-                        }
+            BiliWaveMultiSelectTopBar(
+                selectedCount = selectedTrackIds.size,
+                allSelected = allVisibleSelected,
+                onToggleSelectAll = {
+                    selectedTrackIds = if (allVisibleSelected) {
+                        emptySet()
+                    } else {
+                        visibleTracks.map { it.id }.toSet()
                     }
+                },
+                onDone = { exitMultiSelect() },
+            )
+        } else {
+            val countText = if (state.tracks.isNotEmpty()) {
+                if (
+                    effectiveFilterTab != LibraryFilterTab.ALL ||
+                    state.librarySearchQuery.isNotBlank()
+                ) {
+                    "${visibleTracks.size} / ${state.tracks.size}"
+                } else {
+                    "${state.tracks.size}"
                 }
-
+            } else {
+                null
+            }
+            BiliWaveTopBar(
+                title = "曲库",
+                countText = countText,
+            ) {
                 // Search toggle icon
                 IconButton(
                     onClick = {
@@ -543,21 +523,26 @@ fun LibraryScreen(
         }
 
         if (state.tracks.isEmpty()) {
-            LibraryEmptyState(
+            BiliWaveEmptyState(
+                icon = Icons.Rounded.LibraryMusic,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 title = "曲库还是空的",
                 subtitle = "粘贴 B 站视频 / 多 P 有声书链接，或导入本地音频开始聆听",
-                showActions = true,
-                onImportBili = onOpenImportDialog,
-                onImportLocal = { localAudioPicker.launch(arrayOf("audio/*")) },
+                primaryActionLabel = "导入 B 站链接",
+                primaryActionIcon = Icons.Rounded.Link,
+                onPrimaryAction = onOpenImportDialog,
+                secondaryActionLabel = "本地音频",
+                secondaryActionIcon = Icons.Rounded.AudioFile,
+                onSecondaryAction = { localAudioPicker.launch(arrayOf("audio/*")) },
             )
         } else {
             // Compute flattened lazy item indexes so "locate current part" scrolls accurately
             val locateIndexMap = remember(
                 displayEntries,
                 expandedCollectionKey,
+                manuallyCollapsedSearchKeys,
                 partSearchActiveForKey,
                 partSearchQuery,
                 showAllMatchedCollectionKeys,
@@ -576,7 +561,9 @@ fun LibraryScreen(
                             val col = entry.collection
                             map[col.key] = cursor
                             cursor += 1
-                            val isExpanded = col.autoExpandedBySearch || expandedCollectionKey == col.key
+                            val isExpanded = (col.autoExpandedBySearch &&
+                                col.key !in manuallyCollapsedSearchKeys) ||
+                                expandedCollectionKey == col.key
                             if (isExpanded) {
                                 cursor += 1 // expanded controls bar
                                 val effectiveParts = resolveVisiblePartsForCollection(
@@ -618,73 +605,22 @@ fun LibraryScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             items(filterTabs, key = { it.name }) { tab ->
-                                val selected = effectiveFilterTab == tab
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (selected) {
-                                        colorScheme.primaryContainer
-                                    } else {
-                                        palette.subtleItemFill
-                                    },
+                                BiliWavePillChip(
+                                    text = tab.labelZh,
+                                    selected = effectiveFilterTab == tab,
                                     onClick = { onSelectFilterTab(tab) },
-                                ) {
-                                    Text(
-                                        text = tab.labelZh,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (selected) {
-                                            colorScheme.onPrimaryContainer
-                                        } else {
-                                            colorScheme.onSurfaceVariant
-                                        },
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                    )
-                                }
+                                )
                             }
                         }
 
                         if (visibleTracks.isNotEmpty() && !multiSelectMode) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = palette.accentPink.copy(alpha = 0.16f),
-                                onClick = onPlayAllVisible,
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PlayArrow,
-                                        contentDescription = "播放全部",
-                                        tint = palette.accentPink,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Text(
-                                        text = "播放",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = palette.accentPink,
-                                    )
-                                }
-                            }
-                            Surface(
-                                shape = CircleShape,
-                                color = palette.subtleItemFill,
+                            BiliWavePlayPillButton(onClick = onPlayAllVisible)
+                            BiliWaveCircleIconButton(
+                                icon = Icons.Rounded.Shuffle,
+                                contentDescription = "随机播放",
                                 onClick = onShuffleAllVisible,
-                            ) {
-                                Box(
-                                    modifier = Modifier.size(32.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Shuffle,
-                                        contentDescription = "随机播放",
-                                        tint = colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
+                                sizeDp = 32,
+                            )
                         }
                     }
                 }
@@ -703,15 +639,13 @@ fun LibraryScreen(
                             state.librarySearchQuery.isNotBlank() -> "可尝试搜索合集书名、UP 主或 BV 号"
                             else -> ""
                         }
-                        LibraryEmptyState(
+                        BiliWaveEmptyState(
+                            icon = Icons.Rounded.LibraryMusic,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 64.dp),
                             title = emptyTitle,
                             subtitle = emptySub,
-                            showActions = false,
-                            onImportBili = onOpenImportDialog,
-                            onImportLocal = { localAudioPicker.launch(arrayOf("audio/*")) },
                         )
                     }
                 } else {
@@ -758,7 +692,9 @@ fun LibraryScreen(
                                 val col = entry.collection
                                 val progress = state.collectionProgressMap[col.key]
                                 val isReversed = col.key in state.reversedCollectionKeys
-                                val isExpanded = col.autoExpandedBySearch || expandedCollectionKey == col.key
+                                val isExpanded = (col.autoExpandedBySearch &&
+                                    col.key !in manuallyCollapsedSearchKeys) ||
+                                    expandedCollectionKey == col.key
                                 val isPlayingInCollection = currentTrackId != null &&
                                     col.tracks.any { it.id == currentTrackId }
 
@@ -771,13 +707,22 @@ fun LibraryScreen(
                                 }
 
                                 val toggleExpand: () -> Unit = {
-                                    if (expandedCollectionKey == col.key) {
-                                        expandedCollectionKey = null
+                                    if (isExpanded) {
+                                        // `BUG-08`: search-driven auto expansion must still be collapsible.
+                                        if (col.autoExpandedBySearch) {
+                                            manuallyCollapsedSearchKeys =
+                                                manuallyCollapsedSearchKeys + col.key
+                                        }
+                                        if (expandedCollectionKey == col.key) {
+                                            expandedCollectionKey = null
+                                        }
                                         if (partSearchActiveForKey == col.key) {
                                             partSearchActiveForKey = null
                                             partSearchQuery = ""
                                         }
                                     } else {
+                                        manuallyCollapsedSearchKeys =
+                                            manuallyCollapsedSearchKeys - col.key
                                         expandedCollectionKey = col.key
                                         if (partSearchActiveForKey != col.key) {
                                             partSearchActiveForKey = null
@@ -932,19 +877,42 @@ fun LibraryScreen(
         }
 
         if (multiSelectMode) {
+            val batchEnabled = selectedTrackIds.isNotEmpty()
             Spacer(modifier = Modifier.height(6.dp))
-            LibraryBatchBar(
-                selectedCount = selectedTrackIds.size,
-                onAddToPlaylist = { showBatchPlaylistPicker = true },
-                onAddToQueue = {
-                    onAppendTracksToQueue(selectedTracks)
-                    exitMultiSelect()
-                },
-                onFavorite = {
-                    onFavoriteTracks(selectedTracks)
-                    exitMultiSelect()
-                },
-                onDelete = { showBatchDeleteConfirm = true },
+            BiliWaveBatchBar(
+                actions = listOf(
+                    BiliWaveBatchAction(
+                        label = "加入歌单",
+                        icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        enabled = batchEnabled,
+                        onClick = { showBatchPlaylistPicker = true },
+                    ),
+                    BiliWaveBatchAction(
+                        label = "加入队列",
+                        icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                        enabled = batchEnabled,
+                        onClick = {
+                            onAppendTracksToQueue(selectedTracks)
+                            exitMultiSelect()
+                        },
+                    ),
+                    BiliWaveBatchAction(
+                        label = "收藏",
+                        icon = Icons.Rounded.FavoriteBorder,
+                        enabled = batchEnabled,
+                        onClick = {
+                            onFavoriteTracks(selectedTracks)
+                            exitMultiSelect()
+                        },
+                    ),
+                    BiliWaveBatchAction(
+                        label = "删除",
+                        icon = Icons.Rounded.DeleteOutline,
+                        enabled = batchEnabled,
+                        isDestructive = true,
+                        onClick = { showBatchDeleteConfirm = true },
+                    ),
+                ),
             )
             Spacer(modifier = Modifier.height(8.dp))
         }
@@ -956,6 +924,7 @@ fun LibraryScreen(
         AddToPlaylistDialog(
             trackTitle = targetTrack.title,
             playlists = state.playlists,
+            existingTrackId = targetTrack.id,
             onDismiss = { trackPendingAddPlaylist = null },
             onSelectPlaylist = { pl ->
                 onAddTrackToPlaylist(pl.id, targetTrack.id)
@@ -1227,7 +1196,7 @@ fun LibraryScreen(
                     color = palette.listDividerSubtle,
                 )
 
-                LibraryDrawerAction(
+                DrawerSheetActionRow(
                     label = if (colReversed) "切换为正序（P1 → Pn）" else "切换为倒序（Pn → P1）",
                     icon = Icons.Rounded.SwapVert,
                     tint = colorScheme.onSurfaceVariant,
@@ -1236,7 +1205,7 @@ fun LibraryScreen(
                     drawerCollection = null
                 }
                 if (targetCol.kind == LibraryCollectionKind.MULTI_PART && targetCol.bvid.isNotBlank()) {
-                    LibraryDrawerAction(
+                    DrawerSheetActionRow(
                         label = "检查 / 补齐缺失分 P",
                         icon = Icons.Rounded.Add,
                         tint = palette.accentCyan,
@@ -1245,7 +1214,7 @@ fun LibraryScreen(
                         drawerCollection = null
                     }
                 }
-                LibraryDrawerAction(
+                DrawerSheetActionRow(
                     label = "重命名合集",
                     icon = Icons.Rounded.Edit,
                     tint = colorScheme.onSurfaceVariant,
@@ -1254,7 +1223,7 @@ fun LibraryScreen(
                     drawerCollection = null
                 }
                 if (targetCol.bvid.isNotBlank()) {
-                    LibraryDrawerAction(
+                    DrawerSheetActionRow(
                         label = "浏览器打开原视频",
                         icon = Icons.Rounded.OpenInBrowser,
                         tint = colorScheme.onSurfaceVariant,
@@ -1267,7 +1236,7 @@ fun LibraryScreen(
                     modifier = Modifier.padding(vertical = 4.dp),
                     color = palette.listDividerSubtle,
                 )
-                LibraryDrawerAction(
+                DrawerSheetActionRow(
                     label = "删除整个合集（${targetCol.totalCountInLibrary} 集）",
                     icon = Icons.Rounded.DeleteOutline,
                     tint = colorScheme.error,
@@ -1333,15 +1302,15 @@ fun LibraryScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (target.id == currentTrackId) {
-                                LibraryDrawerBadge("播放中", palette.accentPink)
+                                DrawerMetaBadge("播放中", palette.accentPink)
                             }
                             if (!target.quality.isNullOrBlank()) {
-                                LibraryDrawerBadge(target.quality, palette.accentCyan)
+                                DrawerMetaBadge(target.quality, palette.accentCyan)
                             }
                             if (!target.localPath.isNullOrBlank()) {
-                                LibraryDrawerBadge("本地", palette.accentSuccess)
+                                DrawerMetaBadge("本地", palette.accentSuccess)
                             } else if (targetCached) {
-                                LibraryDrawerBadge("已缓存", palette.accentSuccess)
+                                DrawerMetaBadge("已缓存", palette.accentSuccess)
                             }
                         }
                     }
@@ -1396,7 +1365,7 @@ fun LibraryScreen(
                 )
 
                 // Tier 2: Compact secondary actions
-                LibraryDrawerAction(
+                DrawerSheetActionRow(
                     label = "编辑歌名 / 歌手",
                     icon = Icons.Rounded.Edit,
                     tint = colorScheme.onSurfaceVariant,
@@ -1404,7 +1373,7 @@ fun LibraryScreen(
                     editTrack = target
                     drawerTrack = null
                 }
-                LibraryDrawerAction(
+                DrawerSheetActionRow(
                     label = "掐头去尾",
                     icon = Icons.Rounded.Tune,
                     tint = colorScheme.onSurfaceVariant,
@@ -1413,7 +1382,7 @@ fun LibraryScreen(
                     drawerTrack = null
                 }
                 if (target.source == "bilibili" && target.duration > 360L && target.isChapter != true) {
-                    LibraryDrawerAction(
+                    DrawerSheetActionRow(
                         label = "按章节拆分为合集",
                         icon = Icons.AutoMirrored.Rounded.QueueMusic,
                         tint = palette.accentCyan,
@@ -1422,7 +1391,7 @@ fun LibraryScreen(
                         drawerTrack = null
                     }
                 }
-                LibraryDrawerAction(
+                DrawerSheetActionRow(
                     label = "进入多选整理",
                     icon = Icons.Rounded.Check,
                     tint = colorScheme.onSurfaceVariant,
@@ -1432,7 +1401,7 @@ fun LibraryScreen(
                     drawerTrack = null
                 }
                 if (target.sourceUrl.isNotBlank() || target.bvid.isNotBlank()) {
-                    LibraryDrawerAction(
+                    DrawerSheetActionRow(
                         label = "浏览器打开原视频",
                         icon = Icons.Rounded.OpenInBrowser,
                         tint = colorScheme.onSurfaceVariant,
@@ -1448,7 +1417,7 @@ fun LibraryScreen(
                     modifier = Modifier.padding(vertical = 4.dp),
                     color = palette.listDividerSubtle,
                 )
-                LibraryDrawerAction(
+                DrawerSheetActionRow(
                     label = "从曲库删除",
                     icon = Icons.Rounded.DeleteOutline,
                     tint = colorScheme.error,
@@ -1506,9 +1475,18 @@ private fun buildCollectionSubtitle(
     progress: CollectionProgress?,
 ): String = buildString {
     append(collection.artist)
-    append(" · 共 ")
-    append(collection.totalCountInLibrary)
-    append(" 集")
+    if (collection.tracks.size < collection.totalCountInLibrary) {
+        // `BUG-12`: favorites/cached/search filters must expose how many parts remain visible.
+        append(" · 已筛选 ")
+        append(collection.tracks.size)
+        append(" / 共 ")
+        append(collection.totalCountInLibrary)
+        append(" 集")
+    } else {
+        append(" · 共 ")
+        append(collection.totalCountInLibrary)
+        append(" 集")
+    }
     if (progress != null && !progress.completed && progress.lastPage > 0) {
         append(" · 上次听到 P")
         append(progress.lastPage)
@@ -1521,70 +1499,6 @@ private fun buildCollectionSubtitle(
         if (dur.isNotEmpty()) {
             append(" · ")
             append(dur)
-        }
-    }
-}
-
-@Composable
-private fun LibraryEmptyState(
-    modifier: Modifier,
-    title: String,
-    subtitle: String,
-    showActions: Boolean,
-    onImportBili: () -> Unit,
-    onImportLocal: () -> Unit,
-) {
-    val colorScheme = MaterialTheme.colorScheme
-    val palette = BiliWaveTheme.colors
-    Column(
-        modifier = modifier.padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = palette.subtleItemFill,
-            modifier = Modifier.size(64.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Rounded.LibraryMusic,
-                    contentDescription = null,
-                    tint = palette.accentPink.copy(alpha = 0.85f),
-                    modifier = Modifier.size(30.dp),
-                )
-            }
-        }
-        Spacer(modifier = Modifier.height(14.dp))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-            color = colorScheme.onSurface,
-            textAlign = TextAlign.Center,
-        )
-        if (subtitle.isNotBlank()) {
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.textMuted,
-                textAlign = TextAlign.Center,
-            )
-        }
-        if (showActions) {
-            Spacer(modifier = Modifier.height(18.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                FilledTonalButton(onClick = onImportBili) {
-                    Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("导入 B 站链接")
-                }
-                OutlinedButton(onClick = onImportLocal) {
-                    Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("本地音频")
-                }
-            }
         }
     }
 }
@@ -1762,7 +1676,6 @@ private fun LayeredCollectionArtwork(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CollectionHeaderCard(
     collection: LibraryCollectionItem,
@@ -1778,34 +1691,17 @@ private fun CollectionHeaderCard(
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val palette = BiliWaveTheme.colors
-    val haptic = LocalHapticFeedback.current
-    val fill = when {
-        isPlayingInside || expanded -> palette.collectionCardExpandedFill
-        else -> palette.collectionCardFill
-    }
 
-    Surface(
+    SoftCardContainer(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .combinedClickable(
-                onClick = {
-                    if (selectionMode) onToggleSelectCollection() else onToggleExpand()
-                },
-                onLongClick = if (selectionMode) {
-                    null
-                } else {
-                    {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onMore()
-                    }
-                },
-            ),
-        shape = RoundedCornerShape(16.dp),
-        color = fill,
-        border = BorderStroke(0.6.dp, palette.collectionCardBorder),
-        contentColor = colorScheme.onSurface,
+            .padding(vertical = 2.dp),
+        cornerRadius = 16.dp,
+        highlighted = isPlayingInside || expanded,
+        onClick = {
+            if (selectionMode) onToggleSelectCollection() else onToggleExpand()
+        },
+        onLongClick = if (selectionMode) null else onMore,
     ) {
         Row(
             modifier = Modifier
@@ -1840,7 +1736,7 @@ private fun CollectionHeaderCard(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     if (collection.kind == LibraryCollectionKind.CHAPTERS) {
-                        LibraryDrawerBadge("章节", palette.accentViolet)
+                        DrawerMetaBadge("章节", palette.accentViolet)
                     }
                 }
                 Spacer(modifier = Modifier.height(3.dp))
@@ -1854,28 +1750,20 @@ private fun CollectionHeaderCard(
                 )
             }
             if (!selectionMode) {
-                IconButton(
+                BiliWaveCircleIconButton(
+                    icon = Icons.Rounded.PlayArrow,
+                    contentDescription = "继续播放合集",
                     onClick = onQuickResume,
-                    modifier = Modifier.size(38.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "继续播放合集",
-                        tint = palette.accentPink,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-                IconButton(
+                    tint = palette.accentPink,
+                    sizeDp = 38,
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                BiliWaveCircleIconButton(
+                    icon = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "收起分 P" else "展开分 P",
                     onClick = onToggleExpand,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = if (expanded) "收起分 P" else "展开分 P",
-                        tint = colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
+                    sizeDp = 36,
+                )
             }
         }
     }
@@ -1922,33 +1810,11 @@ private fun CollectionExpandedControls(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = palette.accentPink.copy(alpha = 0.16f),
+            BiliWavePlayPillButton(
                 onClick = onResumeOrPlay,
+                text = resumeLabel,
                 modifier = Modifier.weight(1f, fill = false),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        tint = palette.accentPink,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = resumeLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.accentPink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+            )
             Spacer(modifier = Modifier.weight(1f))
             Surface(
                 shape = RoundedCornerShape(999.dp),
@@ -1974,42 +1840,30 @@ private fun CollectionExpandedControls(
                 }
             }
             if (canLocate) {
-                IconButton(
+                BiliWaveCircleIconButton(
+                    icon = Icons.Rounded.MyLocation,
+                    contentDescription = "定位当前集",
                     onClick = onLocate,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MyLocation,
-                        contentDescription = "定位当前集",
-                        tint = palette.accentCyan,
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-            }
-            if (showPartSearchToggle) {
-                IconButton(
-                    onClick = onTogglePartSearch,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = "搜索合集分 P",
-                        tint = if (partSearchActive) palette.accentPink else colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-            }
-            IconButton(
-                onClick = onMore,
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.MoreHoriz,
-                    contentDescription = "合集管理",
-                    tint = colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
+                    tint = palette.accentCyan,
+                    sizeDp = 32,
                 )
             }
+            if (showPartSearchToggle) {
+                BiliWaveCircleIconButton(
+                    icon = Icons.Rounded.Search,
+                    contentDescription = "搜索合集分 P",
+                    onClick = onTogglePartSearch,
+                    tint = if (partSearchActive) palette.accentPink else colorScheme.onSurfaceVariant,
+                    sizeDp = 32,
+                )
+            }
+            BiliWaveCircleIconButton(
+                icon = Icons.Rounded.MoreHoriz,
+                contentDescription = "合集管理",
+                onClick = onMore,
+                tint = colorScheme.onSurfaceVariant,
+                sizeDp = 32,
+            )
         }
 
         if (showingMatchedOnly) {
@@ -2279,129 +2133,6 @@ private fun SwipeableLibraryTrackItem(
 }
 
 @Composable
-private fun DrawerQuickActionTile(
-    label: String,
-    icon: ImageVector,
-    tint: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    val palette = BiliWaveTheme.colors
-    val colorScheme = MaterialTheme.colorScheme
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        color = palette.subtleItemFill,
-        onClick = onClick,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 11.dp, horizontal = 4.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(20.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun LibraryBatchBar(
-    selectedCount: Int,
-    onAddToPlaylist: () -> Unit,
-    onAddToQueue: () -> Unit,
-    onFavorite: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val colorScheme = MaterialTheme.colorScheme
-    val enabled = selectedCount > 0
-    GlassCard(
-        modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 18.dp,
-        strong = true,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LibraryBatchActionButton(
-                label = "加入歌单",
-                icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                enabled = enabled,
-                onClick = onAddToPlaylist,
-            )
-            LibraryBatchActionButton(
-                label = "加入队列",
-                icon = Icons.AutoMirrored.Rounded.QueueMusic,
-                enabled = enabled,
-                onClick = onAddToQueue,
-            )
-            LibraryBatchActionButton(
-                label = "收藏",
-                icon = Icons.Rounded.FavoriteBorder,
-                enabled = enabled,
-                onClick = onFavorite,
-            )
-            LibraryBatchActionButton(
-                label = "删除",
-                icon = Icons.Rounded.DeleteOutline,
-                enabled = enabled,
-                tint = colorScheme.error,
-                onClick = onDelete,
-            )
-        }
-    }
-}
-
-@Composable
-private fun LibraryBatchActionButton(
-    label: String,
-    icon: ImageVector,
-    enabled: Boolean,
-    tint: Color = MaterialTheme.colorScheme.onSurface,
-    onClick: () -> Unit,
-) {
-    val activeTint = if (enabled) tint else tint.copy(alpha = 0.35f)
-    Column(
-        modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = activeTint,
-            modifier = Modifier.size(20.dp),
-        )
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = activeTint,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
 private fun CollectionRenameDialog(
     currentTitle: String,
     onDismiss: () -> Unit,
@@ -2555,52 +2286,6 @@ private fun LibrarySwipeBackground(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun LibraryDrawerBadge(text: String, tint: Color) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = tint.copy(alpha = 0.16f),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = tint,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-        )
-    }
-}
-
-@Composable
-private fun LibraryDrawerAction(
-    label: String,
-    icon: ImageVector,
-    tint: Color,
-    labelColor: Color = MaterialTheme.colorScheme.onSurface,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(20.dp),
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = labelColor,
-        )
     }
 }
 
@@ -2806,7 +2491,7 @@ fun ImportBilibiliDialog(
                                                 color = colorScheme.onSurfaceVariant,
                                             )
                                             if (alreadyInLibrary) {
-                                                LibraryDrawerBadge("已在曲库", palette.accentSuccess)
+                                                DrawerMetaBadge("已在曲库", palette.accentSuccess)
                                             }
                                         }
                                     }
