@@ -653,6 +653,7 @@ class PlaybackController internal constructor(
         startIndex: Int = 0,
         source: QueueSource = QueueSource.NONE,
         playModeOverride: PlayMode? = null,
+        initialPositionMs: Long = 0L,
         random: Random = Random.Default,
     ) {
         if (tracks.isEmpty()) return
@@ -667,7 +668,7 @@ class PlaybackController internal constructor(
         _state.update { it.copy(queue = nextQueue, statusNotice = null, isErrorNotice = false) }
         val track = nextQueue.currentTrack ?: return
         recoveryPolicy.reset(track.id)
-        loadAndPlayQueue(nextQueue, track)
+        loadAndPlayQueue(nextQueue, track, initialPositionMs = initialPositionMs)
     }
 
     fun playQueueShuffled(
@@ -1461,6 +1462,7 @@ class PlaybackController internal constructor(
         queue: PlaybackQueue,
         activeTrack: TrackItem,
         forceRefresh: Boolean = false,
+        initialPositionMs: Long = 0L,
     ) {
         playJob?.cancel()
         recoveryJob?.cancel()
@@ -1468,6 +1470,16 @@ class PlaybackController internal constructor(
         playJob = scope.launch {
             val bounds = PlaybackQueue.computeTrimBoundsMs(activeTrack)
             val fallbackEndMs = TrimCoordinateMapper.effectiveEndMs(bounds, 0L, activeTrack.duration)
+            val startAbsMs = if (initialPositionMs > bounds.startMs) {
+                initialPositionMs.coerceAtMost((fallbackEndMs - 1_000L).coerceAtLeast(bounds.startMs))
+            } else {
+                bounds.startMs
+            }
+            val startRelativeMs = TrimCoordinateMapper.absolutePositionToPlayerMs(
+                absolutePosMs = startAbsMs,
+                bounds = bounds,
+                totalAbsoluteDurationMs = fallbackEndMs,
+            )
             _state.update {
                 it.copy(
                     isBuffering = true,
@@ -1477,8 +1489,8 @@ class PlaybackController internal constructor(
                 )
             }
             _progressState.value = PlaybackProgressState(
-                currentPositionMs = bounds.startMs,
-                bufferedPositionMs = bounds.startMs,
+                currentPositionMs = startAbsMs,
+                bufferedPositionMs = startAbsMs,
                 trimStartMs = bounds.startMs,
                 durationMs = fallbackEndMs,
                 activeLyricIndex = -1,
@@ -1555,9 +1567,9 @@ class PlaybackController internal constructor(
             simPlaybackActive = false
             applyPlayModeToController(controller, queue.playMode)
             controller.setPlaybackSpeed(_state.value.playbackSpeed)
-            // IMPORTANT (A-04 / A-05): Pass relative `0L` because `ClippingConfiguration` already shifts
+            // IMPORTANT (A-04 / A-05): Pass relative position because `ClippingConfiguration` already shifts
             // the start of the media item to `bounds.startMs`.
-            controller.setMediaItems(mediaItems, activeMediaIndex, 0L)
+            controller.setMediaItems(mediaItems, activeMediaIndex, startRelativeMs)
             controller.prepare()
             controller.play()
 

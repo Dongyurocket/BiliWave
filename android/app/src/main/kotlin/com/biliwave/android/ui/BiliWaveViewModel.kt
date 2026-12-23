@@ -12,9 +12,13 @@ import com.biliwave.android.BuildConfig
 import com.biliwave.android.CoreInitState
 import com.biliwave.android.core.BiliWaveCoreGateway
 import com.biliwave.android.core.CacheStatsData
+import com.biliwave.android.core.CollectionProgress
 import com.biliwave.android.core.DiscoverItem
 import com.biliwave.android.core.DiscoverRecommendMode
 import com.biliwave.android.core.FavFolderItem
+import com.biliwave.android.core.LibraryCollectionGrouper
+import com.biliwave.android.core.LibraryCollectionItem
+import com.biliwave.android.core.LibraryFilterTab
 import com.biliwave.android.core.LyricSearchResult
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.PlaylistItem
@@ -36,6 +40,7 @@ import com.biliwave.android.core.identityKey
 import com.biliwave.android.core.previewTrackId
 import com.biliwave.android.core.toImportInput
 import com.biliwave.android.core.toPreviewTrackItem
+import com.biliwave.android.playback.CollectionProgressStore
 import com.biliwave.android.playback.MediaCacheManager
 import com.biliwave.android.playback.PlaybackController
 import com.biliwave.android.playback.PlaybackProgressState
@@ -170,8 +175,11 @@ data class BiliWaveUiState(
     val backendName: String = "",
     val favoritesOnly: Boolean = false,
     val cachedOnly: Boolean = false,
+    val libraryFilterTab: LibraryFilterTab = LibraryFilterTab.ALL,
     val librarySearchQuery: String = "",
     val librarySortOrder: LibrarySortOrder = LibrarySortOrder.ADDED_DESC,
+    val reversedCollectionKeys: Set<String> = emptySet(),
+    val collectionProgressMap: Map<String, CollectionProgress> = emptyMap(),
     // Discover / Search / Favorites with pagination, loading & error states (A-12)
     val discoverSubTab: DiscoverSubTab = DiscoverSubTab.RECOMMEND,
     val discoverItems: List<DiscoverItem> = emptyList(),
@@ -235,6 +243,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     val playbackController: PlaybackController get() = app.playbackController
     private val mediaCacheManager: MediaCacheManager get() = app.mediaCacheManager
     private val updateManager: UpdateManager by lazy { UpdateManager(app) }
+    private val collectionProgressStore: CollectionProgressStore by lazy { CollectionProgressStore(app) }
     private val discoverPrefs by lazy {
         app.getSharedPreferences("biliwave_discover_prefs", Context.MODE_PRIVATE)
     }
@@ -274,7 +283,37 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             it.copy(
                 searchHistory = loadSearchHistory(),
                 librarySortOrder = loadLibrarySortOrder(),
+                reversedCollectionKeys = loadReversedCollectionKeys(),
             )
+        }
+        viewModelScope.launch {
+            collectionProgressStore.progressMap.collect { progressMap ->
+                _uiState.update { it.copy(collectionProgressMap = progressMap) }
+            }
+        }
+        viewModelScope.launch {
+            var lastTrackedTrackId: String? = null
+            var lastIsPlaying = false
+            playbackController.progressState.collect { progress ->
+                val pbState = playbackController.state.value
+                val track = pbState.currentTrack
+                if (track == null || track.isPreview) {
+                    lastTrackedTrackId = null
+                    lastIsPlaying = false
+                    return@collect
+                }
+                val isPlayingNow = pbState.isPlaying
+                val trackChanged = lastTrackedTrackId != null && lastTrackedTrackId != track.id
+                val pausedNow = lastIsPlaying && !isPlayingNow
+                lastTrackedTrackId = track.id
+                lastIsPlaying = isPlayingNow
+                recordProgressForTrack(
+                    track = track,
+                    positionMs = progress.currentPositionMs,
+                    durationMs = progress.durationMs.takeIf { it > 0L } ?: (track.duration * 1000L),
+                    force = pausedNow || trackChanged,
+                )
+            }
         }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { updateManager.cleanupStaleApks() }
@@ -358,12 +397,88 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun selectLibraryFilterTab(tab: LibraryFilterTab) {
+        _uiState.update {
+            it.copy(
+                libraryFilterTab = tab,
+                favoritesOnly = tab == LibraryFilterTab.FAVORITES,
+                cachedOnly = tab == LibraryFilterTab.CACHED,
+            )
+        }
+    }
+
     fun toggleFavoritesFilter() {
-        _uiState.update { it.copy(favoritesOnly = !it.favoritesOnly) }
+        _uiState.update { st ->
+            val nextFav = !st.favoritesOnly
+            val nextTab = when {
+                nextFav -> LibraryFilterTab.FAVORITES
+                st.cachedOnly -> LibraryFilterTab.CACHED
+                else -> LibraryFilterTab.ALL
+            }
+            st.copy(favoritesOnly = nextFav, libraryFilterTab = nextTab)
+        }
     }
 
     fun toggleCachedFilter() {
-        _uiState.update { it.copy(cachedOnly = !it.cachedOnly) }
+        _uiState.update { st ->
+            val nextCached = !st.cachedOnly
+            val nextTab = when {
+                nextCached -> LibraryFilterTab.CACHED
+                st.favoritesOnly -> LibraryFilterTab.FAVORITES
+                else -> LibraryFilterTab.ALL
+            }
+            st.copy(cachedOnly = nextCached, libraryFilterTab = nextTab)
+        }
+    }
+
+    fun toggleCollectionReverseOrder(collectionKey: String) {
+        if (collectionKey.isBlank()) return
+        _uiState.update { st ->
+            val next = if (collectionKey in st.reversedCollectionKeys) {
+                st.reversedCollectionKeys - collectionKey
+            } else {
+                st.reversedCollectionKeys + collectionKey
+            }
+            saveReversedCollectionKeys(next)
+            st.copy(reversedCollectionKeys = next)
+        }
+    }
+
+    private fun loadReversedCollectionKeys(): Set<String> =
+        runCatching {
+            discoverPrefs.getStringSet(KEY_REVERSED_COLLECTIONS, emptySet()).orEmpty().toSet()
+        }.getOrDefault(emptySet())
+
+    private fun saveReversedCollectionKeys(keys: Set<String>) {
+        runCatching {
+            discoverPrefs.edit().putStringSet(KEY_REVERSED_COLLECTIONS, keys.toSet()).apply()
+        }
+    }
+
+    private fun recordProgressForTrack(
+        track: TrackItem,
+        positionMs: Long,
+        durationMs: Long,
+        force: Boolean,
+    ) {
+        val allTracks = _uiState.value.tracks
+        val collection = LibraryCollectionGrouper.findCollectionForTrack(allTracks, track)
+        val key = collection?.key ?: if (CollectionProgressStore.shouldTrackLongAudioProgress(track.duration)) {
+            "track:${track.id}"
+        } else {
+            return
+        }
+        val orderedTracks = collection?.let {
+            LibraryCollectionGrouper.sortCollectionTracks(it.tracks, it.kind, reversed = false)
+        }
+        collectionProgressStore.recordProgress(
+            collectionKey = key,
+            track = track,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            force = force,
+            orderedTracks = orderedTracks,
+        )
     }
 
     fun updateLibrarySearchQuery(query: String) {
@@ -536,6 +651,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun importResolvedCandidates(
         selectedCandidates: List<ResolvedBiliCandidate> = _uiState.value.resolvedCandidates,
         newPlaylistName: String? = null,
+        customAlbumTitle: String? = null,
         autoPlay: Boolean = true,
     ) {
         if (selectedCandidates.isEmpty()) {
@@ -544,6 +660,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             runCatching {
+                val cleanAlbum = customAlbumTitle?.trim()?.takeIf { it.isNotEmpty() }
                 val inputs = selectedCandidates.map { c ->
                     TrackImportInput(
                         source = "bilibili",
@@ -552,6 +669,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         page = c.page,
                         title = c.title,
                         artist = c.artist,
+                        album = cleanAlbum ?: c.album,
                         cover = c.cover,
                         duration = c.duration,
                         sourceUrl = c.sourceUrl,
@@ -574,13 +692,27 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     val createdPl = cleanPlaylistName?.let { name ->
                         snapshot.playlists.firstOrNull { it.name == name }
                     }
-                    val source = createdPl?.let { QueueSource.playlist(it.id, it.name) }
-                        ?: QueueSource.imported()
-                    val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
-                    playbackController.playQueue(added, 0, source = source, playModeOverride = modeOverride)
+                    val importedCollection = if (added.size > 1 && createdPl == null) {
+                        LibraryCollectionGrouper.findCollectionForTrack(snapshot.tracks, added.first())
+                    } else {
+                        null
+                    }
+                    if (importedCollection != null) {
+                        playCollection(
+                            collection = importedCollection,
+                            resumeFromProgress = false,
+                            startTrack = added.first(),
+                        )
+                    } else {
+                        val source = createdPl?.let { QueueSource.playlist(it.id, it.name) }
+                            ?: QueueSource.imported()
+                        val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
+                        playbackController.playQueue(added, 0, source = source, playModeOverride = modeOverride)
+                    }
                 }
                 val plSuffix = cleanPlaylistName?.let { "并创建歌单「$it」" }.orEmpty()
-                postSuccess("已导入 ${added.size} 首曲目$plSuffix")
+                val colSuffix = if (added.size > 1 && cleanPlaylistName == null) "，已归入曲库合集" else ""
+                postSuccess("已导入 ${added.size} 首曲目$plSuffix$colSuffix")
             }.onFailure { err ->
                 postError("导入失败：${err.message ?: "未知错误"}")
             }
@@ -786,6 +918,47 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), existing)
                     postMessage("已在曲库中", NoticeTone.INFO)
                     return@runCatching
+                }
+                // Probe multi-P before blindly importing only P1 (plan §2.3 G4).
+                val resolved = if (item.bvid.isNotBlank()) {
+                    runCatching { gateway.resolveBilibiliUrl(item.bvid) }.getOrNull()
+                } else {
+                    null
+                }
+                if (resolved != null && resolved.size > 1) {
+                    _uiState.update {
+                        it.copy(
+                            showImportDialog = true,
+                            importInputText = item.bvid,
+                            resolvedCandidates = resolved,
+                            isResolving = false,
+                        )
+                    }
+                    return@runCatching
+                }
+                if (resolved != null && resolved.size == 1) {
+                    val single = resolved.first()
+                    val added = importTracksAndPromote(
+                        inputs = listOf(
+                            TrackImportInput(
+                                source = "bilibili",
+                                bvid = single.bvid,
+                                cid = single.cid,
+                                page = single.page,
+                                title = single.title,
+                                artist = single.artist,
+                                album = single.album,
+                                cover = single.cover,
+                                duration = single.duration,
+                                sourceUrl = single.sourceUrl,
+                            ),
+                        ),
+                        previewRefs = listOf(Triple(previewTrackId(item.bvid, item.cid), item.bvid, item.cid)),
+                    )
+                    if (added.isNotEmpty()) {
+                        postSuccess("已加入曲库")
+                        return@runCatching
+                    }
                 }
                 importDiscoverItems(listOf(item))
                 postSuccess("已加入曲库")
@@ -1097,7 +1270,152 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         val queueList = if (inFiltered) list else current.tracks
         val source = if (inFiltered) resolveLibraryQueueSource(current) else QueueSource.libraryAll()
         val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
-        playbackController.playTrack(track, queueList, source = source, playModeOverride = modeOverride)
+        val resumeMs = if (CollectionProgressStore.shouldTrackLongAudioProgress(track.duration)) {
+            val saved = collectionProgressStore.getProgress("track:${track.id}")
+            if (saved != null && !saved.completed && saved.lastTrackId == track.id) saved.lastPositionMs else 0L
+        } else {
+            0L
+        }
+        playbackController.playQueue(
+            tracks = queueList,
+            startIndex = queueList.indexOfFirst { it.id == track.id }.coerceAtLeast(0),
+            source = source,
+            playModeOverride = modeOverride,
+            initialPositionMs = resumeMs,
+        )
+    }
+
+    /**
+     * Plays an audiobook/multi-P collection using strictly the collection's tracks as the queue.
+     *
+     * - When [resumeFromProgress] is true and [startTrack] is null, automatically resumes from the
+     *   saved episode and timestamp in [collectionProgressStore].
+     * - Applies anti-shuffle protection (`DEC-3`): when global or current mode is [PlayMode.SHUFFLE],
+     *   temporarily switches to [PlayMode.ORDER_ONCE] without mutating user's global setting.
+     */
+    fun playCollection(
+        collection: LibraryCollectionItem,
+        resumeFromProgress: Boolean = true,
+        startTrack: TrackItem? = null,
+    ) {
+        val orderedTracks = if (startTrack != null) {
+            collection.tracks
+        } else {
+            LibraryCollectionGrouper.sortCollectionTracks(
+                collection.tracks,
+                collection.kind,
+                reversed = false,
+            )
+        }
+        if (orderedTracks.isEmpty()) return
+
+        val (startIdx, resumePosMs) = if (startTrack != null) {
+            orderedTracks.indexOfFirst { it.id == startTrack.id }.coerceAtLeast(0) to 0L
+        } else if (resumeFromProgress) {
+            val canonicalCol = collection.copy(tracks = orderedTracks)
+            collectionProgressStore.resolveResumeTarget(canonicalCol)
+        } else {
+            0 to 0L
+        }
+
+        val globalMode = PlayMode.fromWire(_uiState.value.settings.playMode)
+        val currentMode = playbackController.state.value.playMode
+        val resolution = resolveCollectionModeOverride(
+            globalPlayMode = globalMode,
+            currentActiveMode = currentMode,
+            wasOverrideActive = playlistModeOverrideActive,
+        )
+        playlistModeOverrideActive = resolution.nextOverrideActive
+
+        playbackController.playQueue(
+            tracks = orderedTracks,
+            startIndex = startIdx,
+            source = QueueSource.collection(collection.key, collection.title),
+            playModeOverride = resolution.playModeOverride,
+            initialPositionMs = resumePosMs,
+        )
+        if (resolution.playModeOverride == PlayMode.ORDER_ONCE) {
+            postMessage("合集已按集顺序播放", NoticeTone.INFO)
+        }
+    }
+
+    fun appendCollectionToQueue(collection: LibraryCollectionItem) {
+        val ordered = LibraryCollectionGrouper.sortCollectionTracks(
+            collection.tracks,
+            collection.kind,
+            reversed = false,
+        )
+        if (ordered.isEmpty()) return
+        val added = playbackController.appendToQueue(
+            tracks = ordered,
+            sourceIfEmpty = QueueSource.collection(collection.key, collection.title),
+        )
+        if (added > 0) {
+            postSuccess("已将合集 $added 个分 P 加入队列")
+        } else {
+            postMessage("该合集分 P 已在播放队列中", NoticeTone.INFO)
+        }
+    }
+
+    fun renameCollection(collection: LibraryCollectionItem, newTitle: String) {
+        val clean = newTitle.trim()
+        if (clean.isEmpty()) {
+            postError("合集名称不能为空")
+            return
+        }
+        val allMembers = _uiState.value.tracks.filter {
+            LibraryCollectionGrouper.groupKeyForTrack(it) == collection.key
+        }.ifEmpty { collection.tracks }
+        if (allMembers.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                allMembers.forEach { member ->
+                    val updated = gateway.patchTrack(member.id, TrackPatch(album = clean))
+                    playbackController.onTrackUpdated(updated)
+                }
+                val snapshot = gateway.loadLibrary()
+                playbackController.syncLibraryTracks(snapshot.tracks)
+                _uiState.update { it.copy(tracks = snapshot.tracks) }
+                postSuccess("已重命名合集为「$clean」")
+            }.onFailure { err ->
+                postError("重命名合集失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun deleteCollection(collection: LibraryCollectionItem) {
+        val allMembers = _uiState.value.tracks.filter {
+            LibraryCollectionGrouper.groupKeyForTrack(it) == collection.key
+        }.ifEmpty { collection.tracks }
+        if (allMembers.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                LibraryBatchOps.deleteTracks(gateway, allMembers.map { it.id })
+                allMembers.forEach { playbackController.onTrackDeleted(it.id) }
+                collectionProgressStore.clearProgress(collection.key)
+                val snapshot = gateway.loadLibrary()
+                playbackController.syncLibraryTracks(snapshot.tracks)
+                _uiState.update { it.copy(tracks = snapshot.tracks, playlists = snapshot.playlists) }
+                postSuccess("已从曲库删除合集「${collection.title}」（${allMembers.size} 集）")
+            }.onFailure { err ->
+                postError("删除合集失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun checkAndSyncCollectionParts(collection: LibraryCollectionItem) {
+        if (collection.bvid.isBlank()) {
+            postMessage("仅 B 站多 P 合集支持检查并补齐分 P", NoticeTone.INFO)
+            return
+        }
+        _uiState.update {
+            it.copy(
+                showImportDialog = true,
+                importInputText = collection.bvid,
+                resolvedCandidates = emptyList(),
+            )
+        }
+        resolveImportUrl(collection.bvid)
     }
 
     fun playVisibleLibraryTracks(shuffle: Boolean = false) {
@@ -2750,6 +3068,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         private const val QR_POLL_INTERVAL_MS = 2_000L
         private const val KEY_SEARCH_HISTORY = "discover_search_history"
         private const val KEY_LIBRARY_SORT = "library_sort_order"
+        private const val KEY_REVERSED_COLLECTIONS = "reversed_collection_keys"
         private const val MAX_SEARCH_HISTORY = 10
 
         private val SONG_BRACKET_REGEX = Regex("《([^》]{1,48})》")
@@ -2792,6 +3111,30 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
+        /**
+         * Anti-shuffle guard for audiobook/multi-P collections (`DEC-3`):
+         * If global or active playback mode is [PlayMode.SHUFFLE], temporarily switches to
+         * [PlayMode.ORDER_ONCE] without changing `settings.playMode`.
+         */
+        fun resolveCollectionModeOverride(
+            globalPlayMode: PlayMode,
+            currentActiveMode: PlayMode,
+            wasOverrideActive: Boolean,
+        ): QueueModeResolution = when {
+            globalPlayMode == PlayMode.SHUFFLE || currentActiveMode == PlayMode.SHUFFLE -> QueueModeResolution(
+                playModeOverride = PlayMode.ORDER_ONCE,
+                nextOverrideActive = true,
+            )
+            wasOverrideActive -> QueueModeResolution(
+                playModeOverride = globalPlayMode,
+                nextOverrideActive = false,
+            )
+            else -> QueueModeResolution(
+                playModeOverride = null,
+                nextOverrideActive = false,
+            )
+        }
+
         fun isTrackCachedForUi(track: TrackItem, cachedTrackKeys: Set<String>): Boolean {
             if (!track.localPath.isNullOrBlank()) return true
             if (track.cached) return true
@@ -2802,6 +3145,11 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             val query = state.librarySearchQuery.trim()
             return when {
                 query.isNotEmpty() -> QueueSource.librarySearch(query)
+                state.libraryFilterTab == LibraryFilterTab.COLLECTIONS -> QueueSource(
+                    type = QueueSourceType.LIBRARY_ALL,
+                    id = "library_collections",
+                    label = "曲库合集",
+                )
                 state.favoritesOnly && state.cachedOnly -> QueueSource(
                     type = QueueSourceType.LIBRARY_FAVORITES,
                     id = "library_favorites_cached",
@@ -2815,15 +3163,25 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
         fun filterLibraryTracks(state: BiliWaveUiState): List<TrackItem> {
             val q = state.librarySearchQuery.trim()
+            val collectionGroupCounts = if (state.libraryFilterTab == LibraryFilterTab.COLLECTIONS) {
+                state.tracks.mapNotNull { LibraryCollectionGrouper.groupKeyForTrack(it) }
+                    .groupingBy { it }
+                    .eachCount()
+            } else {
+                emptyMap()
+            }
             val filtered = state.tracks.filter { track ->
                 val matchesFav = !state.favoritesOnly || track.favorite
                 val matchesCached = !state.cachedOnly || isTrackCachedForUi(track, state.cachedTrackKeys)
+                val matchesCollections = state.libraryFilterTab != LibraryFilterTab.COLLECTIONS ||
+                    LibraryCollectionGrouper.groupKeyForTrack(track)?.let { (collectionGroupCounts[it] ?: 0) >= 2 } == true
                 val matchesQuery = q.isEmpty() ||
                     track.title.contains(q, ignoreCase = true) ||
                     track.artist.contains(q, ignoreCase = true) ||
                     track.album.contains(q, ignoreCase = true) ||
+                    (track.collectionTitle?.contains(q, ignoreCase = true) == true) ||
                     track.bvid.contains(q, ignoreCase = true)
-                matchesFav && matchesCached && matchesQuery
+                matchesFav && matchesCached && matchesCollections && matchesQuery
             }
             return sortLibraryTracks(filtered, state.librarySortOrder)
         }

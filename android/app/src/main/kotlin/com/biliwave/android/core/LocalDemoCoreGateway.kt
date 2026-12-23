@@ -69,6 +69,7 @@ class LocalDemoCoreGateway(
                 cover = "",
                 duration = 238L,
                 sourceUrl = "https://www.bilibili.com/video/$bvid",
+                album = "B 站音频 · $bvid",
             ),
         )
     }
@@ -85,11 +86,14 @@ class LocalDemoCoreGateway(
             val mutableTracks = document.tracks.toMutableList()
             val mutablePlaylists = document.playlists.toMutableList()
             val addedOrReused = mutableListOf<TrackItem>()
+            val newlyCreated = mutableListOf<TrackItem>()
             val nowSec = System.currentTimeMillis() / 1000L
 
             for (item in items) {
                 val existing = if (item.source == "bilibili" && item.bvid.isNotBlank()) {
                     mutableTracks.firstOrNull {
+                        it.source == "bilibili" && it.bvid == item.bvid && it.cid == item.cid && it.isChapter != true
+                    } ?: newlyCreated.firstOrNull {
                         it.source == "bilibili" && it.bvid == item.bvid && it.cid == item.cid && it.isChapter != true
                     }
                 } else {
@@ -113,10 +117,16 @@ class LocalDemoCoreGateway(
                         addedAt = nowSec,
                         localPath = item.localPath,
                         quality = if (item.source == "local") "本地音频" else if (document.settings.enableHiRes) "Hi-Res" else "高品 192K",
+                        collectionId = item.collectionId?.trim()?.takeIf { it.isNotEmpty() },
+                        collectionTitle = item.collectionTitle?.trim()?.takeIf { it.isNotEmpty() },
                     )
-                    mutableTracks.add(0, created)
+                    newlyCreated += created
                     addedOrReused += created
                 }
+            }
+            if (newlyCreated.isNotEmpty()) {
+                // Prepend the whole batch while preserving [P1, P2, ..., Pn] forward order.
+                mutableTracks.addAll(0, newlyCreated)
             }
 
             val targetPlaylistId = when {

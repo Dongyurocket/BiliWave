@@ -11,6 +11,9 @@ val ObsidianSurfaceHigh = Color(0xFF1D2538)
 val GlassFillDark = Color(0x1EFFFFFF)
 val GlassFillStrongDark = Color(0x2EFFFFFF)
 val GlassBorderDark = Color(0x30FFFFFF)
+val CollectionFillDark = Color(0x14FFFFFF)
+val CollectionFillExpandedDark = Color(0x20FFFFFF)
+val CollectionBorderDark = Color(0x1FFFFFFF)
 
 // Light palette tokens
 val FrostBackground = Color(0xFFF4F7FC)
@@ -21,6 +24,9 @@ val FrostSurfaceHigh = Color(0xFFDFE7F4)
 val GlassFillLight = Color(0xCCFFFFFF)
 val GlassFillStrongLight = Color(0xF5FFFFFF)
 val GlassBorderLight = Color(0x260F172A)
+val CollectionFillLight = Color(0xB8FFFFFF)
+val CollectionFillExpandedLight = Color(0xECFFFFFF)
+val CollectionBorderLight = Color(0x1A0F172A)
 
 // Brand & semantic accents
 val BiliPink = Color(0xFFFB7299)

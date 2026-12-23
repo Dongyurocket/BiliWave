@@ -256,7 +256,7 @@ impl BiliWaveFfiCore {
         to_json_string(&enriched)
     }
 
-    /// Patches a track's editable fields (`title`, `artist`, `favorite`, `trimStart`, `trimEnd`, `lyricOffset`, `playCount`, `incrementPlayCount`).
+    /// Patches a track's editable fields (`title`, `artist`, `album`, `favorite`, `trimStart`, `trimEnd`, `lyricOffset`, `playCount`, `incrementPlayCount`, `collectionId`, `collectionTitle`).
     pub fn patch_track_json(&self, track_id: String, patch_json: String) -> Result<String, FfiError> {
         let mut patch_val: Value = serde_json::from_str(&patch_json)?;
         let mut store = self.lock_store()?;
@@ -3357,5 +3357,67 @@ mod tests {
         let disk_text = fs::read_to_string(&library_path).unwrap();
         assert!(!disk_text.contains("placeholder-preview-sess"));
         assert!(!disk_text.contains("placeholder-preview-jct"));
+    }
+
+    #[test]
+    fn ffi_import_preserves_multipart_order_album_and_allows_album_patch() {
+        let dirs = TestDirs::new("ffi-multipart-album");
+        let core = BiliWaveFfiCore::new(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        let items_json = json!([
+            {
+                "source": "bilibili",
+                "bvid": "BV1audiobook1",
+                "cid": 201,
+                "page": 1,
+                "title": "第一章",
+                "artist": "朗读者",
+                "album": "三体有声书",
+                "duration": 1200,
+                "sourceUrl": "https://www.bilibili.com/video/BV1audiobook1?p=1"
+            },
+            {
+                "source": "bilibili",
+                "bvid": "BV1audiobook1",
+                "cid": 202,
+                "page": 2,
+                "title": "第二章",
+                "artist": "朗读者",
+                "album": "三体有声书",
+                "duration": 1350,
+                "sourceUrl": "https://www.bilibili.com/video/BV1audiobook1?p=2"
+            }
+        ])
+        .to_string();
+
+        let added: Vec<Value> = serde_json::from_str(
+            &core.import_tracks_json(items_json, None, None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0]["album"], Value::String("三体有声书".to_string()));
+        assert_eq!(added[1]["album"], Value::String("三体有声书".to_string()));
+
+        let snapshot: Value = serde_json::from_str(&core.load_library_json().unwrap()).unwrap();
+        let tracks = snapshot["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0]["title"], Value::String("第一章".to_string()));
+        assert_eq!(tracks[1]["title"], Value::String("第二章".to_string()));
+
+        let first_id = tracks[0]["id"].as_str().unwrap().to_string();
+        let patched: Value = serde_json::from_str(
+            &core
+                .patch_track_json(first_id, json!({ "album": "三体（修订合集）" }).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            patched["album"],
+            Value::String("三体（修订合集）".to_string())
+        );
     }
 }

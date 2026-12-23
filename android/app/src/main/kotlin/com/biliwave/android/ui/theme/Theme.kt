@@ -42,6 +42,10 @@ data class BiliWaveExtendedColors(
     val activeHighlightFill: Color,
     val subtleItemFill: Color,
     val sliderInactiveTrack: Color,
+    val collectionCardFill: Color,
+    val collectionCardExpandedFill: Color,
+    val collectionCardBorder: Color,
+    val listDividerSubtle: Color,
 )
 
 private val DarkExtendedColors = BiliWaveExtendedColors(
@@ -60,6 +64,10 @@ private val DarkExtendedColors = BiliWaveExtendedColors(
     activeHighlightFill = Color(0x28FB7299),
     subtleItemFill = Color(0x14FFFFFF),
     sliderInactiveTrack = Color(0x33FFFFFF),
+    collectionCardFill = CollectionFillDark,
+    collectionCardExpandedFill = CollectionFillExpandedDark,
+    collectionCardBorder = CollectionBorderDark,
+    listDividerSubtle = Color(0x12FFFFFF),
 )
 
 private val LightExtendedColors = BiliWaveExtendedColors(
@@ -78,6 +86,10 @@ private val LightExtendedColors = BiliWaveExtendedColors(
     activeHighlightFill = Color(0x1ED83B6A),
     subtleItemFill = Color(0x0D0F172A),
     sliderInactiveTrack = Color(0x290F172A),
+    collectionCardFill = CollectionFillLight,
+    collectionCardExpandedFill = CollectionFillExpandedLight,
+    collectionCardBorder = CollectionBorderLight,
+    listDividerSubtle = Color(0x0F0F172A),
 )
 
 private val BiliWaveDarkColorScheme = darkColorScheme(

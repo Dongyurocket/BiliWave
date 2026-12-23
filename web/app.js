@@ -130,6 +130,17 @@
     recHasMore: true,
     sortOrder: SORT_ORDER_VALUES.includes(initialSortOrder) ? initialSortOrder : "default",
     featuredCollapsed: readUiPref("biliwave_featured_collapsed", "0") === "1",
+    // Batch C4: library collection (multi-P / chapter / explicit) view state.
+    expandedCollections: new Set(),
+    collectionShowAll: new Set(),
+    collectionOrder: {},
+    collectionProgress: {},
+    collectionPartFilter: {},
+    collectionOnly: false,
+    collectionModeOverrideActive: false,
+    lastCollectionProgressSaveAt: 0,
+    pendingCollectionSeek: null,
+    importPendingOptions: null,
     multiSelectMode: false,
     selectedTrackIds: new Set(),
     selectionAnchorId: null,
@@ -334,6 +345,553 @@
     return list;
   }
 
+  // ===================== Batch C4: Library Collection Engine (pure, offline-testable) =====================
+  // The block below is intentionally DOM-free and side-effect-free so that
+  // `tests/web/test_library_collections.mjs` can extract and evaluate it in Node.
+  // ===== BILIWAVE_COLLECTION_ENGINE_START =====
+  const COLLECTION_PROGRESS_KEY = "biliwave_collection_progress_v1";
+  const COLLECTION_PROGRESS_INTERVAL_MS = 5000;
+  const COLLECTION_PROGRESS_TAIL_SEC = 5;
+  const LONG_AUDIO_RESUME_SEC = 600;
+  const COLLECTION_MIN_GROUP_SIZE = 2;
+  const COLLECTION_TITLE_MIN_PREFIX = 4;
+  const COLLECTION_PART_SEARCH_MIN = 15;
+
+  /** 合集归组键：显式 collectionId → 拆章 chapter:<bvid> → 多 P bvid:<bvid>；不归组返回 ""。 */
+  function collectionGroupKey(track) {
+    if (!track || typeof track !== "object") return "";
+    const collectionId = String(track.collectionId || "").trim();
+    if (collectionId) return `col:${collectionId}`;
+    const bvid = String(track.bvid || "").trim();
+    if (!bvid) return "";
+    if (track.isChapter === true) return `chapter:${bvid}`;
+    if (track.source === "bilibili") return `bvid:${bvid}`;
+    return "";
+  }
+
+  function isChapterGroupKey(groupKey) {
+    return String(groupKey || "").startsWith("chapter:");
+  }
+
+  /** 组内排序值：拆章按 (trimStart, page, addedAt)，多 P 按 (page, addedAt, trimStart)。 */
+  function collectionMemberSortValue(track, groupKey) {
+    const page = Number(track?.page) || 0;
+    const addedAt = Number(track?.addedAt) || 0;
+    const trimStart = Number(track?.trimStart) || 0;
+    return isChapterGroupKey(groupKey) ? [trimStart, page, addedAt] : [page, addedAt, trimStart];
+  }
+
+  function sortCollectionMembers(members, groupKey, reverse = false) {
+    const list = (Array.isArray(members) ? members : []).filter(Boolean).slice();
+    list.sort((a, b) => {
+      const av = collectionMemberSortValue(a, groupKey);
+      const bv = collectionMemberSortValue(b, groupKey);
+      for (let i = 0; i < av.length; i += 1) {
+        if (av[i] !== bv[i]) return av[i] - bv[i];
+      }
+      return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+    return reverse ? list.reverse() : list;
+  }
+
+  /** 去掉标题开头的 `P12` / `第12集` 等分集噪声，用于合集标题兜底。 */
+  function stripCollectionTitleNoise(raw) {
+    return String(raw || "")
+      .replace(/^\s*[Pp]\s*\d{1,4}\s*[·:：\-—_|｜.．、]?\s*/, "")
+      .replace(/^\s*第\s*\d{1,4}\s*[集期章话节]\s*[·:：\-—_|｜.．、]?\s*/, "")
+      .trim();
+  }
+
+  function longestCommonPrefix(strings) {
+    const list = (Array.isArray(strings) ? strings : []).map((s) => String(s || "").trim()).filter(Boolean);
+    if (!list.length) return "";
+    let prefix = list[0];
+    for (let i = 1; i < list.length; i += 1) {
+      let j = 0;
+      while (j < prefix.length && j < list[i].length && prefix[j] === list[i][j]) j += 1;
+      prefix = prefix.slice(0, j);
+      if (!prefix) return "";
+    }
+    return prefix;
+  }
+
+  function cleanCollectionTitleCandidate(raw) {
+    return String(raw || "").replace(/[\s·:：\-—_|｜/、,，.。~～]+$/u, "").trim();
+  }
+
+  /** 公共前缀若停在「第 / 集 / P」等分集标记上，则回退到上一个分隔边界。 */
+  function trimCollectionPrefixTail(prefix) {
+    const text = cleanCollectionTitleCandidate(prefix);
+    if (!text) return "";
+    const tailNoise = /[第集期章话节Pp]\s*$/u;
+    if (!tailNoise.test(text)) return text;
+    return cleanCollectionTitleCandidate(
+      text.replace(/[\s·:：\-—_|｜/、,，.。~～]*[第集期章话节Pp]\s*$/u, ""),
+    );
+  }
+
+  /** 合集标题：collectionTitle → 首个非空 album → 最长公共前缀（≥4）→ P1 清洗标题 → bvid。 */
+  function deriveCollectionTitle(members) {
+    const list = (Array.isArray(members) ? members : []).filter(Boolean);
+    if (!list.length) return "";
+    for (const member of list) {
+      const explicit = String(member.collectionTitle || "").trim();
+      if (explicit) return explicit;
+    }
+    for (const member of list) {
+      const album = String(member.album || "").trim();
+      if (album) return album;
+    }
+    const prefix = trimCollectionPrefixTail(longestCommonPrefix(list.map((m) => m.title)));
+    if (prefix.length >= COLLECTION_TITLE_MIN_PREFIX) return prefix;
+    const ordered = sortCollectionMembers(list, collectionGroupKey(list[0]));
+    const head = ordered[0] || list[0];
+    const cleaned = stripCollectionTitleNoise(head.title);
+    if (cleaned) return cleaned;
+    return String(head.bvid || "").trim();
+  }
+
+  /** 合集外层聚合值：added=max、played=sum、duration=sum、封面/作者取 page 最小成员。 */
+  function collectionAggregate(members, title) {
+    const list = (Array.isArray(members) ? members : []).filter(Boolean);
+    let addedAt = 0;
+    let playCount = 0;
+    let duration = 0;
+    list.forEach((m) => {
+      addedAt = Math.max(addedAt, Number(m.addedAt) || 0);
+      playCount += Number(m.playCount) || 0;
+      duration += Number(m.duration) || 0;
+    });
+    const ordered = sortCollectionMembers(list, collectionGroupKey(list[0]));
+    const head = ordered[0] || list[0] || {};
+    const firstWith = (field) => {
+      if (head[field]) return head[field];
+      const hit = list.find((m) => m[field]);
+      return hit ? hit[field] : "";
+    };
+    return {
+      addedAt,
+      playCount,
+      duration,
+      title: String(title || ""),
+      cover: firstWith("cover"),
+      coverProxy: firstWith("coverProxy"),
+      artist: firstWith("artist"),
+    };
+  }
+
+  function trackMatchesLibrarySearch(track, query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return true;
+    if (!track) return false;
+    return (
+      String(track.title || "").toLowerCase().includes(q) ||
+      String(track.artist || "").toLowerCase().includes(q) ||
+      String(track.album || "").toLowerCase().includes(q) ||
+      String(track.collectionTitle || "").toLowerCase().includes(q) ||
+      String(track.bvid || "").toLowerCase().includes(q)
+    );
+  }
+
+  function collectionMatchesLibrarySearch(unit, query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return true;
+    if (!unit) return false;
+    return [unit.title, unit.artist, unit.bvid, unit.album, unit.collectionTitle]
+      .some((field) => String(field || "").toLowerCase().includes(q));
+  }
+
+  function isCollectionLibraryView(view) {
+    return view === "all" || view === "favorites" || view === "cached";
+  }
+
+  function collectionViewPredicate(view) {
+    if (view === "favorites") return (t) => !!t.favorite;
+    if (view === "cached") return (t) => !!t.cached;
+    return () => true;
+  }
+
+  function formatClock(sec) {
+    const total = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function formatCollectionDuration(sec) {
+    const total = Math.max(0, Math.floor(Number(sec) || 0));
+    if (total < 60) return `${total} 秒`;
+    if (total < 3600) return `${Math.round(total / 60)} 分钟`;
+    const h = Math.floor(total / 3600);
+    const m = Math.round((total % 3600) / 60);
+    return m > 0 ? `${h} 小时 ${m} 分` : `${h} 小时`;
+  }
+
+  function formatCollectionPartLabel(page) {
+    const n = Number(page) || 0;
+    return n > 0 ? `P${String(n).padStart(2, "0")}` : "P--";
+  }
+
+  function formatCollectionResumeLine(resume) {
+    if (!resume || !resume.hasProgress) return "";
+    if (resume.finished) return "已播完";
+    const page = Number(resume.lastPage) || 0;
+    const time = formatClock(resume.positionSec);
+    return page > 0 ? `上次听到 P${page} · ${time}` : `上次听到 ${time}`;
+  }
+
+  function normalizeCollectionProgressEntry(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const lastTrackId = String(raw.lastTrackId || "").trim();
+    if (!lastTrackId) return null;
+    return {
+      lastTrackId,
+      lastPage: Math.max(0, Number(raw.lastPage) || 0),
+      lastPositionSec: Math.max(0, Number(raw.lastPositionSec) || 0),
+      lastDurationSec: Math.max(0, Number(raw.lastDurationSec) || 0),
+      updatedAt: Math.max(0, Number(raw.updatedAt) || 0),
+    };
+  }
+
+  function parseCollectionProgress(raw) {
+    if (!raw) return {};
+    let parsed = raw;
+    if (typeof raw === "string") {
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_) {
+        return {};
+      }
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    Object.keys(parsed).forEach((key) => {
+      const entry = normalizeCollectionProgressEntry(parsed[key]);
+      if (entry) out[key] = entry;
+    });
+    return out;
+  }
+
+  function serializeCollectionProgress(map) {
+    const out = {};
+    const source = map && typeof map === "object" ? map : {};
+    Object.keys(source).forEach((key) => {
+      const entry = normalizeCollectionProgressEntry(source[key]);
+      if (entry) out[key] = entry;
+    });
+    return JSON.stringify(out);
+  }
+
+  /** 由持久化进度与当前成员列表派生续播状态（已播完则回到 P1 重播）。 */
+  function getCollectionResumeState(progress, groupKey, members) {
+    const list = (Array.isArray(members) ? members : []).filter(Boolean);
+    const entry = normalizeCollectionProgressEntry((progress || {})[groupKey]);
+    if (!entry) {
+      return {
+        entry: null,
+        lastTrackId: "",
+        lastPage: 0,
+        positionSec: 0,
+        resumeIndex: 0,
+        finished: false,
+        hasProgress: false,
+      };
+    }
+    let idx = list.findIndex((t) => t && t.id === entry.lastTrackId);
+    if (idx < 0 && entry.lastPage > 0) {
+      idx = list.findIndex((t) => t && Number(t.page) === entry.lastPage);
+    }
+    const finished = entry.lastDurationSec > 0 && entry.lastPositionSec >= entry.lastDurationSec - 0.5;
+    return {
+      entry,
+      lastTrackId: idx >= 0 ? list[idx].id : entry.lastTrackId,
+      lastPage: idx >= 0 ? Number(list[idx].page) || entry.lastPage : entry.lastPage,
+      positionSec: finished ? 0 : entry.lastPositionSec,
+      resumeIndex: finished ? 0 : (idx >= 0 ? idx : 0),
+      finished,
+      hasProgress: true,
+    };
+  }
+
+  function buildCollectionProgressEntry({ track, currentTime, duration, updatedAt } = {}) {
+    if (!track || !track.id) return null;
+    const dur = Math.max(0, Number(duration) || Number(track.duration) || 0);
+    const rawPos = Math.max(0, Number(currentTime) || 0);
+    const pos = dur > 0 ? Math.min(rawPos, dur) : rawPos;
+    return {
+      lastTrackId: String(track.id),
+      lastPage: Number(track.page) || 0,
+      lastPositionSec: Math.round(pos * 10) / 10,
+      lastDurationSec: Math.round(dur * 10) / 10,
+      updatedAt: Number(updatedAt) || 0,
+    };
+  }
+
+  /** 合集内任意分 P，或时长 ≥ 600s 的长音频才记录断点。 */
+  function shouldTrackCollectionProgress(track, groupKey) {
+    if (!track || track.isPreview) return false;
+    if (groupKey) return true;
+    return (Number(track.duration) || 0) >= LONG_AUDIO_RESUME_SEC;
+  }
+
+  function isCollectionTailReached(positionSec, durationSec) {
+    const dur = Number(durationSec) || 0;
+    if (dur <= 0) return false;
+    return (Number(positionSec) || 0) >= dur - COLLECTION_PROGRESS_TAIL_SEC;
+  }
+
+  function shouldSaveCollectionProgress(lastSavedAt, now, intervalMs = COLLECTION_PROGRESS_INTERVAL_MS) {
+    return (Number(now) || 0) - (Number(lastSavedAt) || 0) >= intervalMs;
+  }
+
+  /** 播到集尾：自动推进到下一 P 的 0 秒；已是最后一 P 则把断点定格在结尾（已播完）。 */
+  function advanceCollectionProgressAtEnd(entry, members, updatedAt) {
+    const list = (Array.isArray(members) ? members : []).filter(Boolean);
+    const current = normalizeCollectionProgressEntry(entry);
+    if (!current) return null;
+    const idx = list.findIndex((t) => t && t.id === current.lastTrackId);
+    const next = idx >= 0 ? list[idx + 1] : null;
+    const stamp = Number(updatedAt) || current.updatedAt;
+    if (next) {
+      return {
+        lastTrackId: String(next.id),
+        lastPage: Number(next.page) || 0,
+        lastPositionSec: 0,
+        lastDurationSec: Math.max(0, Number(next.duration) || 0),
+        updatedAt: stamp,
+      };
+    }
+    return {
+      lastTrackId: current.lastTrackId,
+      lastPage: current.lastPage,
+      lastPositionSec: current.lastDurationSec || current.lastPositionSec,
+      lastDurationSec: current.lastDurationSec,
+      updatedAt: stamp,
+    };
+  }
+
+  /** 合集行三态：none / partial / all。 */
+  function computeCollectionSelectionState(selectedIds, memberIds) {
+    const selected = selectedIds instanceof Set ? selectedIds : new Set(selectedIds || []);
+    const ids = (Array.isArray(memberIds) ? memberIds : []).filter(Boolean);
+    if (!ids.length) return "none";
+    let hit = 0;
+    ids.forEach((id) => {
+      if (selected.has(id)) hit += 1;
+    });
+    if (hit === 0) return "none";
+    if (hit === ids.length) return "all";
+    return "partial";
+  }
+
+  function collectionUnitDedupeKey(unit) {
+    if (!unit) return "";
+    if (unit.type === "collection") return unit.groupKey || `collection:${unit.title || ""}`;
+    const track = unit.track || {};
+    return collectionGroupKey(track) || `id:${track.id || ""}`;
+  }
+
+  /** 「最近加入」书架：按分组后的单元取前 N 项，天然消除同封面霸屏。 */
+  function buildFeaturedShelfEntries(units, limit = 4) {
+    const list = (Array.isArray(units) ? units : []).filter(Boolean);
+    const max = Math.max(1, Number(limit) || 4);
+    const seen = new Set();
+    const out = [];
+    for (const unit of list) {
+      const key = collectionUnitDedupeKey(unit);
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      out.push(unit);
+      if (out.length >= max) break;
+    }
+    return out;
+  }
+
+  function makeSingleTrackUnit(track, position, extra = {}) {
+    return {
+      type: "track",
+      track,
+      position: Number.isFinite(position) ? position : Number.MAX_SAFE_INTEGER,
+      groupKey: collectionGroupKey(track),
+      albumHint: extra.albumHint || "",
+      degradeGroupKey: extra.degradeGroupKey || "",
+      aggregate: {
+        addedAt: Number(track?.addedAt) || 0,
+        playCount: Number(track?.playCount) || 0,
+        duration: Number(track?.duration) || 0,
+        title: String(track?.title || ""),
+      },
+    };
+  }
+
+  function sortLibraryUnits(units, order) {
+    const list = (Array.isArray(units) ? units : []).slice();
+    const byPosition = (a, b) => (a.position - b.position) ||
+      String(a.groupKey || a.track?.id || "").localeCompare(String(b.groupKey || b.track?.id || ""));
+    if (order === "added") {
+      return list.sort((a, b) => (b.aggregate.addedAt - a.aggregate.addedAt) || byPosition(a, b));
+    }
+    if (order === "played") {
+      return list.sort((a, b) => (b.aggregate.playCount - a.aggregate.playCount) || byPosition(a, b));
+    }
+    if (order === "title") {
+      return list.sort((a, b) => String(a.aggregate.title || "")
+        .localeCompare(String(b.aggregate.title || ""), "zh-Hans-CN", { sensitivity: "base" }) || byPosition(a, b));
+    }
+    if (order === "duration") {
+      return list.sort((a, b) => (b.aggregate.duration - a.aggregate.duration) || byPosition(a, b));
+    }
+    return list.sort(byPosition);
+  }
+
+  /**
+   * 曲库智能合集分组。
+   *
+   * @param {Array} allTracks 全库曲目（用于 ≥2 成组门槛与「共 N 集」）。
+   * @param {Array} visibleTracks 当前视图（含搜索）命中的曲目。
+   * @param {Object} options `{ view, order, search, reverseKeys, collectionOnly, progress }`
+   * @returns {Array} 展示单元数组：`{ type: "track" }` 或 `{ type: "collection" }`。
+   */
+  function groupTracksForLibrary(allTracks, visibleTracks, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const view = String(opts.view || "all");
+    const order = String(opts.order || "default");
+    const search = String(opts.search || "").trim().toLowerCase();
+    const collectionOnly = !!opts.collectionOnly;
+    const reverseKeys = opts.reverseKeys instanceof Set ? opts.reverseKeys : new Set(opts.reverseKeys || []);
+    const showAllKeys = opts.showAllKeys instanceof Set ? opts.showAllKeys : new Set(opts.showAllKeys || []);
+    const progress = opts.progress && typeof opts.progress === "object" ? opts.progress : {};
+
+    const all = (Array.isArray(allTracks) ? allTracks : []).filter(Boolean);
+    const visible = (Array.isArray(visibleTracks) ? visibleTracks : []).filter(Boolean);
+
+    if (!isCollectionLibraryView(view)) {
+      if (collectionOnly) return [];
+      return visible.map((track, idx) => makeSingleTrackUnit(track, idx));
+    }
+
+    const visibleIndex = new Map();
+    visible.forEach((track, idx) => {
+      if (track && track.id && !visibleIndex.has(track.id)) visibleIndex.set(track.id, idx);
+    });
+    const allIndex = new Map();
+    all.forEach((track, idx) => {
+      if (track && track.id && !allIndex.has(track.id)) allIndex.set(track.id, idx);
+    });
+    const positionOf = (track) => {
+      if (!track || !track.id) return Number.MAX_SAFE_INTEGER;
+      if (visibleIndex.has(track.id)) return visibleIndex.get(track.id);
+      if (allIndex.has(track.id)) return visible.length + allIndex.get(track.id);
+      return Number.MAX_SAFE_INTEGER;
+    };
+
+    const groups = new Map();
+    all.forEach((track) => {
+      const key = collectionGroupKey(track);
+      if (!key) return;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(track);
+    });
+
+    const viewMatch = collectionViewPredicate(view);
+    const units = [];
+    const claimed = new Set();
+
+    groups.forEach((members, groupKey) => {
+      if (members.length < COLLECTION_MIN_GROUP_SIZE) return;
+      const viewMembers = members.filter(viewMatch);
+      if (!viewMembers.length) return;
+
+      const ordered = sortCollectionMembers(viewMembers, groupKey, reverseKeys.has(groupKey));
+      const title = deriveCollectionTitle(ordered);
+      const aggregate = collectionAggregate(ordered, title);
+      const head = ordered[0] || {};
+      let position = Number.MAX_SAFE_INTEGER;
+      ordered.forEach((track) => {
+        const idx = positionOf(track);
+        if (idx < position) position = idx;
+      });
+
+      const unit = {
+        type: "collection",
+        groupKey,
+        title,
+        artist: aggregate.artist,
+        cover: aggregate.cover,
+        coverProxy: aggregate.coverProxy,
+        bvid: String(head.bvid || ""),
+        album: String(head.album || ""),
+        collectionTitle: String(head.collectionTitle || ""),
+        totalCount: members.length,
+        viewCount: ordered.length,
+        matchedCount: ordered.length,
+        members: ordered,
+        allMembers: ordered,
+        aggregate,
+        position,
+        reverse: reverseKeys.has(groupKey),
+        partial: false,
+        searchScope: "none",
+        resume: getCollectionResumeState(progress, groupKey, ordered),
+      };
+
+      let displayMembers = ordered;
+      if (search) {
+        if (collectionMatchesLibrarySearch(unit, search)) {
+          unit.searchScope = "collection";
+        } else {
+          const hits = ordered.filter((track) => trackMatchesLibrarySearch(track, search));
+          if (!hits.length) return;
+          // 命中组内部分分 P 时自动临时展开该合集；用户点「显示全部 N 集」后恢复整集。
+          if (showAllKeys.has(groupKey)) {
+            unit.searchScope = "collection";
+            unit.showAllOverride = true;
+          } else {
+            displayMembers = hits;
+            unit.searchScope = "parts";
+            unit.partial = hits.length < ordered.length;
+            unit.autoExpand = true;
+          }
+        }
+      }
+
+      // 「我喜欢 / 离线已缓存」筛选视图内仅命中 1 条时退化为普通单曲行（副标附带合集名）。
+      // 搜索命中部分分 P 时不下沉：保留合集节点以承载「显示全部 N 集」入口。
+      const isFilterView = view === "favorites" || view === "cached";
+      if (isFilterView && !search && displayMembers.length < COLLECTION_MIN_GROUP_SIZE) {
+        displayMembers.forEach((track) => {
+          if (!track || !track.id || claimed.has(track.id)) return;
+          claimed.add(track.id);
+          units.push(makeSingleTrackUnit(track, positionOf(track), {
+            albumHint: title,
+            degradeGroupKey: groupKey,
+          }));
+        });
+        return;
+      }
+
+      unit.members = displayMembers;
+      unit.matchedCount = displayMembers.length;
+      unit.resume = getCollectionResumeState(progress, groupKey, displayMembers);
+      displayMembers.forEach((track) => {
+        if (track && track.id) claimed.add(track.id);
+      });
+      units.push(unit);
+    });
+
+    visible.forEach((track, idx) => {
+      if (!track || !track.id || claimed.has(track.id)) return;
+      units.push(makeSingleTrackUnit(track, idx));
+    });
+
+    const filtered = collectionOnly ? units.filter((unit) => unit.type === "collection") : units;
+    return sortLibraryUnits(filtered, order);
+  }
+
+  // ===== BILIWAVE_COLLECTION_ENGINE_END =====
+
   function buildPreviewTrackId(bvid, cid = 0) {
     return `preview_${bvid || ""}_${Number(cid) || 0}`;
   }
@@ -353,6 +911,36 @@
     reorderItemsByDrop,
     sortTracksForView,
     buildPreviewTrackId,
+    // Batch C4 library collection engine (pure functions, offline-testable)
+    COLLECTION_PROGRESS_KEY,
+    COLLECTION_PROGRESS_INTERVAL_MS,
+    COLLECTION_PROGRESS_TAIL_SEC,
+    LONG_AUDIO_RESUME_SEC,
+    COLLECTION_MIN_GROUP_SIZE,
+    COLLECTION_PART_SEARCH_MIN,
+    collectionGroupKey,
+    sortCollectionMembers,
+    deriveCollectionTitle,
+    collectionAggregate,
+    trackMatchesLibrarySearch,
+    collectionMatchesLibrarySearch,
+    isCollectionLibraryView,
+    formatClock,
+    formatCollectionDuration,
+    formatCollectionPartLabel,
+    formatCollectionResumeLine,
+    parseCollectionProgress,
+    serializeCollectionProgress,
+    normalizeCollectionProgressEntry,
+    getCollectionResumeState,
+    buildCollectionProgressEntry,
+    shouldTrackCollectionProgress,
+    isCollectionTailReached,
+    shouldSaveCollectionProgress,
+    advanceCollectionProgressAtEnd,
+    computeCollectionSelectionState,
+    buildFeaturedShelfEntries,
+    groupTracksForLibrary,
   });
 
   // Monotonic playback token & error recovery state (W-01 / W-05 / W-06)
@@ -1245,16 +1833,253 @@
       }
     }
 
-    const q = state.search.trim().toLowerCase();
+    const q = state.search.trim();
     if (q && !looksLikeVideoInput(q)) {
-      list = list.filter(
-        (t) =>
-          (t.title || "").toLowerCase().includes(q) ||
-          (t.artist || "").toLowerCase().includes(q) ||
-          (t.bvid || "").toLowerCase().includes(q)
-      );
+      // Batch C4: 本地搜索补齐 album / collectionTitle，命中合集名时整集保留。
+      list = list.filter((t) => trackMatchesLibrarySearch(t, q));
     }
     return sortTracksForView(list, state.sortOrder);
+  }
+
+  /** 曲库视图当前生效的合集倒序偏好（持久化在 localStorage）。 */
+  function getCollectionReverseKeys() {
+    return new Set(Object.keys(state.collectionOrder).filter((key) => state.collectionOrder[key] === "desc"));
+  }
+
+  /** 当前视图的展示单元（单曲 / 合集）。歌单视图保持平铺。 */
+  function getLibraryUnits() {
+    const visible = getVisibleTracks();
+    return groupTracksForLibrary(state.tracks, visible, {
+      view: state.view,
+      order: state.sortOrder,
+      search: state.search,
+      reverseKeys: getCollectionReverseKeys(),
+      showAllKeys: state.collectionShowAll,
+      collectionOnly: state.collectionOnly,
+      progress: state.collectionProgress,
+    });
+  }
+
+  /** 当前视图内可见的全部曲目（合集按组内顺序展开，用于播放全部 / 随机 / 全选）。 */
+  function getVisibleTracksForPlayback() {
+    const units = getLibraryUnits();
+    const out = [];
+    units.forEach((unit) => {
+      if (unit.type === "collection") unit.members.forEach((t) => out.push(t));
+      else if (unit.track) out.push(unit.track);
+    });
+    return out;
+  }
+
+  function getCollectionUnitByKey(groupKey) {
+    if (!groupKey) return null;
+    return getLibraryUnits().find((unit) => unit.type === "collection" && unit.groupKey === groupKey) || null;
+  }
+
+  // ===================== Batch C4: Collection Resume Progress (localStorage) =====================
+
+  function loadCollectionProgress() {
+    state.collectionProgress = parseCollectionProgress(readUiPref(COLLECTION_PROGRESS_KEY, ""));
+  }
+
+  function persistCollectionProgress() {
+    writeUiPref(COLLECTION_PROGRESS_KEY, serializeCollectionProgress(state.collectionProgress));
+  }
+
+  function loadCollectionOrderPrefs() {
+    try {
+      const raw = readUiPref("biliwave_collection_order_v1", "");
+      const parsed = raw ? JSON.parse(raw) : {};
+      state.collectionOrder = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      state.collectionOrder = {};
+    }
+  }
+
+  function persistCollectionOrderPrefs() {
+    try {
+      writeUiPref("biliwave_collection_order_v1", JSON.stringify(state.collectionOrder));
+    } catch (_) {}
+  }
+
+  /** 当前播放曲目所属合集键（仅曲库内正式曲目）。 */
+  function getCurrentCollectionKey() {
+    const track = getCurrentTrack();
+    if (!track || track.isPreview) return "";
+    const key = collectionGroupKey(track);
+    if (!key) return "";
+    const members = state.tracks.filter((t) => collectionGroupKey(t) === key);
+    return members.length >= COLLECTION_MIN_GROUP_SIZE ? key : "";
+  }
+
+  /** 记录合集断点；`force` 用于暂停 / 切歌 / 卸载前的立即落盘。 */
+  function recordCollectionProgress(force = false, opts = {}) {
+    const track = getCurrentTrack();
+    if (!track) return false;
+    const groupKey = opts.groupKey || getCurrentCollectionKey();
+    if (!shouldTrackCollectionProgress(track, groupKey)) return false;
+    const now = Date.now();
+    if (!force && !shouldSaveCollectionProgress(state.lastCollectionProgressSaveAt, now)) return false;
+    const duration = isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(track.duration) || 0;
+    const entry = buildCollectionProgressEntry({
+      track,
+      currentTime: audio.currentTime || 0,
+      duration,
+      updatedAt: Math.floor(now / 1000),
+    });
+    if (!entry) return false;
+    const key = groupKey || `track:${track.id}`;
+    state.collectionProgress[key] = entry;
+    state.lastCollectionProgressSaveAt = now;
+    persistCollectionProgress();
+    return true;
+  }
+
+  /** 播到集尾：把断点推进到下一 P 的 0 秒（最后一 P 则定格为已播完）。 */
+  function advanceCollectionProgressForCurrent() {
+    const track = getCurrentTrack();
+    if (!track) return false;
+    const groupKey = getCurrentCollectionKey();
+    if (!groupKey) return false;
+    const members = state.tracks
+      .filter((t) => collectionGroupKey(t) === groupKey)
+      .sort((a, b) => (Number(a.page) || 0) - (Number(b.page) || 0));
+    const entry = state.collectionProgress[groupKey] ||
+      buildCollectionProgressEntry({
+        track,
+        currentTime: audio.currentTime || 0,
+        duration: audio.duration || track.duration,
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+    const advanced = advanceCollectionProgressAtEnd(entry, members, Math.floor(Date.now() / 1000));
+    if (!advanced) return false;
+    state.collectionProgress[groupKey] = advanced;
+    persistCollectionProgress();
+    return true;
+  }
+
+  /** 临时顺序覆盖：随机模式下续播合集时自动切 order_once，防止有声书随机跳章。 */
+  function applyCollectionPlayModeGuard() {
+    const mode = normalizePlayMode(state.settings.playMode);
+    if (mode !== "shuffle" && mode !== "single") {
+      state.collectionModeOverrideActive = false;
+      return false;
+    }
+    state.settings.playMode = "order_once";
+    state.collectionModeOverrideActive = true;
+    updatePlayModeUI();
+    renderQueueViews();
+    showToast("合集已按集顺序播放");
+    return true;
+  }
+
+  /** 离开合集队列（切回曲库 / 歌单）时恢复全局播放模式。 */
+  function releaseCollectionPlayModeGuard() {
+    if (!state.collectionModeOverrideActive) return false;
+    state.collectionModeOverrideActive = false;
+    if (state.playlistModeOverrideActive) return false;
+    state.settings.playMode = normalizePlayMode(state.globalPlayMode);
+    updatePlayModeUI();
+    renderQueueViews();
+    return true;
+  }
+
+  /**
+   * 合集续播：把本合集正序分 P 载入播放队列，定位到断点分 P 并 seek 到断点秒数。
+   * 队列来源标注 `合集：<合集名>`。
+   */
+  function playCollection(unit, opts = {}) {
+    if (!unit || unit.type !== "collection") return;
+    const members = unit.members.slice();
+    if (!members.length) return;
+    const resume = unit.resume || getCollectionResumeState(state.collectionProgress, unit.groupKey, members);
+    const startFromFirst = !!opts.fromFirst;
+    const targetIndex = opts.trackId
+      ? Math.max(0, members.findIndex((t) => t.id === opts.trackId))
+      : (startFromFirst ? 0 : resume.resumeIndex);
+    const seekTo = opts.trackId ? 0 : (startFromFirst ? 0 : resume.positionSec);
+
+    applyCollectionPlayModeGuard();
+    state.pendingCollectionSeek = seekTo > 0.5
+      ? { trackId: members[targetIndex]?.id || "", positionSec: seekTo }
+      : null;
+    if (!state.pendingCollectionSeek) state.lastCollectionProgressSaveAt = 0;
+
+    playTrackFromList(members, targetIndex, {
+      source: { type: "collection", id: unit.groupKey, label: `合集：${unit.title}` },
+    });
+  }
+
+  /** 播放合集内指定分 P（从 0:00 开始，并刷新断点）。 */
+  function playCollectionPart(unit, track) {
+    if (!unit || !track) return;
+    playCollection(unit, { trackId: track.id });
+  }
+
+  /** 在 `loadedmetadata` 后执行待定的续播定位。 */
+  function consumePendingCollectionSeek(track) {
+    const pending = state.pendingCollectionSeek;
+    if (!pending) return false;
+    if (pending.trackId && track && track.id !== pending.trackId) return false;
+    state.pendingCollectionSeek = null;
+    const range = getTrackClipRange(track, audio.duration);
+    const target = Math.max(range.start, (Number(pending.positionSec) || 0));
+    if (isFinite(audio.duration) && audio.duration > 0) {
+      audio.currentTime = Math.min(audio.duration - 0.3, target);
+    }
+    return true;
+  }
+
+  function toggleCollectionExpanded(groupKey) {
+    if (!groupKey) return;
+    if (state.expandedCollections.has(groupKey)) {
+      state.expandedCollections.delete(groupKey);
+    } else {
+      // 默认单开手风琴：展开新合集时自动收起上一个。
+      state.expandedCollections.clear();
+      state.expandedCollections.add(groupKey);
+    }
+    renderStage();
+  }
+
+  function toggleCollectionOrder(groupKey) {
+    if (!groupKey) return;
+    const next = state.collectionOrder[groupKey] === "desc" ? "asc" : "desc";
+    state.collectionOrder[groupKey] = next;
+    persistCollectionOrderPrefs();
+    renderStage();
+    showToast(next === "desc" ? "合集已切换为倒序" : "合集已切换为正序");
+  }
+
+  function locateCurrentCollectionPart() {
+    const track = getCurrentTrack();
+    if (!track) {
+      showToast("当前没有正在播放的曲目");
+      return;
+    }
+    const groupKey = collectionGroupKey(track);
+    if (!groupKey) {
+      showToast("当前曲目不在合集内");
+      return;
+    }
+    if (!state.expandedCollections.has(groupKey)) {
+      state.expandedCollections.clear();
+      state.expandedCollections.add(groupKey);
+      renderStage();
+    }
+    requestAnimationFrame(() => {
+      const escaped = window.CSS?.escape ? window.CSS.escape(track.id) : String(track.id).replace(/["\\]/g, "\\$&");
+      const el = document.querySelector(`.collection-part-row[data-tid="${escaped}"]`);
+      if (!el) {
+        showToast("当前分 P 不在本视图中");
+        return;
+      }
+      el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+      el.classList.remove("locate-flash");
+      void el.offsetWidth;
+      el.classList.add("locate-flash");
+      setTimeout(() => el.classList.remove("locate-flash"), 1700);
+    });
   }
 
   function renderSidebar() {
@@ -1345,6 +2170,32 @@
     if (featuredGrid) {
       featuredGrid.querySelectorAll(".art-card").forEach((card) => {
         card.classList.toggle("playing", !!curId && card.dataset.tid === curId);
+      });
+    }
+
+    // 合集行 / 分 P 行的播放高亮与进度条（不重建 DOM，避免打断展开态）。
+    if (listEl) {
+      listEl.querySelectorAll(".collection-row").forEach((rowEl) => {
+        const key = rowEl.dataset.groupKey;
+        const members = state.tracks.filter((t) => collectionGroupKey(t) === key);
+        const playingHere = !!curId && members.some((t) => t.id === curId);
+        rowEl.classList.toggle("playing", playingHere);
+      });
+      listEl.querySelectorAll(".collection-part-row").forEach((rowEl) => {
+        const isCur = !!curId && rowEl.dataset.tid === curId;
+        rowEl.classList.toggle("playing", isCur);
+        const bar = rowEl.querySelector(".col-part-progress");
+        if (!isCur) return;
+        const pct = audio.duration > 0
+          ? Math.min(100, Math.max(0, ((audio.currentTime || 0) / audio.duration) * 100))
+          : 0;
+        if (bar) bar.style.width = `${pct.toFixed(2)}%`;
+        else if (pct > 0) {
+          const span = document.createElement("span");
+          span.className = "col-part-progress";
+          span.style.width = `${pct.toFixed(2)}%`;
+          rowEl.appendChild(span);
+        }
       });
     }
 
@@ -1658,6 +2509,487 @@
     }
   }
 
+  // ===================== Batch C4: Collection Row Rendering =====================
+
+  function collectionCoverStackHtml(unit) {
+    const cover = unit.coverProxy ? mediaUrl(unit.coverProxy) : "";
+    return `
+      <div class="col-cover-stack${cover ? "" : " is-fallback"}" aria-hidden="true">
+        <span class="col-cover-sheet col-cover-sheet-2"></span>
+        <span class="col-cover-sheet col-cover-sheet-1"></span>
+        <span class="col-cover-face cover-box">
+          ${cover ? `<img src="${cover}" loading="lazy" alt="" />` : ""}
+          <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
+        </span>
+        <span class="col-cover-badge">${unit.totalCount} 集</span>
+      </div>
+    `;
+  }
+
+  function collectionSubtitleHtml(unit) {
+    const resumeLine = formatCollectionResumeLine(unit.resume);
+    const parts = [
+      escapeHtml(unit.artist || "未知 UP 主"),
+      `共 ${unit.totalCount} 集`,
+      resumeLine
+        ? `<span class="col-resume">${escapeHtml(resumeLine)}</span>`
+        : escapeHtml(formatCollectionDuration(unit.aggregate.duration)),
+    ];
+    if (unit.matchedCount < unit.totalCount) {
+      parts.splice(2, 0, `命中 ${unit.matchedCount} / 共 ${unit.totalCount} 集`);
+    }
+    return parts.join(" · ");
+  }
+
+  function collectionPlayLabel(unit) {
+    const resume = unit.resume;
+    if (resume && resume.hasProgress && !resume.finished && resume.lastPage > 0) {
+      return `继续播放 P${resume.lastPage}`;
+    }
+    return "从 P1 播放";
+  }
+
+  function buildCollectionRow(unit, opts = {}) {
+    // 搜索命中组内部分分 P 时自动临时展开，便于直接看到命中项。
+    const expanded = state.expandedCollections.has(unit.groupKey) || !!unit.autoExpand;
+    const selecting = state.multiSelectMode || state.selectedTrackIds.size > 0;
+    const selectionState = computeCollectionSelectionState(
+      state.selectedTrackIds,
+      unit.members.map((t) => t.id),
+    );
+    const playingHere = unit.members.some((t) => t.id === state.currentTrackId);
+    const wrap = document.createElement("div");
+    wrap.className = `collection-row${expanded ? " expanded" : ""}${playingHere ? " playing" : ""}`;
+    wrap.dataset.groupKey = unit.groupKey;
+
+    const head = document.createElement("div");
+    head.className = "collection-head";
+    head.tabIndex = 0;
+    head.setAttribute("role", "button");
+    head.setAttribute("aria-expanded", String(expanded));
+    head.setAttribute("aria-label", `${unit.title}，共 ${unit.totalCount} 集，${expanded ? "收起" : "展开"}`);
+    head.innerHTML = `
+      ${selecting ? `<span class="col-check ${selectionState}" role="checkbox" aria-checked="${selectionState === "all" ? "true" : selectionState === "partial" ? "mixed" : "false"}" tabindex="0" aria-label="选择整个合集"></span>` : ""}
+      ${collectionCoverStackHtml(unit)}
+      <div class="col-text">
+        <div class="col-title-row">
+          <span class="col-title" title="${escapeHtml(unit.title)}">${escapeHtml(unit.title)}</span>
+          ${unit.partial ? `<span class="col-match-pill">命中 ${unit.matchedCount} 集</span>` : ""}
+        </div>
+        <div class="col-sub">${collectionSubtitleHtml(unit)}</div>
+      </div>
+      <div class="col-ops">
+        <button class="col-play-btn" type="button" data-colact="resume" title="${collectionPlayLabel(unit)}">
+          <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M6.4 4.3a1 1 0 0 1 1.5-.86l8.5 5.2a1 1 0 0 1 0 1.72l-8.5 5.2a1 1 0 0 1-1.5-.86V4.3Z"/></svg>
+          <span>${collectionPlayLabel(unit)}</span>
+        </button>
+        <button class="tiny-icon-btn col-toggle-btn" type="button" data-colact="toggle" title="${expanded ? "收起合集" : "展开合集"}" aria-label="${expanded ? "收起合集" : "展开合集"}">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 8 4.5 4.5L14.5 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="tiny-icon-btn" type="button" data-colact="more" title="更多合集操作" aria-label="更多合集操作">
+          <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="10" r="1.4"/><circle cx="10" cy="10" r="1.4"/><circle cx="15" cy="10" r="1.4"/></svg>
+        </button>
+      </div>
+    `;
+
+    head.onclick = (e) => {
+      const act = e.target.closest("[data-colact]");
+      if (act) {
+        e.stopPropagation();
+        const cmd = act.dataset.colact;
+        if (cmd === "resume") playCollection(unit);
+        else if (cmd === "toggle") toggleCollectionExpanded(unit.groupKey);
+        else if (cmd === "more") openCollectionContextMenu(e, unit);
+        return;
+      }
+      if (e.target.closest(".col-check")) {
+        e.stopPropagation();
+        toggleCollectionSelection(unit);
+        return;
+      }
+      if (state.multiSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
+        e.preventDefault();
+        toggleCollectionSelection(unit);
+        return;
+      }
+      toggleCollectionExpanded(unit.groupKey);
+    };
+    head.onkeydown = (e) => {
+      if (e.target !== head) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleCollectionExpanded(unit.groupKey);
+      }
+    };
+    head.oncontextmenu = (e) => {
+      e.preventDefault();
+      openCollectionContextMenu(e, unit);
+    };
+    wrap.appendChild(head);
+
+    if (expanded) wrap.appendChild(buildCollectionPanel(unit, opts));
+    return wrap;
+  }
+
+  function buildCollectionPanel(unit, opts = {}) {
+    const panel = document.createElement("div");
+    panel.className = "collection-panel";
+    const resumeLabel = collectionPlayLabel(unit);
+    const showPartSearch = unit.members.length >= COLLECTION_PART_SEARCH_MIN;
+    const filterText = (state.collectionPartFilter[unit.groupKey] || "").trim();
+    const filterLower = filterText.toLowerCase();
+    const visibleMembers = filterLower
+      ? unit.members.filter((t) => String(t.title || "").toLowerCase().includes(filterLower))
+      : unit.members;
+
+    const bar = document.createElement("div");
+    bar.className = "col-control-bar";
+    bar.innerHTML = `
+      <button class="col-ctrl primary" type="button" data-colact="resume" title="${escapeHtml(resumeLabel)}">
+        <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M6.4 4.3a1 1 0 0 1 1.5-.86l8.5 5.2a1 1 0 0 1 0 1.72l-8.5 5.2a1 1 0 0 1-1.5-.86V4.3Z"/></svg>
+        <span>${escapeHtml(resumeLabel)}</span>
+      </button>
+      <button class="col-ctrl" type="button" data-colact="order" title="切换合集正序 / 倒序">
+        <span>⇅ ${unit.reverse ? "倒序" : "正序"}</span>
+      </button>
+      <button class="col-ctrl" type="button" data-colact="locate" title="定位当前播放分 P">◎ 定位当前</button>
+      ${showPartSearch ? `
+        <label class="col-part-search">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="5.2" stroke="currentColor" stroke-width="1.6"/><path d="m13.2 13.2 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <input type="text" data-colpartfilter value="${escapeHtml(filterText)}" placeholder="搜分 P" aria-label="搜索本合集分 P" />
+        </label>
+      ` : ""}
+      <button class="tiny-icon-btn" type="button" data-colact="more" title="更多合集操作" aria-label="更多合集操作">
+        <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="10" r="1.4"/><circle cx="10" cy="10" r="1.4"/><circle cx="15" cy="10" r="1.4"/></svg>
+      </button>
+    `;
+    bar.onclick = (e) => {
+      const act = e.target.closest("[data-colact]");
+      if (!act) return;
+      e.stopPropagation();
+      const cmd = act.dataset.colact;
+      if (cmd === "resume") playCollection(unit);
+      else if (cmd === "order") toggleCollectionOrder(unit.groupKey);
+      else if (cmd === "locate") locateCurrentCollectionPart();
+      else if (cmd === "more") openCollectionContextMenu(e, unit);
+    };
+    const filterInput = bar.querySelector("[data-colpartfilter]");
+    if (filterInput) {
+      filterInput.onclick = (e) => e.stopPropagation();
+      filterInput.oninput = (e) => {
+        state.collectionPartFilter[unit.groupKey] = e.target.value;
+        renderStage();
+        const nextInput = document.querySelector(
+          `.collection-row[data-group-key="${window.CSS?.escape ? window.CSS.escape(unit.groupKey) : unit.groupKey}"] [data-colpartfilter]`,
+        );
+        if (nextInput) {
+          nextInput.focus();
+          nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+        }
+      };
+    }
+    panel.appendChild(bar);
+
+    if (unit.partial) {
+      const showAll = document.createElement("button");
+      showAll.type = "button";
+      showAll.className = "col-show-all";
+      showAll.textContent = `显示全部 ${unit.totalCount} 集`;
+      showAll.onclick = (e) => {
+        e.stopPropagation();
+        // 保留搜索上下文，仅让该合集恢复整集展示（再次点击可收回）。
+        state.collectionShowAll.add(unit.groupKey);
+        renderStage();
+      };
+      panel.appendChild(showAll);
+    }
+
+    if (!visibleMembers.length) {
+      const empty = document.createElement("div");
+      empty.className = "col-part-empty";
+      empty.textContent = "没有匹配的分 P";
+      panel.appendChild(empty);
+      return panel;
+    }
+
+    const list = document.createElement("div");
+    list.className = "col-part-list";
+    visibleMembers.forEach((track, idx) => {
+      list.appendChild(buildCollectionPartRow(unit, track, idx, visibleMembers.length));
+    });
+    panel.appendChild(list);
+    return panel;
+  }
+
+  function buildCollectionPartRow(unit, track, idx, total) {
+    const isCur = track.id === state.currentTrackId;
+    const selecting = state.multiSelectMode || state.selectedTrackIds.size > 0;
+    const isSelected = state.selectedTrackIds.has(track.id);
+    const progress = state.collectionProgress[unit.groupKey];
+    let pct = 0;
+    if (isCur && audio.duration > 0) {
+      pct = Math.min(100, Math.max(0, ((audio.currentTime || 0) / audio.duration) * 100));
+    } else if (progress && progress.lastTrackId === track.id && progress.lastDurationSec > 0) {
+      pct = Math.min(100, Math.max(0, (progress.lastPositionSec / progress.lastDurationSec) * 100));
+    }
+
+    const row = document.createElement("div");
+    row.className = `collection-part-row${isCur ? " playing" : ""}${isSelected ? " selected" : ""}${selecting ? " selectable" : ""}`;
+    row.dataset.tid = track.id;
+    row.dataset.idx = String(idx);
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
+    row.setAttribute("aria-label", `${formatCollectionPartLabel(track.page)} ${track.title}`);
+    row.innerHTML = `
+      <span class="col-part-idx">${formatCollectionPartLabel(track.page)}</span>
+      ${selecting ? `<span class="col-part-check ${isSelected ? "on" : ""}" aria-hidden="true"></span>` : ""}
+      <span class="col-part-title" title="${escapeHtml(track.title)}">${escapeHtml(track.title)}</span>
+      <span class="col-part-dur">${track.duration ? fmtTime(track.duration) : "--:--"}</span>
+      <button class="tiny-icon-btn col-part-more" type="button" data-partact="more" title="更多分 P 操作" aria-label="更多分 P 操作">
+        <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="10" r="1.4"/><circle cx="10" cy="10" r="1.4"/><circle cx="15" cy="10" r="1.4"/></svg>
+      </button>
+      ${pct > 0 ? `<span class="col-part-progress" style="width:${pct.toFixed(2)}%"></span>` : ""}
+    `;
+    row.onclick = (e) => {
+      const act = e.target.closest("[data-partact]");
+      if (act) {
+        e.stopPropagation();
+        openTrackContextMenu(e, track);
+        return;
+      }
+      if (state.multiSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
+        e.preventDefault();
+        toggleTrackSelectionByClick(track, idx, unit.members, e);
+        return;
+      }
+      playCollectionPart(unit, track);
+    };
+    row.onkeydown = (e) => {
+      if (e.target !== row) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        playCollectionPart(unit, track);
+      }
+    };
+    row.oncontextmenu = (e) => {
+      e.preventDefault();
+      openTrackContextMenu(e, track);
+    };
+    return row;
+  }
+
+  function toggleCollectionSelection(unit) {
+    if (!unit) return;
+    const ids = unit.members.map((t) => t.id);
+    const current = computeCollectionSelectionState(state.selectedTrackIds, ids);
+    state.multiSelectMode = true;
+    if (current === "all") ids.forEach((id) => state.selectedTrackIds.delete(id));
+    else ids.forEach((id) => state.selectedTrackIds.add(id));
+    updateSelectionUI();
+    renderStage();
+  }
+
+  function renderFeaturedShelf(units) {
+    const shelfEl = $("featuredShelf");
+    const grid = $("featuredGrid");
+    if (!shelfEl || !grid) return;
+    const entries = buildFeaturedShelfEntries(units, 4);
+    if (!entries.length) {
+      shelfEl.style.display = "none";
+      return;
+    }
+    shelfEl.style.display = "block";
+    grid.style.display = state.featuredCollapsed ? "none" : "grid";
+    grid.innerHTML = "";
+    entries.forEach((unit) => {
+      const isCollection = unit.type === "collection";
+      const track = isCollection ? null : unit.track;
+      const title = isCollection ? unit.title : track.title;
+      const coverProxy = isCollection ? unit.coverProxy : track.coverProxy;
+      const isCur = isCollection
+        ? unit.members.some((t) => t.id === state.currentTrackId)
+        : track.id === state.currentTrackId;
+      const card = document.createElement("div");
+      card.className = `art-card${isCur ? " playing" : ""}${isCollection ? " is-collection" : ""}`;
+      card.dataset.tid = isCollection ? unit.groupKey : track.id;
+      card.tabIndex = 0;
+      card.setAttribute("role", "button");
+      card.setAttribute("aria-label", isCollection ? `播放合集 ${title}` : `播放 ${title}`);
+      const subLeft = isCollection ? (unit.artist || "未知 UP 主") : track.artist;
+      const subRight = isCollection
+        ? `${unit.totalCount} 集 · ${formatCollectionDuration(unit.aggregate.duration)}`
+        : (track.duration ? fmtTime(track.duration) : "");
+      card.innerHTML = `
+        <div class="art-card-img-wrap cover-box${coverProxy ? "" : " is-fallback"}">
+          ${coverProxy ? `<img src="${mediaUrl(coverProxy)}" loading="lazy" alt="" />` : ""}
+          <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
+          ${isCollection ? `<span class="art-card-badge">${unit.totalCount} 集</span>` : ""}
+          <div class="art-card-play" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="currentColor"><path d="M6.4 4.3a1 1 0 0 1 1.5-.86l8.5 5.2a1 1 0 0 1 0 1.72l-8.5 5.2a1 1 0 0 1-1.5-.86V4.3Z"/></svg>
+          </div>
+        </div>
+        <div class="art-card-meta">
+          <div class="art-card-title">${escapeHtml(title)}</div>
+          <div class="art-card-sub">
+            <span>${escapeHtml(subLeft)}</span>
+            <span>${escapeHtml(subRight)}</span>
+          </div>
+        </div>
+      `;
+      card.onclick = () => {
+        if (isCollection) {
+          playCollection(unit);
+          return;
+        }
+        const visible = getVisibleTracks();
+        const idx = visible.findIndex((t) => t.id === track.id);
+        playTrackFromList(visible, idx >= 0 ? idx : 0);
+      };
+      card.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          card.click();
+        }
+      };
+      card.oncontextmenu = (e) => {
+        e.preventDefault();
+        if (isCollection) openCollectionContextMenu(e, unit);
+        else openTrackContextMenu(e, track);
+      };
+      grid.appendChild(card);
+    });
+  }
+
+  /** 全库合集数量（用于「全部 / 仅合集」筛选入口的显隐）。 */
+  function countLibraryCollections(allTracks, progress = {}) {
+    const list = (Array.isArray(allTracks) ? allTracks : []).filter(Boolean);
+    const counts = new Map();
+    list.forEach((track) => {
+      const key = collectionGroupKey(track);
+      if (!key) return;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    let total = 0;
+    counts.forEach((count) => {
+      if (count >= COLLECTION_MIN_GROUP_SIZE) total += 1;
+    });
+    return total;
+  }
+
+  /** 头部减负：空库才显示 `stage-top-actions`；有合集时露出「全部 / 仅合集」轻量筛选。 */
+  function syncLibraryViewToolbar(collectionCount) {
+    const topActions = document.querySelector(".stage-top-actions");
+    if (topActions) {
+      const isLibraryView = !state.view.startsWith("pl_") &&
+        state.view !== "recommend" && state.view !== "bili_search";
+      const showTopActions = isLibraryView && state.tracks.length === 0;
+      topActions.style.display = showTopActions ? "flex" : "none";
+    }
+    const filterWrap = $("libraryViewFilter");
+    if (filterWrap) {
+      const hasCollections = collectionCount > 0;
+      filterWrap.style.display = hasCollections ? "inline-flex" : "none";
+      filterWrap.querySelectorAll("[data-collectionfilter]").forEach((btn) => {
+        const onlyCollections = btn.dataset.collectionfilter === "collections";
+        btn.classList.toggle("active", onlyCollections === !!state.collectionOnly);
+        btn.setAttribute("aria-pressed", String(onlyCollections === !!state.collectionOnly));
+      });
+    }
+  }
+
+  // ===================== Batch C4: Collection Context Menu =====================
+
+  async function renameCollection(unit) {
+    if (!unit) return;
+    const next = window.prompt(`重命名合集（将批量写入 ${unit.members.length} 个分 P 的专辑名）`, unit.title || "");
+    if (next == null) return;
+    const name = String(next).trim();
+    if (!name) return showToast("合集名称不能为空");
+    if (name === unit.title) return;
+    try {
+      await Promise.all(unit.members.map((track) => api(`/api/tracks/${track.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ album: name }),
+      })));
+      await loadLibrary();
+      showToast(`已重命名合集：${name}`);
+    } catch (err) {
+      showToast(`重命名合集失败：${err.message}`);
+    }
+  }
+
+  async function deleteCollection(unit) {
+    if (!unit) return;
+    const ok = await confirmAction({
+      title: "删除整个合集",
+      message: `确定从曲库永久删除合集「${unit.title}」的全部 ${unit.members.length} 个分 P 吗？此操作会同步影响相关歌单，且不可撤销。`,
+      confirmText: "确认删除整集",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await Promise.all(unit.members.map((track) => api(`/api/tracks/${track.id}`, { method: "DELETE" })));
+      unit.members.forEach((track) => removeTrackFromQueue(track.id));
+      delete state.collectionProgress[unit.groupKey];
+      persistCollectionProgress();
+      state.expandedCollections.delete(unit.groupKey);
+      await loadLibrary();
+      showToast(`已从曲库删除合集「${unit.title}」`);
+    } catch (err) {
+      showToast(`删除合集失败：${err.message}`);
+    }
+  }
+
+  function addCollectionToQueue(unit) {
+    if (!unit) return;
+    const count = appendTracksToQueueBatch(unit.members, {
+      source: { type: "collection", id: unit.groupKey, label: `合集：${unit.title}` },
+    });
+    showToast(count > 0 ? `已把合集「${unit.title}」${count} 集加入队列` : "未加入新曲目");
+  }
+
+  function openCollectionContextMenu(e, unit) {
+    if (!unit) return;
+    const menu = $("ctxMenu");
+    const plItems = state.playlists
+      .map((p) => `<button class="ctx-item" type="button" data-colpl="${p.id}">整集加入歌单：${escapeHtml(p.name)}</button>`)
+      .join("");
+    const bvid = unit.bvid || "";
+    menu.innerHTML = `
+      <div class="ctx-label">${escapeHtml(unit.title)} · 共 ${unit.totalCount} 集</div>
+      <button class="ctx-item" type="button" data-ccmd="resume">继续播放 ${unit.resume?.hasProgress && !unit.resume.finished ? `P${unit.resume.lastPage}` : "（从 P1）"}</button>
+      <button class="ctx-item" type="button" data-ccmd="fromFirst">从 P1 播放</button>
+      <div class="ctx-sep"></div>
+      <button class="ctx-item" type="button" data-ccmd="queue">整集加入队列</button>
+      ${plItems ? `<div class="ctx-sep"></div>${plItems}` : ""}
+      <div class="ctx-sep"></div>
+      ${bvid ? `<button class="ctx-item" type="button" data-ccmd="refill">检查并补齐分 P…</button>` : ""}
+      <button class="ctx-item" type="button" data-ccmd="rename">重命名合集…</button>
+      <div class="ctx-sep"></div>
+      <button class="ctx-item danger" type="button" data-ccmd="delete">从曲库删除整个合集</button>
+    `;
+    const anchorX = e.clientX;
+    const anchorY = e.clientY;
+    positionContextMenu(menu, anchorX, anchorY);
+    menu.onclick = async (ev) => {
+      const btn = ev.target.closest("button[data-ccmd], button[data-colpl]");
+      if (!btn) return;
+      menu.style.display = "none";
+      if (btn.dataset.colpl) {
+        await addTrackIdsToPlaylist(btn.dataset.colpl, unit.members.map((t) => t.id));
+        return;
+      }
+      const cmd = btn.dataset.ccmd;
+      if (cmd === "resume") playCollection(unit);
+      else if (cmd === "fromFirst") playCollection(unit, { fromFirst: true });
+      else if (cmd === "queue") addCollectionToQueue(unit);
+      else if (cmd === "refill") openImportModal(bvid, { libraryBvid: bvid });
+      else if (cmd === "rename") await renameCollection(unit);
+      else if (cmd === "delete") await deleteCollection(unit);
+    };
+  }
+
   function renderStage() {
     const isRec = state.view === "recommend";
     const isRemoteSearch = state.view === "bili_search";
@@ -1731,6 +3063,12 @@
     }
 
     const list = getVisibleTracks();
+    const units = getLibraryUnits();
+    // 「全部 / 仅合集」筛选入口只看全库是否存在合集，不受当前视图与筛选影响。
+    const libraryCollectionCount = isCollectionLibraryView(state.view)
+      ? countLibraryCollections(state.tracks, state.collectionProgress)
+      : 0;
+    const collectionCount = units.filter((u) => u.type === "collection").length;
     const isPlaylist = state.view.startsWith("pl_");
     const pl = isPlaylist ? state.playlists.find((p) => p.id === state.view) : null;
 
@@ -1743,7 +3081,11 @@
     $("heroKicker").textContent = kicker;
     $("heroTitle").textContent = title;
     const totalMins = Math.round(list.reduce((a, t) => a + (t.duration || 0), 0) / 60);
-    $("heroSub").textContent = `${list.length} 首曲目${totalMins ? ` · ${totalMins} 分钟` : ""} · 离线缓存 ${fmtBytes(state.cache.cachedBytes)}`;
+    const collectionMeta = collectionCount > 0 ? ` · ${collectionCount} 个合集` : "";
+    $("heroSub").textContent = `${list.length} 首曲目${collectionMeta}${totalMins ? ` · ${totalMins} 分钟` : ""} · 离线缓存 ${fmtBytes(state.cache.cachedBytes)}`;
+    // 仅在合集筛选下且已无合集时，自动退回「全部」，避免出现空列表死角。
+    if (state.collectionOnly && libraryCollectionCount === 0) state.collectionOnly = false;
+    syncLibraryViewToolbar(libraryCollectionCount);
     const plModeWrap = $("heroPlaylistModeWrap");
     const plModeSel = $("heroPlaylistDefaultMode");
     if (plModeWrap && plModeSel) {
@@ -1775,11 +3117,35 @@
       emptyEl.style.display = "flex";
       shelfEl.style.display = "none";
       tracksSec.style.display = "none";
+      // 空库时恢复顶部导入引导（有曲目后自动隐藏释放空间）。
+      syncLibraryViewToolbar(libraryCollectionCount);
       return;
     }
 
     emptyEl.style.display = "none";
     tracksSec.style.display = "block";
+
+    // 「仅合集」筛选下没有匹配合集时的轻量空态。
+    if (state.collectionOnly && units.length === 0 && !state.search.trim()) {
+      shelfEl.style.display = "none";
+      $("tracksSectionLabel").style.display = "none";
+      $("trackList").innerHTML = `
+        <div class="search-empty-box">
+          <div>当前视图中没有合集</div>
+          <div class="search-empty-actions">
+            <button class="pill-action glass pill-sm" id="showAllTracksBtn">查看全部曲目</button>
+          </div>
+        </div>
+      `;
+      const showAllBtn = $("showAllTracksBtn");
+      if (showAllBtn) {
+        showAllBtn.onclick = () => {
+          state.collectionOnly = false;
+          renderStage();
+        };
+      }
+      return;
+    }
 
     // Empty local filter result feedback
     if (list.length === 0 && state.search.trim()) {
@@ -1812,53 +3178,16 @@
     }
 
     // Show 16:9 Featured Art Cards Shelf only in "all" library view, with remembered collapse.
-    const featured = list.slice(0, 4);
-    const showFeatured = state.view === "all" && featured.length > 0 && !state.search.trim();
+    // Batch C4: 按分组后的展示单元取前 4 项，合集整体只占 1 个位置，消除同封面霸屏。
+    const showFeatured = state.view === "all" && units.length > 0 && !state.search.trim();
     const featuredToggle = $("featuredToggleBtn");
     if (featuredToggle) {
       featuredToggle.textContent = state.featuredCollapsed ? "展开" : "收起";
       featuredToggle.setAttribute("aria-expanded", String(!state.featuredCollapsed));
     }
     if (showFeatured) {
-      shelfEl.style.display = "block";
-      $("featuredGrid").style.display = state.featuredCollapsed ? "none" : "grid";
       $("tracksSectionLabel").style.display = "block";
-      const grid = $("featuredGrid");
-      grid.innerHTML = "";
-      featured.forEach((t, idx) => {
-        const isCur = t.id === state.currentTrackId;
-        const card = document.createElement("div");
-        card.className = `art-card${isCur ? " playing" : ""}`;
-        card.dataset.tid = t.id;
-        card.tabIndex = 0;
-        card.setAttribute("role", "button");
-        card.setAttribute("aria-label", `播放 ${t.title}`);
-        card.innerHTML = `
-          <div class="art-card-img-wrap cover-box${t.coverProxy ? "" : " is-fallback"}">
-            ${t.coverProxy ? `<img src="${mediaUrl(t.coverProxy)}" loading="lazy" alt="" />` : ""}
-            <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
-            <div class="art-card-play" aria-hidden="true">
-              <svg viewBox="0 0 20 20" fill="currentColor"><path d="M6.4 4.3a1 1 0 0 1 1.5-.86l8.5 5.2a1 1 0 0 1 0 1.72l-8.5 5.2a1 1 0 0 1-1.5-.86V4.3Z"/></svg>
-            </div>
-          </div>
-          <div class="art-card-meta">
-            <div class="art-card-title">${escapeHtml(t.title)}</div>
-            <div class="art-card-sub">
-              <span>${escapeHtml(t.artist)}</span>
-              <span>${t.duration ? fmtTime(t.duration) : ""}</span>
-            </div>
-          </div>
-        `;
-        card.onclick = () => playTrackFromList(list, idx);
-        card.onkeydown = (e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            playTrackFromList(list, idx);
-          }
-        };
-        card.oncontextmenu = (e) => { e.preventDefault(); openTrackContextMenu(e, t); };
-        grid.appendChild(card);
-      });
+      renderFeaturedShelf(units);
     } else {
       shelfEl.style.display = "none";
       $("tracksSectionLabel").style.display = "none";
@@ -1870,7 +3199,20 @@
     listEl.removeAttribute("aria-busy");
     listEl.innerHTML = "";
     const frag = document.createDocumentFragment();
-    list.forEach((t, idx) => {
+    // 合集视图下按「展示单元」渲染：合集折叠为一行，单曲仍是平铺行。
+    // 点击单曲行时以「按展示顺序展开后的曲目序列」为播放队列，保证索引一致。
+    const playbackList = units.reduce((acc, unit) => {
+      if (unit.type === "collection") unit.members.forEach((t) => acc.push(t));
+      else if (unit.track) acc.push(unit.track);
+      return acc;
+    }, []);
+    const renderUnit = (unit) => {
+      if (unit.type === "collection") {
+        frag.appendChild(buildCollectionRow(unit));
+        return;
+      }
+      const t = unit.track;
+      const idx = playbackList.findIndex((x) => x && x.id === t.id);
       const isCur = t.id === state.currentTrackId;
       const selecting = state.multiSelectMode || state.selectedTrackIds.size > 0;
       const isSelected = state.selectedTrackIds.has(t.id);
@@ -1879,7 +3221,7 @@
       const row = document.createElement("div");
       row.className = `track-row${isCur ? " playing" : ""}${selecting ? " selectable" : ""}${isSelected ? " selected" : ""}`;
       row.dataset.tid = t.id;
-      row.dataset.idx = String(idx);
+      row.dataset.idx = String(idx >= 0 ? idx : 0);
       row.tabIndex = 0;
       row.draggable = true;
       row.setAttribute("role", "button");
@@ -1901,7 +3243,7 @@
                 <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M13.8 3.6a1.8 1.8 0 0 1 2.6 2.6L7.2 15.4l-3.4.8.8-3.4 9.2-9.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
               </button>
             </div>
-            <div class="tr-artist">${escapeHtml(t.artist)}${t.bvid ? ` · ${t.bvid}${t.page > 1 ? ` P${t.page}` : ""}` : ""}</div>
+            <div class="tr-artist">${escapeHtml(t.artist)}${t.bvid ? ` · ${t.bvid}${t.page > 1 ? ` P${t.page}` : ""}` : ""}${unit.albumHint ? ` · 合集：${escapeHtml(unit.albumHint)}` : ""}</div>
           </div>
         </div>
         <div class="tr-badges">
@@ -1939,10 +3281,10 @@
         }
         if (state.multiSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
           e.preventDefault();
-          toggleTrackSelectionByClick(t, idx, list, e);
+          toggleTrackSelectionByClick(t, idx, playbackList, e);
           return;
         }
-        playTrackFromList(list, idx);
+        playTrackFromList(playbackList, idx);
       };
       row.onkeydown = (e) => {
         if (e.target !== row) return;
@@ -1970,9 +3312,9 @@
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           if (state.multiSelectMode || e.ctrlKey || e.metaKey || e.shiftKey) {
-            toggleTrackSelectionByClick(t, idx, list, e);
+            toggleTrackSelectionByClick(t, idx, playbackList, e);
           } else {
-            playTrackFromList(list, idx);
+            playTrackFromList(playbackList, idx);
           }
         }
       };
@@ -1985,7 +3327,8 @@
         row.ondrop = (e) => handleTrackRowDrop(e, row, t);
       }
       frag.appendChild(row);
-    });
+    };
+    units.forEach(renderUnit);
     listEl.appendChild(frag);
   }
 
@@ -2421,8 +3764,7 @@
         }
         withBusy(addBtn, "", async () => {
           try {
-            await ensureLibraryTrackForItem(item);
-            showToast(`已加入曲库：${item.title}`);
+            await addItemToLibraryWithMultiPartProbe(item);
             renderAll();
           } catch (err) {
             showToast(`加入曲库失败：${err.message}`);
@@ -2612,12 +3954,15 @@
         } else if (cmd === "append") {
           appendTrackToQueue(resolveDiscoverTrack(item));
         } else if (cmd === "addLibrary") {
-          await ensureLibraryTrackForItem(item);
-          showToast(`已加入曲库：${item.title}`);
+          await addItemToLibraryWithMultiPartProbe(item);
           renderAll();
         } else if (cmd === "favorite") {
-          await ensureLibraryTrackForItem(item, { favorite: true });
-          showToast(`已收藏：${item.title}`);
+          const added = await addItemToLibraryWithMultiPartProbe(item);
+          if (added && !added.favorite) {
+            await markTrackFavorite(added.id, true, false);
+            added.favorite = true;
+            showToast(`已收藏：${item.title}`);
+          }
           renderAll();
         } else if (cmd === "addToPlaylist") {
           openPlaylistPickerAt(anchorX, anchorY, async (pl) => {
@@ -2831,6 +4176,44 @@
     return imported[0] || findLibraryTrackForItem(item) || null;
   }
 
+  /**
+   * Batch C4 / D5：发现 / 搜索 / 收藏夹点 `+` 前先探测多 P。
+   * 单 P 静默秒入库；多 P 打开导入弹窗让用户确认整集或勾选分 P。
+   */
+  async function addItemToLibraryWithMultiPartProbe(item, opts = {}) {
+    if (!item) return null;
+    const bvid = String(item.bvid || "").trim();
+    if (!bvid) return ensureLibraryTrackForItem(item, opts);
+
+    let resolved = null;
+    try {
+      resolved = await api("/api/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: bvid }),
+      });
+    } catch (_) {
+      // 探测失败不阻断主流程：回退到原有的单条导入。
+      return ensureLibraryTrackForItem(item, opts);
+    }
+
+    if (resolved && resolved.isMultiPart === true) {
+      const existingParts = getLibraryPartsIndex(bvid);
+      const allInLibrary = (resolved.items || []).every((part) =>
+        existingParts.has(Number(part.cid) || 0) || existingParts.has(`page:${Number(part.page)}`));
+      if (allInLibrary && existingParts.size) {
+        showToast(`该合集已在曲库：${resolved.title || item.title}`);
+        renderAll();
+        return findLibraryTrackForItem(item);
+      }
+      openImportModal(bvid, { libraryBvid: bvid, fromDiscover: true });
+      showToast(`检测到多 P 合集 · 共 ${resolved.items.length} 集，请确认导入范围`);
+      return null;
+    }
+
+    return ensureLibraryTrackForItem(item, opts);
+  }
+
   async function addCurrentPreviewToLibrary() {
     const track = getCurrentTrack();
     if (!track || !track.isPreview) return;
@@ -3036,6 +4419,8 @@
     const playlist = opts.playlist || (source.type === "playlist"
       ? state.playlists.find((p) => p.id === source.id) || null
       : null);
+    // 从普通曲库 / 歌单发起播放时，恢复被合集续播临时覆盖的全局播放模式。
+    if (source.type !== "collection") releaseCollectionPlayModeGuard();
 
     if (opts.forceMode) {
       applyPlayModeChange(opts.forceMode, {
@@ -3238,7 +4623,12 @@
 
     state.currentIndex = idx;
     const track = state.queue[idx];
+    // 切歌前先把上一首的合集断点立即落盘（含集尾自动推进判定）。
+    if (state.currentTrackId && state.currentTrackId !== track.id) {
+      recordCollectionProgress(true);
+    }
     state.currentTrackId = track.id;
+    state.lastCollectionProgressSaveAt = 0;
     if (track.isPreview && state.mvMode) {
       state.mvMode = false;
       stopMvVideoStream();
@@ -3466,6 +4856,8 @@
   audio.addEventListener("pause", () => {
     state.isPlaying = false;
     if (!mvVideo.paused) mvVideo.pause();
+    // 暂停立即落盘合集断点（不受 5s 节流限制）。
+    recordCollectionProgress(true);
     updateMediaSessionState("paused");
     syncPlaybackStateUI();
   });
@@ -3511,6 +4903,8 @@
     if (track && range.start > 0 && audio.currentTime < range.start - 0.15) {
       audio.currentTime = range.start;
     }
+    // 合集续播：元数据就绪后定位到上次听到的秒数。
+    consumePendingCollectionSeek(track);
     updateTrimProgressMarkers();
     renderProgressBarAt(audio.currentTime || range.start);
     updateMediaSessionPosition();
@@ -3554,6 +4948,8 @@
     if (!isDraggingProgress) {
       renderProgressBarAt(audio.currentTime);
     }
+    // 合集断点：每 5s 节流记录一次。
+    recordCollectionProgress(false);
     syncLyricsProgress(audio.currentTime);
     updateMediaSessionPosition();
     if (state.mvMode && state.sheetOpen && mvVideo.readyState >= 2 && !audio.paused) {
@@ -3573,6 +4969,8 @@
       clearSleepTimer("已播完本首，定时关闭");
       return;
     }
+    // 合集断点：自然播完时推进到下一 P 的 0:00（最后一 P 标记已播完）。
+    advanceCollectionProgressForCurrent();
     if (trimAdvancingToken !== playToken) {
       trimAdvancingToken = playToken;
       playNext(false);
@@ -4436,12 +5834,14 @@
   $("trimResetBtn").onclick = () => saveTrackTrim(0, 0);
 
   // Import Flow (L-02 unified img_proxy + W-08 withBusy)
-  function openImportModal(prefill = "") {
+  function openImportModal(prefill = "", opts = {}) {
     openModal("importModal");
     $("resolvePreview").style.display = "none";
     $("resolveStatus").style.display = "none";
     $("modalUrlInput").value = prefill;
     state.resolvedBatch = null;
+    // 「检查并补齐分 P」：记录已在库的 bvid，解析后自动标注已入库分 P 并只勾选新增。
+    state.importPendingOptions = opts && typeof opts === "object" ? { ...opts } : null;
     const sel = $("rpTargetPlaylist");
     sel.innerHTML = `<option value="">仅加入全部音乐</option>`;
     state.playlists.forEach((p) => {
@@ -4452,6 +5852,19 @@
     });
     setTimeout(() => $("modalUrlInput").focus(), 40);
     if (prefill) resolveInputUrl(prefill);
+  }
+
+  /** 已入库的同 bvid 分 P 索引（用于导入弹窗标注与增量追更）。 */
+  function getLibraryPartsIndex(bvid) {
+    const index = new Map();
+    if (!bvid) return index;
+    state.tracks.forEach((t) => {
+      if (t && t.bvid === bvid && !t.isPreview) {
+        index.set(Number(t.cid) || 0, t);
+        if (Number(t.page) > 0) index.set(`page:${Number(t.page)}`, t);
+      }
+    });
+    return index;
   }
 
   async function resolveInputUrl(raw) {
@@ -4488,16 +5901,48 @@
         $("rpPartsHead").style.display = res.isMultiPart ? "flex" : "none";
         $("rpPartsCount").textContent = res.items.length;
         $("rpSelectAll").checked = true;
-        $("rpCreatePlaylist").checked = res.isMultiPart;
+        // DEC-3：多 P 导入默认不再自动建同名歌单（用户确有需要可手动勾选）。
+        $("rpCreatePlaylist").checked = false;
+
+        // 多 P：可编辑合集名称（写入 album），并提示将作为 1 个可展开合集入库。
+        const albumRow = $("rpAlbumRow");
+        const albumInput = $("rpAlbumInput");
+        const multiHint = $("rpMultiHint");
+        const resolvedBvid = res.items[0]?.bvid || "";
+        const existingParts = getLibraryPartsIndex(resolvedBvid);
+        const isRefill = !!state.importPendingOptions?.libraryBvid;
+        if (albumRow && albumInput) {
+          albumRow.style.display = res.isMultiPart ? "flex" : "none";
+          albumInput.value = res.isMultiPart ? (res.title || "") : "";
+        }
+        if (multiHint) {
+          if (!res.isMultiPart) {
+            multiHint.style.display = "none";
+            multiHint.textContent = "";
+          } else {
+            multiHint.style.display = "block";
+            multiHint.innerHTML = isRefill
+              ? `检测到多 P 合集 · 共 ${res.items.length} 集 · 已在库 ${existingParts.size ? new Set([...existingParts.values()].map((t) => t.id)).size : 0} 集，默认只勾选新增未入库的分 P。`
+              : `检测到多 P 合集 · 共 ${res.items.length} 集，将作为 1 个可展开合集加入曲库。`;
+          }
+        }
+
         const listEl = $("rpPartsList");
         listEl.innerHTML = "";
         res.items.forEach((item, i) => {
-          const checked = !res.requestedPage || item.page === res.requestedPage || !res.isMultiPart;
+          const alreadyInLibrary = res.isMultiPart && (
+            existingParts.has(Number(item.cid) || 0) || existingParts.has(`page:${Number(item.page)}`)
+          );
+          let checked;
+          if (!res.isMultiPart) checked = true;
+          else if (isRefill) checked = !alreadyInLibrary;
+          else checked = !res.requestedPage || item.page === res.requestedPage;
           const row = document.createElement("label");
-          row.className = "rp-part-item";
+          row.className = `rp-part-item${alreadyInLibrary ? " is-in-library" : ""}`;
           row.innerHTML = `
-            <input type="checkbox" class="rp-part-cb" data-idx="${i}" ${checked ? "checked" : ""} />
+            <input type="checkbox" class="rp-part-cb" data-idx="${i}" ${checked ? "checked" : ""} ${alreadyInLibrary && isRefill ? "disabled" : ""} />
             <span class="p-title">${res.isMultiPart ? `P${item.page} · ` : ""}${escapeHtml(item.title)}</span>
+            ${alreadyInLibrary ? `<span class="p-tag">已入库</span>` : ""}
             <span class="p-dur">${fmtTime(item.duration)}</span>
           `;
           listEl.appendChild(row);
@@ -4516,7 +5961,16 @@
     if (!cbs.length) return showToast("请至少勾选 1 首曲目");
     await withBusy($("rpConfirmImportBtn"), "导入中…", async () => {
       try {
-        const selected = cbs.map((cb) => state.resolvedBatch.items[Number(cb.dataset.idx)]);
+        const albumInput = $("rpAlbumInput");
+        const albumName = state.resolvedBatch.isMultiPart && albumInput
+          ? String(albumInput.value || "").trim()
+          : "";
+        const selected = cbs.map((cb) => {
+          const item = state.resolvedBatch.items[Number(cb.dataset.idx)];
+          if (!item) return item;
+          // 多 P 合集名写入 album，分组引擎据此推导合集标题。
+          return albumName ? { ...item, album: albumName } : item;
+        });
         const createPl = state.resolvedBatch.isMultiPart && $("rpCreatePlaylist").checked;
         const targetPl = $("rpTargetPlaylist").value || null;
         const data = await api("/api/tracks/import", {
@@ -4529,11 +5983,15 @@
           }),
         });
         closeModal("importModal");
+        state.importPendingOptions = null;
         await loadLibrary();
-        showToast(`已导入 ${data.added.length} 首曲目`);
+        const isMulti = !!state.resolvedBatch?.isMultiPart;
+        showToast(isMulti
+          ? `已作为 1 个合集导入 ${data.added.length} 集`
+          : `已导入 ${data.added.length} 首曲目`);
         if (data.added.length) {
           if (data.playlist) switchView(data.playlist.id);
-          const list = getVisibleTracks();
+          const list = getVisibleTracksForPlayback();
           const idx = list.findIndex((t) => t.id === data.added[0].id);
           playTrackFromList(list, idx >= 0 ? idx : 0);
         }
@@ -5545,6 +7003,8 @@
 
   $("quickInput").addEventListener("input", (e) => {
     state.search = e.target.value;
+    // 搜索词变化时重置「显示全部」覆盖，避免上一次搜索的展开状态残留。
+    state.collectionShowAll.clear();
     syncQuickInputClearUI();
     if (state.selectedTrackIds.size > 0) clearSelectionState();
     debouncedLocalSearchRender();
@@ -5574,7 +7034,8 @@
   };
   $("batchCancelBtn").onclick = () => clearSelectionState();
   $("batchSelectAllBtn").onclick = () => {
-    const visible = getVisibleTracks();
+    // 合集视图下「全选」覆盖合集内全部分 P。
+    const visible = getVisibleTracksForPlayback();
     if (!visible.length) return;
     const allSelected = visible.every((t) => state.selectedTrackIds.has(t.id));
     state.selectedTrackIds = allSelected ? new Set() : new Set(visible.map((t) => t.id));
@@ -5699,9 +7160,12 @@
     $("muteBtn").classList.toggle("active", audio.muted);
   };
 
-  $("heroPlayAllBtn").onclick = () => { const l = getVisibleTracks(); if (l.length) playTrackFromList(l, 0); };
+  $("heroPlayAllBtn").onclick = () => {
+    const l = getVisibleTracksForPlayback();
+    if (l.length) playTrackFromList(l, 0);
+  };
   $("heroShuffleBtn").onclick = () => {
-    const l = getVisibleTracks();
+    const l = getVisibleTracksForPlayback();
     if (!l.length) return;
     playTrackFromList(l, Math.floor(Math.random() * l.length), { forceMode: "shuffle" });
   };
@@ -6445,6 +7909,54 @@
       showToast(msg);
     }).catch(() => {});
   }
+
+  // ===================== Batch C4: Collection Progress Lifecycle =====================
+
+  // 页面卸载 / 隐藏前立即落盘合集断点（不受 5s 节流限制）。
+  window.addEventListener("pagehide", () => recordCollectionProgress(true));
+  window.addEventListener("beforeunload", () => recordCollectionProgress(true));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) recordCollectionProgress(true);
+  });
+
+  // 头部「整理」菜单与「全部 / 仅合集」视图筛选绑定。
+  (() => {
+    const tidyBtn = $("libraryTidyBtn");
+    const tidyMenu = $("libraryTidyMenu");
+    const cleanBtn = $("heroCleanNamesBtn");
+    if (tidyBtn && tidyMenu) {
+      tidyBtn.onclick = (e) => {
+        e.stopPropagation();
+        const open = tidyMenu.style.display !== "flex";
+        tidyMenu.style.display = open ? "flex" : "none";
+        tidyBtn.setAttribute("aria-expanded", String(open));
+      };
+      tidyMenu.onclick = (e) => {
+        const item = e.target.closest("[data-tidycmm]");
+        if (!item) return;
+        tidyMenu.style.display = "none";
+        tidyBtn.setAttribute("aria-expanded", "false");
+        const cmd = item.dataset.tidycmm;
+        if (cmd === "cleanNames") cleanBtn?.click();
+        else if (cmd === "multiSelect") $("multiSelectBtn")?.click();
+      };
+      document.addEventListener("click", (e) => {
+        if (e.target.closest("#libraryTidyMenu") || e.target.closest("#libraryTidyBtn")) return;
+        tidyMenu.style.display = "none";
+        tidyBtn.setAttribute("aria-expanded", "false");
+      });
+    }
+    document.querySelectorAll("[data-collectionfilter]").forEach((btn) => {
+      btn.onclick = () => {
+        state.collectionOnly = btn.dataset.collectionfilter === "collections";
+        renderStage();
+      };
+    });
+  })();
+
+  // 初始化本地持久化偏好（合集断点与正倒序）。
+  loadCollectionProgress();
+  loadCollectionOrderPrefs();
 
   bootstrapApp();
 })();

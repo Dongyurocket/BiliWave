@@ -141,6 +141,7 @@ enum class QueueSourceType(val wireValue: String) {
     LIBRARY_FAVORITES("library_favorites"),
     LIBRARY_CACHED("library_cached"),
     LIBRARY_SEARCH("library_search"),
+    COLLECTION("collection"),
     PLAYLIST("playlist"),
     IMPORT("import"),
     DISCOVER_PREVIEW("discover_preview");
@@ -195,6 +196,12 @@ data class QueueSource(
             type = QueueSourceType.PLAYLIST,
             id = playlistId,
             label = "歌单：$playlistName",
+        )
+
+        fun collection(collectionKey: String, collectionTitle: String) = QueueSource(
+            type = QueueSourceType.COLLECTION,
+            id = collectionKey,
+            label = "合集：$collectionTitle",
         )
 
         fun imported(label: String = "导入曲目") = QueueSource(

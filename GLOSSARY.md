@@ -22,6 +22,10 @@ _所属模块_：`server.py`、`tests/contract/`
 曲库中一条可播放的音乐条目，记录来源（B 站或本地）、标题、歌手、封面、时长、来源链接与标识、收藏与裁剪点等元数据。
 _所属模块_：`biliwave-core`（曲库领域）、`server.py`
 
+**Collection（合集）**：
+曲库内对同源多集内容（同一 `bvid` 下 ≥ 2 条多 P 分集、同一视频的拆章切片 `isChapter == true`，或带显式 `collectionId` 的系列条目）的自动视图聚合单元，零新增 `library.json` 顶层字段。在曲库中默认折叠为单张可展开合集卡，内部锁定按集正序排列（支持正/倒序切换与客户端本地断点续播），区别于用户跨曲目手工策划的「歌单（Playlist）」。
+_所属模块_：`biliwave-core`（曲库领域）、`biliwave-ffi`、`android/`、`web/`
+
 **Playlist（歌单）**：
 持久化保存在 `library.json` 中的主题曲目引用集合，由 `id`、`name`、`trackIds`、`createdAt` 与可选的歌单级默认播放模式 `defaultPlayMode` 组成，不拥有曲目本身（移出曲目或删除歌单绝不删除曲库原曲目）。Windows 桌面端与 Android 端统一使用「**曲库 / 歌单 / 播放队列**」三层术语，全面停用易与播放队列混淆的「播放列表」。
 _所属模块_：`biliwave-core`（曲库领域）、`biliwave-server`、`biliwave-ffi`、`web/`、`android/`

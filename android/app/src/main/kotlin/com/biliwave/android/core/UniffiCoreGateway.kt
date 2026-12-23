@@ -120,16 +120,7 @@ class UniffiCoreGateway(
 
     override suspend fun patchTrack(trackId: String, patch: TrackPatch): TrackItem = withNativeOrFallback(
         native = { core ->
-            val patchObj = buildJsonObject {
-                patch.title?.let { put("title", it) }
-                patch.artist?.let { put("artist", it) }
-                patch.favorite?.let { put("favorite", it) }
-                patch.trimStart?.let { put("trimStart", it) }
-                patch.trimEnd?.let { put("trimEnd", it) }
-                patch.lyricOffset?.let { put("lyricOffset", it) }
-                if (patch.incrementPlayCount) put("incrementPlayCount", true)
-            }
-            val updatedJson = core.patchTrackJson(trackId, json.encodeToString(JsonObject.serializer(), patchObj))
+            val updatedJson = core.patchTrackJson(trackId, buildPatchTrackPayloadJson(patch))
             json.decodeFromString<TrackItem>(updatedJson)
         },
         fallbackCall = { fallback.patchTrack(trackId, patch) },
@@ -669,6 +660,20 @@ class UniffiCoreGateway(
             System.loadLibrary("biliwave_ffi")
             true
         }.getOrDefault(false)
+
+        internal fun buildPatchTrackPayloadJson(patch: TrackPatch): String {
+            val patchObj = buildJsonObject {
+                patch.title?.let { put("title", it) }
+                patch.artist?.let { put("artist", it) }
+                patch.album?.let { put("album", it) }
+                patch.favorite?.let { put("favorite", it) }
+                patch.trimStart?.let { put("trimStart", it) }
+                patch.trimEnd?.let { put("trimEnd", it) }
+                patch.lyricOffset?.let { put("lyricOffset", it) }
+                if (patch.incrementPlayCount) put("incrementPlayCount", true)
+            }
+            return Json.encodeToString(JsonObject.serializer(), patchObj)
+        }
 
         /**
          * Builds the `track_ids_json` argument for Rust FFI `update_playlist_json(playlist_id, name, track_ids_json)`.

@@ -579,6 +579,12 @@ pub struct TrackImportItem {
     /// 来源链接。
     #[serde(rename = "sourceUrl")]
     pub source_url: String,
+    /// 可选显式合集标识（预留跨 BV 合集 / 本地有声书目录，写入 `Track.extra["collectionId"]`）。
+    #[serde(rename = "collectionId", skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
+    /// 可选显式合集标题（写入 `Track.extra["collectionTitle"]`）。
+    #[serde(rename = "collectionTitle", skip_serializing_if = "Option::is_none")]
+    pub collection_title: Option<String>,
 }
 
 impl Default for TrackImportItem {
@@ -594,6 +600,8 @@ impl Default for TrackImportItem {
             cover: String::new(),
             duration: 0,
             source_url: String::new(),
+            collection_id: None,
+            collection_title: None,
         }
     }
 }
@@ -614,6 +622,14 @@ impl<'de> Deserialize<'de> for TrackImportItem {
                 .unwrap_or(fallback)
                 .to_string()
         };
+        let optional_non_empty_string = |key: &str| -> Option<String> {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         let int_field = |key: &str, fallback: i64| -> Result<i64, D::Error> {
             match object.get(key) {
                 None => Ok(fallback),
@@ -632,6 +648,8 @@ impl<'de> Deserialize<'de> for TrackImportItem {
             cover: string_field("cover", ""),
             duration: int_field("duration", 0)?,
             source_url: string_field("sourceUrl", ""),
+            collection_id: optional_non_empty_string("collectionId"),
+            collection_title: optional_non_empty_string("collectionTitle"),
         })
     }
 }
@@ -646,6 +664,20 @@ impl TrackImportItem {
 
 impl From<&Track> for TrackImportItem {
     fn from(track: &Track) -> Self {
+        let collection_id = track
+            .extra
+            .get("collectionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let collection_title = track
+            .extra
+            .get("collectionTitle")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Self {
             source: track.source.clone(),
             bvid: track.bvid.clone(),
@@ -657,6 +689,8 @@ impl From<&Track> for TrackImportItem {
             cover: track.cover.clone(),
             duration: track.duration,
             source_url: track.source_url.clone(),
+            collection_id,
+            collection_title,
         }
     }
 }
@@ -1047,19 +1081,46 @@ impl LibraryStore {
         }
 
         let mut added: Vec<Track> = Vec::with_capacity(items.len());
+        let mut new_tracks: Vec<Track> = Vec::new();
         for raw in items {
-            let existing_index = if raw.source == "bilibili" && !raw.bvid.is_empty() && raw.cid != 0
-            {
-                self.document.tracks.iter().position(|track| {
-                    track.bvid == raw.bvid && track.cid == raw.cid && track.is_chapter != Some(true)
-                })
+            let existing = if raw.source == "bilibili" && !raw.bvid.is_empty() && raw.cid != 0 {
+                self.document
+                    .tracks
+                    .iter()
+                    .chain(new_tracks.iter())
+                    .find(|track| {
+                        track.bvid == raw.bvid
+                            && track.cid == raw.cid
+                            && track.is_chapter != Some(true)
+                    })
+                    .cloned()
             } else {
                 None
             };
 
-            let track = if let Some(index) = existing_index {
-                self.document.tracks[index].clone()
+            let track = if let Some(found) = existing {
+                found
             } else {
+                let mut extra = BTreeMap::new();
+                if let Some(cid) = raw
+                    .collection_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    extra.insert("collectionId".to_string(), Value::String(cid.to_string()));
+                }
+                if let Some(ctitle) = raw
+                    .collection_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    extra.insert(
+                        "collectionTitle".to_string(),
+                        Value::String(ctitle.to_string()),
+                    );
+                }
                 let track = Track {
                     id: generate_prefixed_id("tr_"),
                     source: raw.source.clone(),
@@ -1082,9 +1143,9 @@ impl LibraryStore {
                     is_chapter: None,
                     lyric_offset: None,
                     quality: None,
-                    extra: BTreeMap::new(),
+                    extra,
                 };
-                self.document.tracks.insert(0, track.clone());
+                new_tracks.push(track.clone());
                 track
             };
 
@@ -1102,6 +1163,11 @@ impl LibraryStore {
                     }
                 }
             }
+        }
+
+        // 批量新建曲目按原顺序整体插入头部（避免多 P 导入 P1..Pn 被倒置为 Pn..P1）。
+        if !new_tracks.is_empty() {
+            self.document.tracks.splice(0..0, new_tracks);
         }
 
         self.save()?;
@@ -1123,8 +1189,9 @@ impl LibraryStore {
 
     /// 按白名单更新曲目字段并落盘。
     ///
-    /// 仅接受 `title`、`artist`、`favorite`、`trimStart`、`trimEnd`、`duration`、
-    /// `playCount`、`lyricOffset`；其他字段（如 `cover`）被忽略。
+    /// 仅接受 `title`、`artist`、`album`、`favorite`、`trimStart`、`trimEnd`、`duration`、
+    /// `playCount`、`lyricOffset` 与可选合集扩展字段 `collectionId`、`collectionTitle`；
+    /// 其他字段（如 `cover`）被忽略。
     pub fn patch_track<P: PatchSource>(
         &mut self,
         track_id: &str,
@@ -1143,12 +1210,28 @@ impl LibraryStore {
             match key.as_str() {
                 "title" => updated.title = json_value_to_string(key, value)?,
                 "artist" => updated.artist = json_value_to_string(key, value)?,
+                "album" => updated.album = json_value_to_string(key, value)?,
                 "favorite" => updated.favorite = json_value_to_bool(key, value)?,
                 "trimStart" => updated.trim_start = json_value_to_f64(key, value)?,
                 "trimEnd" => updated.trim_end = json_value_to_f64(key, value)?,
                 "duration" => updated.duration = json_value_to_i64(key, value)?,
                 "playCount" => updated.play_count = json_value_to_i64(key, value)?,
                 "lyricOffset" => updated.lyric_offset = Some(json_value_to_f64(key, value)?),
+                "collectionId" | "collectionTitle" => {
+                    if value.is_null() {
+                        updated.extra.remove(key);
+                    } else {
+                        let s = json_value_to_string(key, value)?;
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            updated.extra.remove(key);
+                        } else {
+                            updated
+                                .extra
+                                .insert(key.clone(), Value::String(trimmed.to_string()));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -2176,6 +2259,7 @@ mod tests {
             cover: cover.to_string(),
             duration: 210,
             source_url: "https://www.bilibili.com/video/BV1xx411c7mD".to_string(),
+            ..TrackImportItem::default()
         };
         let duplicate = TrackImportItem {
             title: "重复条目".to_string(),
@@ -2265,7 +2349,7 @@ mod tests {
             ..TrackImportItem::default()
         };
 
-        // 同一批内重复项也只追加一次歌单引用；新曲目插入头部（B 在 A 前）。
+        // 同一批内重复项也只追加一次歌单引用；批量新曲目按原顺序整体置顶（A 在 B 前）。
         let result = store
             .import_tracks(
                 &[item_a.clone(), item_b.clone(), item_a.clone()],
@@ -2278,8 +2362,8 @@ mod tests {
         assert_eq!(result.added[0].id, result.added[2].id);
         assert_ne!(result.added[0].id, result.added[1].id);
         assert_eq!(store.tracks().len(), 2);
-        assert_eq!(store.tracks()[0].id, result.added[1].id);
-        assert_eq!(store.tracks()[1].id, result.added[0].id);
+        assert_eq!(store.tracks()[0].id, result.added[0].id);
+        assert_eq!(store.tracks()[1].id, result.added[1].id);
         let existing_after = store.get_playlist(&existing.id).unwrap();
         assert_eq!(existing_after.track_ids.len(), 2);
         assert_eq!(existing_after.track_ids[0], result.added[0].id);
@@ -2500,6 +2584,88 @@ mod tests {
             .patch_track("tr_missing", serde_json::json!({"title": "x"}))
             .unwrap_err();
         assert!(matches!(err, CoreError::NotFound(_)));
+    }
+
+    #[test]
+    fn import_tracks_preserves_batch_order_and_patches_album_and_collection_meta() {
+        let (_tmp, paths, _cache, mut store) = new_store("library-batch-order-album");
+        let existing = TrackImportItem {
+            bvid: "BV1old0000001".to_string(),
+            cid: 10,
+            page: 1,
+            title: "既有单曲".to_string(),
+            ..TrackImportItem::default()
+        };
+        store.import_tracks(&[existing], None, None).unwrap();
+
+        let multi_parts = vec![
+            TrackImportItem {
+                bvid: "BV1book000001".to_string(),
+                cid: 101,
+                page: 1,
+                title: "第一集".to_string(),
+                artist: "有声书UP".to_string(),
+                album: "三体全集".to_string(),
+                collection_id: Some("bili_season_99".to_string()),
+                collection_title: Some("三体官方合集".to_string()),
+                ..TrackImportItem::default()
+            },
+            TrackImportItem {
+                bvid: "BV1book000001".to_string(),
+                cid: 102,
+                page: 2,
+                title: "第二集".to_string(),
+                artist: "有声书UP".to_string(),
+                album: "三体全集".to_string(),
+                ..TrackImportItem::default()
+            },
+            TrackImportItem {
+                bvid: "BV1book000001".to_string(),
+                cid: 103,
+                page: 3,
+                title: "第三集".to_string(),
+                artist: "有声书UP".to_string(),
+                album: "三体全集".to_string(),
+                ..TrackImportItem::default()
+            },
+        ];
+        let imported = store.import_tracks(&multi_parts, None, None).unwrap();
+        assert_eq!(imported.added.len(), 3);
+
+        // 批量新曲目应按原正序整体置顶（P1, P2, P3, 既有单曲），不得倒置为 P3, P2, P1。
+        let titles: Vec<&str> = store.tracks().iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["第一集", "第二集", "第三集", "既有单曲"]);
+        assert_eq!(store.tracks()[0].album, "三体全集");
+        assert_eq!(
+            store.tracks()[0].extra.get("collectionId").and_then(Value::as_str),
+            Some("bili_season_99")
+        );
+        assert_eq!(
+            store.tracks()[0].extra.get("collectionTitle").and_then(Value::as_str),
+            Some("三体官方合集")
+        );
+        assert!(store.tracks()[1].extra.is_empty());
+
+        // patch_track 支持更新 album 以及设置/清空可选 collectionId/collectionTitle。
+        let first_id = imported.added[0].id.clone();
+        let patched = store
+            .patch_track(
+                &first_id,
+                serde_json::json!({
+                    "album": "三体（重命名合集）",
+                    "collectionId": "",
+                    "collectionTitle": null
+                }),
+            )
+            .unwrap();
+        assert_eq!(patched.album, "三体（重命名合集）");
+        assert!(!patched.extra.contains_key("collectionId"));
+        assert!(!patched.extra.contains_key("collectionTitle"));
+
+        let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
+        let reloaded_first = reloaded.get_track(&first_id).unwrap();
+        assert_eq!(reloaded_first.album, "三体（重命名合集）");
+        assert!(reloaded_first.extra.is_empty());
     }
 
     #[test]

@@ -122,6 +122,8 @@ data class TrackItem(
     val lyricOffset: Double? = null,
     val quality: String? = null,
     val cached: Boolean = false,
+    val collectionId: String? = null,
+    val collectionTitle: String? = null,
 ) {
     /** True for ephemeral discover-preview tracks; never serialized into `library.json`. */
     val isPreview: Boolean
@@ -144,6 +146,8 @@ data class TrackImportInput(
     val duration: Long = 0L,
     val sourceUrl: String = "",
     val localPath: String? = null,
+    val collectionId: String? = null,
+    val collectionTitle: String? = null,
 )
 
 /**
@@ -320,6 +324,7 @@ data class ResolvedBiliCandidate(
     val cover: String = "",
     val duration: Long = 0L,
     val sourceUrl: String = "",
+    val album: String = "",
 )
 
 enum class QrLoginStatus(val labelZh: String) {
@@ -422,6 +427,8 @@ fun TrackItem.toImportInput(): TrackImportInput = TrackImportInput(
     duration = duration,
     sourceUrl = sourceUrl,
     localPath = localPath,
+    collectionId = collectionId,
+    collectionTitle = collectionTitle,
 )
 
 /**
@@ -518,4 +525,66 @@ data class UpdateCheckInfo(
     val downloadUrl: String? = null,
     val assetSizeBytes: Long? = null,
     val expectedSha256: String? = null,
+)
+
+/** Kind of grouped collection derived inside the Library view. */
+enum class LibraryCollectionKind {
+    MULTI_PART,
+    CHAPTERS,
+    CUSTOM,
+}
+
+/** Top-level filter tab inside the redesigned Library screen. */
+enum class LibraryFilterTab(val labelZh: String) {
+    ALL("全部"),
+    FAVORITES("收藏"),
+    CACHED("已缓存"),
+    COLLECTIONS("合集"),
+}
+
+/**
+ * Aggregated collection node in the Library view (multi-part Bilibili video, chapter split,
+ * or explicit custom collection via `collectionId`).
+ */
+data class LibraryCollectionItem(
+    val key: String,
+    val kind: LibraryCollectionKind,
+    val bvid: String,
+    val title: String,
+    val artist: String,
+    val cover: String,
+    val tracks: List<TrackItem>,
+    val totalCountInLibrary: Int,
+    val totalDurationSec: Long,
+    val latestAddedAt: Long,
+    val totalPlayCount: Long,
+    val autoExpandedBySearch: Boolean = false,
+    val showingMatchedOnly: Boolean = false,
+)
+
+/** Unified display entry rendered by the Library list (either a standalone track or a collection). */
+sealed interface LibraryDisplayEntry {
+    val key: String
+
+    data class SingleTrack(val track: TrackItem) : LibraryDisplayEntry {
+        override val key: String get() = "track:${track.id}"
+    }
+
+    data class Collection(val collection: LibraryCollectionItem) : LibraryDisplayEntry {
+        override val key: String get() = collection.key
+    }
+}
+
+/**
+ * Persisted resume progress for an audiobook/multi-part collection or long audio track.
+ */
+@Serializable
+data class CollectionProgress(
+    val collectionKey: String,
+    val lastTrackId: String,
+    val lastPage: Int = 1,
+    val lastPositionMs: Long = 0L,
+    val lastDurationMs: Long = 0L,
+    val completed: Boolean = false,
+    val updatedAtEpochMs: Long = 0L,
 )

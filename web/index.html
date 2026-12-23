@@ -171,10 +171,20 @@
               </select>
             </label>
             <button class="pill-action glass" id="multiSelectBtn" type="button">多选</button>
-            <button class="pill-action glass" id="heroCleanNamesBtn" title="自动提取《歌名》并去除【无损】等前缀">
-              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.8 11.4 7l4.2 1.4-4.2 1.4L10 14l-1.4-4.2L4.4 8.4 8.6 7 10 2.8Zm5.2 9.6.7 2.1 2.1.7-2.1.7-.7 2.1-.7-2.1-2.1-.7 2.1-.7.7-2.1Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/></svg>
-              <span>洗净歌名</span>
-            </button>
+            <div class="seg-control seg-sm library-view-filter" id="libraryViewFilter" style="display:none;" role="group" aria-label="曲库视图筛选">
+              <button class="seg-btn active" type="button" data-collectionfilter="all" aria-pressed="true">全部</button>
+              <button class="seg-btn" type="button" data-collectionfilter="collections" aria-pressed="false">仅合集</button>
+            </div>
+            <div class="header-tidy-anchor">
+              <button class="tiny-icon-btn header-tidy-btn" id="libraryTidyBtn" type="button" title="整理菜单" aria-label="打开整理菜单" aria-haspopup="menu" aria-expanded="false">
+                <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="10" r="1.5"/><circle cx="10" cy="10" r="1.5"/><circle cx="15" cy="10" r="1.5"/></svg>
+              </button>
+              <div class="header-tidy-menu" id="libraryTidyMenu" role="menu" style="display:none;">
+                <button class="ctx-item" type="button" role="menuitem" data-tidycmm="cleanNames" title="自动提取《歌名》并去除【无损】等前缀">洗净歌名</button>
+                <button class="ctx-item" type="button" role="menuitem" data-tidycmm="multiSelect">进入多选整理</button>
+              </div>
+            </div>
+            <button class="pill-action glass" id="heroCleanNamesBtn" type="button" hidden aria-hidden="true" tabindex="-1" style="display:none;">洗净歌名</button>
             <label class="pl-mode-select-wrap" id="heroPlaylistModeWrap" style="display:none;" title="为此歌单设置默认播放模式">
               <span class="pl-mode-label">默认模式</span>
               <select id="heroPlaylistDefaultMode" class="glass-select glass-select-sm pl-mode-select" aria-label="歌单默认播放模式">
@@ -602,8 +612,13 @@
           </div>
           <div class="rp-parts-head" id="rpPartsHead" style="display:none;">
             <label class="checkbox-row"><input type="checkbox" id="rpSelectAll" checked /><span>全选分 P (<span id="rpPartsCount">0</span>)</span></label>
-            <label class="checkbox-row"><input type="checkbox" id="rpCreatePlaylist" checked /><span>建为独立歌单</span></label>
+            <label class="checkbox-row"><input type="checkbox" id="rpCreatePlaylist" /><span>同时创建同名歌单</span></label>
           </div>
+          <div class="rp-album-row" id="rpAlbumRow" style="display:none;">
+            <label class="rp-album-label" for="rpAlbumInput">合集名称</label>
+            <input type="text" id="rpAlbumInput" class="rp-album-input" placeholder="默认取原视频主标题，可自行修改" aria-label="合集名称（写入专辑名）" autocomplete="off" />
+          </div>
+          <div class="rp-multi-hint" id="rpMultiHint" style="display:none;"></div>
           <div class="rp-parts-list" id="rpPartsList"></div>
           <div class="modal-footer">
             <select id="rpTargetPlaylist" class="glass-select" aria-label="选择目标歌单"><option value="">仅加入全部音乐</option></select>

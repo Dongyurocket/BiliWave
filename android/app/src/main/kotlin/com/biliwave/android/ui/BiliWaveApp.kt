@@ -69,6 +69,7 @@ import com.biliwave.android.ui.components.MiniPlayerBar
 import com.biliwave.android.ui.components.PlaybackQueueBottomSheet
 import com.biliwave.android.ui.components.ToastNoticePolicy
 import com.biliwave.android.ui.screens.DiscoverScreen
+import com.biliwave.android.ui.screens.ImportBilibiliDialog
 import com.biliwave.android.ui.screens.LibraryScreen
 import com.biliwave.android.ui.screens.PlaylistsScreen
 import com.biliwave.android.ui.screens.SettingsScreen
@@ -280,21 +281,10 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
                                 onCreatePlaylistAndAddTrack = viewModel::createPlaylistAndAddTrack,
                                 onCleanNames = viewModel::cleanTrackNames,
-                                onToggleFavoritesOnly = viewModel::toggleFavoritesFilter,
-                                onToggleCachedOnly = viewModel::toggleCachedFilter,
+                                onSelectFilterTab = viewModel::selectLibraryFilterTab,
                                 onUpdateLibrarySearch = viewModel::updateLibrarySearchQuery,
                                 onImportLocalAudioUris = viewModel::importLocalAudioUris,
                                 onOpenImportDialog = { viewModel.openImportDialog() },
-                                onCloseImportDialog = viewModel::closeImportDialog,
-                                onUpdateImportInput = viewModel::updateImportInput,
-                                onResolveImportUrl = { viewModel.resolveImportUrl() },
-                                onConfirmImport = { selected, playlistName ->
-                                    viewModel.importResolvedCandidates(
-                                        selectedCandidates = selected,
-                                        newPlaylistName = playlistName,
-                                        autoPlay = true,
-                                    )
-                                },
                                 onAppendTracksToQueue = viewModel::appendTracksToQueue,
                                 onFavoriteTracks = viewModel::favoriteTracks,
                                 onDeleteTracks = viewModel::deleteTracks,
@@ -308,6 +298,12 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                     viewModel.updateTrackTrim(id, trimStart, trimEnd)
                                 },
                                 onSplitChapters = viewModel::splitTrackChapters,
+                                onPlayCollection = viewModel::playCollection,
+                                onAppendCollectionToQueue = viewModel::appendCollectionToQueue,
+                                onToggleCollectionReverseOrder = viewModel::toggleCollectionReverseOrder,
+                                onRenameCollection = viewModel::renameCollection,
+                                onDeleteCollection = viewModel::deleteCollection,
+                                onSyncCollectionParts = viewModel::checkAndSyncCollectionParts,
                                 onSelectionModeChanged = { libraryMultiSelecting = it },
                                 progressStateFlow = viewModel.playbackProgress,
                             )
@@ -458,6 +454,23 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         onMoveToNext = { index -> viewModel.playbackController.moveQueueItemNext(index) },
                         onClearQueue = viewModel::clearPlaybackQueue,
                         onSaveAsPlaylist = viewModel::saveCurrentQueueAsPlaylist,
+                    )
+                }
+
+                if (state.showImportDialog) {
+                    ImportBilibiliDialog(
+                        state = state,
+                        onDismiss = viewModel::closeImportDialog,
+                        onInputChange = viewModel::updateImportInput,
+                        onResolve = { viewModel.resolveImportUrl() },
+                        onImport = { selected, playlistName, customAlbum ->
+                            viewModel.importResolvedCandidates(
+                                selectedCandidates = selected,
+                                newPlaylistName = playlistName,
+                                customAlbumTitle = customAlbum,
+                                autoPlay = true,
+                            )
+                        },
                     )
                 }
 
