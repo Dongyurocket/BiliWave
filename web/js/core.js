@@ -9,7 +9,10 @@
   function fmtTime(sec) {
     if (!isFinite(sec) || sec < 0) return "0:00";
     const s = Math.floor(sec);
-    return `${Math.floor(s / 60)}:${(s % 60).toString().padStart(2, "0")}`;
+    const minutes = Math.floor(s / 60);
+    const seconds = String(s % 60).padStart(2, "0");
+    if (s < 3600) return `${minutes}:${seconds}`;
+    return `${Math.floor(s / 3600)}:${String(minutes % 60).padStart(2, "0")}:${seconds}`;
   }
 
   function fmtBytes(bytes) {

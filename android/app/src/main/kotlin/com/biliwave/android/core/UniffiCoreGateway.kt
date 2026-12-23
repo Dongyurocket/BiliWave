@@ -122,7 +122,7 @@ class UniffiCoreGateway internal constructor(
         native = { core ->
             val dto = json.decodeFromString<FfiLibrarySnapshotDto>(core.loadLibraryJson())
             LibrarySnapshot(
-                tracks = dto.tracks,
+                tracks = dto.tracks.withMultiPartTitles(),
                 playlists = dto.playlists,
                 settings = dto.settings,
                 cacheStats = dto.cacheStats,
@@ -563,7 +563,7 @@ class UniffiCoreGateway internal constructor(
         native = { core ->
             val dto = json.decodeFromString<FfiLibrarySnapshotDto>(core.importSanitizedLibraryJson(rawJson))
             LibrarySnapshot(
-                tracks = dto.tracks,
+                tracks = dto.tracks.withMultiPartTitles(),
                 playlists = dto.playlists,
                 settings = dto.settings,
                 cacheStats = dto.cacheStats,

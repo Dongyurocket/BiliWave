@@ -50,17 +50,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxState
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,10 +64,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.biliwave.android.core.PlayMode
@@ -90,18 +81,19 @@ import com.biliwave.android.ui.components.BiliWaveEmptyState
 import com.biliwave.android.ui.components.BiliWaveModalSheet
 import com.biliwave.android.ui.components.BiliWaveMultiSelectTopBar
 import com.biliwave.android.ui.components.BiliWavePlayPillButton
+import com.biliwave.android.ui.components.BiliWaveSwipeActionRow
 import com.biliwave.android.ui.components.BiliWaveTopBar
 import com.biliwave.android.ui.components.BiliWaveTrackRow
 import com.biliwave.android.ui.components.DrawerMetaBadge
 import com.biliwave.android.ui.components.DrawerQuickActionTile
 import com.biliwave.android.ui.components.DrawerSheetActionRow
 import com.biliwave.android.ui.components.SoftCardContainer
+import com.biliwave.android.ui.components.SwipeAction
 import com.biliwave.android.ui.components.formatMs
 import com.biliwave.android.ui.components.playModeIcon
 import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveSpacing
 import com.biliwave.android.ui.theme.BiliWaveTheme
-import kotlin.math.abs
 
 internal data class PlaylistUiStateSnapshot(
     val expandedPlaylistId: String?,
@@ -159,7 +151,6 @@ fun PlaylistsScreen(
     onCreatePlaylistAndAddTrack: (name: String, trackId: String) -> Unit = { _, _ -> },
 ) {
     val palette = BiliWaveTheme.colors
-    val haptic = LocalHapticFeedback.current
 
     val trackById = remember(state.tracks) { state.tracks.associateBy { it.id } }
     val playlistById = remember(state.playlists) { state.playlists.associateBy { it.id } }
@@ -519,36 +510,6 @@ fun PlaylistsScreen(
                                 val selected = track.id in selectedPlaylistTrackIds
                                 val isCached = BiliWaveViewModel.isTrackCachedForUi(track, state.cachedTrackKeys)
                                 val rowKey = "playlist_${playlist.id}_${track.id}"
-                                val dismissState = rememberSwipeToDismissBoxState(
-                                    confirmValueChange = { target ->
-                                        when (target) {
-                                            SwipeToDismissBoxValue.StartToEnd -> {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onPlayNextTrack(track)
-                                                false
-                                            }
-                                            SwipeToDismissBoxValue.EndToStart -> {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onRemoveTrackFromPlaylist(playlist.id, track.id)
-                                                false
-                                            }
-                                            SwipeToDismissBoxValue.Settled -> true
-                                        }
-                                    },
-                                    positionalThreshold = { it * 0.38f },
-                                )
-                                val swiping by remember(dismissState) {
-                                    derivedStateOf {
-                                        dismissState.currentValue != SwipeToDismissBoxValue.Settled ||
-                                            dismissState.targetValue != SwipeToDismissBoxValue.Settled ||
-                                            abs(dismissState.progress) > 0.001f
-                                    }
-                                }
-                                LaunchedEffect(swiping) { onSwipeActive(rowKey, swiping) }
-                                DisposableEffect(rowKey) {
-                                    onDispose { onSwipeActive(rowKey, false) }
-                                }
-
                                 val metaText = buildString {
                                     append(track.artist)
                                     if (track.duration > 0L) {
@@ -557,17 +518,17 @@ fun PlaylistsScreen(
                                     }
                                 }
 
-                                SwipeToDismissBox(
-                                    state = dismissState,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 12.dp),
-                                    backgroundContent = {
-                                        PlaylistTrackSwipeBackground(dismissState)
-                                    },
-                                    enableDismissFromStartToEnd = true,
-                                    enableDismissFromEndToStart = true,
-                                    gesturesEnabled = !selectionModeForPlaylist,
+                                BiliWaveSwipeActionRow(
+                                    rowKey = rowKey,
+                                    modifier = Modifier.padding(start = 12.dp),
+                                    enabled = !selectionModeForPlaylist,
+                                    onSwipeActive = onSwipeActive,
+                                    startToEnd = SwipeAction(
+                                        "下一首播放", Icons.AutoMirrored.Rounded.PlaylistPlay, palette.accentInfo,
+                                    ) { onPlayNextTrack(track) },
+                                    endToStart = SwipeAction(
+                                        "移出本歌单", Icons.Rounded.Close, palette.accentWarning, destructive = true,
+                                    ) { onRemoveTrackFromPlaylist(playlist.id, track.id) },
                                 ) {
                                     // Canonical BiliWaveTrackRow (100% visual parity with LibraryScreen).
                                     BiliWaveTrackRow(
@@ -1107,58 +1068,5 @@ fun PlaylistsScreen(
                 }
             },
         )
-    }
-}
-
-@Composable
-private fun PlaylistTrackSwipeBackground(state: SwipeToDismissBoxState) {
-    val palette = BiliWaveTheme.colors
-    val direction = state.dismissDirection
-    val background = when (direction) {
-        SwipeToDismissBoxValue.StartToEnd -> palette.accentInfo
-        SwipeToDismissBoxValue.EndToStart -> palette.accentWarning
-        else -> Color.Transparent
-    }
-    val alignment = when (direction) {
-        SwipeToDismissBoxValue.StartToEnd -> Alignment.CenterStart
-        SwipeToDismissBoxValue.EndToStart -> Alignment.CenterEnd
-        else -> Alignment.Center
-    }
-    val label = when (direction) {
-        SwipeToDismissBoxValue.StartToEnd -> "下一首播放"
-        SwipeToDismissBoxValue.EndToStart -> "移出本歌单"
-        else -> null
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-            .background(background)
-            .padding(horizontal = 16.dp),
-        contentAlignment = alignment,
-    ) {
-        if (label != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = if (direction == SwipeToDismissBoxValue.StartToEnd) {
-                        Icons.AutoMirrored.Rounded.PlaylistPlay
-                    } else {
-                        Icons.Rounded.Close
-                    },
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = label,
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
     }
 }

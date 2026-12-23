@@ -1,6 +1,7 @@
 package com.biliwave.android.ui.theme
 
 import android.content.Context
+import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +26,7 @@ enum class AppThemeMode(val wireValue: String, val labelZh: String) {
 data class ThemePreferenceState(
     val mode: AppThemeMode = AppThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
+    val listSwipeGesturesEnabled: Boolean = true,
 )
 
 /**
@@ -41,12 +43,18 @@ class ThemePreferencesStore(context: Context) {
     private fun readPersisted(): ThemePreferenceState = ThemePreferenceState(
         mode = AppThemeMode.fromWire(prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.wireValue)),
         dynamicColor = prefs.getBoolean(KEY_DYNAMIC_COLOR, false),
+        listSwipeGesturesEnabled = prefs.getBoolean(KEY_LIST_SWIPE, true),
     )
 
     fun setThemeMode(mode: AppThemeMode) {
         if (_state.value.mode == mode) return
         _state.value = _state.value.copy(mode = mode)
         prefs.edit().putString(KEY_THEME_MODE, mode.wireValue).apply()
+    }
+
+    fun setListSwipeGesturesEnabled(enabled: Boolean) {
+        _state.value = _state.value.copy(listSwipeGesturesEnabled = enabled)
+        prefs.edit { putBoolean(KEY_LIST_SWIPE, enabled) }
     }
 
     fun setDynamicColor(enabled: Boolean) {
@@ -58,6 +66,7 @@ class ThemePreferencesStore(context: Context) {
     companion object {
         private const val PREFS_NAME = "biliwave_theme_prefs"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_LIST_SWIPE = "list_swipe_gestures_enabled"
         private const val KEY_DYNAMIC_COLOR = "dynamic_color"
     }
 }

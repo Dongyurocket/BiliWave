@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -214,6 +215,7 @@ fun SettingsScreen(
     themePreference: ThemePreferenceState,
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
+    onToggleListSwipe: (Boolean) -> Unit,
     onStartQrLogin: () -> Unit,
     onPollQrLogin: () -> Unit,
     onRetryQrLogin: () -> Unit,
@@ -392,6 +394,13 @@ fun SettingsScreen(
                     subtitle = SettingsCopy.HIRES_SUBTITLE,
                     checked = state.settings.enableHiRes,
                     onCheckedChange = onToggleHiRes,
+                )
+                SettingsRowDivider()
+                SettingSwitchRow(
+                    title = "列表滑动快捷操作",
+                    subtitle = "列表项左滑/右滑快捷入库、插队与移出",
+                    checked = themePreference.listSwipeGesturesEnabled,
+                    onCheckedChange = onToggleListSwipe,
                 )
                 SettingsRowDivider()
                 SettingSwitchRow(
@@ -828,9 +837,13 @@ fun SettingsScreen(
                     color = palette.textPrimary,
                 )
                 Text(
-                    text = "版本：v${BuildConfig.VERSION_NAME} · ${state.backendName}",
+                    text = "v${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.labelMedium,
-                    color = palette.accentInfo,
+                    color = palette.textSecondary,
+                )
+                val actionColors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = palette.brandSoftContainer,
+                    contentColor = palette.onBrandSoft,
                 )
                 val sheetUpdate = state.availableUpdate
                 if (sheetUpdate != null) {
@@ -869,6 +882,7 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     FilledTonalButton(
+                        colors = actionColors,
                         onClick = onCheckUpdates,
                         enabled = !state.isCheckingUpdate,
                         modifier = Modifier
@@ -929,12 +943,14 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FilledTonalButton(
+                        colors = actionColors,
                         onClick = { openExternalUrl(SettingsCopy.GITHUB_REPO_URL) },
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("GitHub 仓库", maxLines = 1)
                     }
-                    OutlinedButton(
+                    FilledTonalButton(
+                        colors = actionColors,
                         onClick = { openExternalUrl(SettingsCopy.GITHUB_ISSUES_URL) },
                         modifier = Modifier.weight(1f),
                     ) {
@@ -947,7 +963,8 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textSecondary,
                 )
-                OutlinedButton(
+                FilledTonalButton(
+                    colors = actionColors,
                     onClick = { openExternalUrl(SettingsCopy.ORIGINAL_AUTHOR_BILI_URL) },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -964,6 +981,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FilledTonalButton(
+                        colors = actionColors,
                         onClick = {
                             openAssetLegalDoc("MIT License（LICENSE）", SettingsCopy.LICENSE_ASSET_NAME)
                         },
@@ -971,7 +989,8 @@ fun SettingsScreen(
                     ) {
                         Text("查看 LICENSE", maxLines = 1)
                     }
-                    OutlinedButton(
+                    FilledTonalButton(
+                        colors = actionColors,
                         onClick = {
                             openAssetLegalDoc("致谢与声明（NOTICE）", SettingsCopy.NOTICE_ASSET_NAME)
                         },

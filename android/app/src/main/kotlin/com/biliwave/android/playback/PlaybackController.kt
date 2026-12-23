@@ -20,6 +20,8 @@ import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.ResolvedStream
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.core.TrackPatch
+import com.biliwave.android.core.playbackLyrics
+import com.biliwave.android.core.playbackTitle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -396,12 +398,9 @@ class PlaybackController internal constructor(
         scope.launch {
             runCatching { gateway.patchTrack(trackId, TrackPatch(incrementPlayCount = true)) }
                 .onSuccess { updated ->
-                    knownTracksById = knownTracksById + (updated.id to updated)
-                    _state.update { st ->
-                        if (st.queue.items.none { it.id == updated.id }) st
-                        else st.copy(queue = st.queue.updateTrack(updated))
-                    }
-                    _playCountIncremented.tryEmit(updated)
+                    val track = updated.withPreviousCollectionTitle()
+                    applyTrackUpdate(track)
+                    _playCountIncremented.tryEmit(track)
                 }
         }
     }
@@ -664,7 +663,23 @@ class PlaybackController internal constructor(
         }
     }
 
+    // Native patches return a single raw track, without the legacy album fallback
+    // derived from its siblings when the library was loaded.
+    private fun TrackItem.withPreviousCollectionTitle(): TrackItem {
+        val previous = knownTracksById[id] ?: _state.value.queue.items.firstOrNull { it.id == id }
+        if (collectionTitle.isNullOrBlank() && !previous?.collectionTitle.isNullOrBlank() &&
+            previous.collectionTitle == previous.album
+        ) {
+            return copy(collectionTitle = album)
+        }
+        return this
+    }
+
     fun onTrackUpdated(track: TrackItem) {
+        applyTrackUpdate(track.withPreviousCollectionTitle())
+    }
+
+    private fun applyTrackUpdate(track: TrackItem) {
         knownTracksById = knownTracksById + (track.id to track)
         val prevQueue = _state.value.queue
         val idx = prevQueue.items.indexOfFirst { it.id == track.id }
@@ -1306,7 +1321,12 @@ class PlaybackController internal constructor(
     }
 
     fun applySavedLyrics(doc: LyricDocument) {
-        if (_state.value.currentTrack?.id != doc.trackId) return
+        val track = _state.value.currentTrack ?: return
+        if (track.id != doc.trackId) return
+        lyricsJob?.cancel()
+        if (doc.source == "custom" && track.lyricOffset != doc.offsetSec) {
+            onTrackUpdated(track.copy(lyricOffset = doc.offsetSec))
+        }
         cachedLyricTimesSec = doc.lines.map { it.timeSec }
         _state.update { st ->
             st.copy(
@@ -1575,16 +1595,7 @@ class PlaybackController internal constructor(
         val expectedTrackId = track.id
         lyricsJob = scope.launch {
             val lyricDoc = try {
-                if (track.isPreview) {
-                    gateway.getPreviewLyrics(
-                        bvid = track.bvid,
-                        cid = track.cid,
-                        title = track.title,
-                        artist = track.artist,
-                    )
-                } else {
-                    gateway.getLyrics(track.id, refresh = refresh)
-                }
+                gateway.playbackLyrics(track, refresh)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Throwable) {
@@ -1745,7 +1756,7 @@ class PlaybackController internal constructor(
 
     private fun buildMediaItem(track: TrackItem): MediaItem {
         val metadata = MediaMetadata.Builder()
-            .setTitle(track.title)
+            .setTitle(track.playbackTitle)
             .setArtist(track.artist)
             .setAlbumTitle(track.album)
             .apply {

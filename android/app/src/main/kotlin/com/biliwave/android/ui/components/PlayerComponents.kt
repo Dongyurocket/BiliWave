@@ -86,13 +86,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxState
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -113,10 +109,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -138,6 +134,9 @@ import com.biliwave.android.core.LyricSearchResult
 import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.TrackItem
+import com.biliwave.android.core.playbackPartSuffix
+import com.biliwave.android.core.lyricsTitle
+import com.biliwave.android.core.playbackTitle
 import com.biliwave.android.playback.BiliImageHeaders
 import com.biliwave.android.playback.PlaybackProgressState
 import com.biliwave.android.playback.PlaybackQueue
@@ -169,6 +168,86 @@ fun playModeIcon(mode: PlayMode): ImageVector = when (mode) {
 }
 
 @Composable
+private fun TransportAction(icon: ImageVector, label: String, tint: Color, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .width(64.dp)
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(BiliWaveRadius.Sm))
+            .clickable(onClick = onClick)
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(imageVector = icon, contentDescription = null, tint = tint)
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint)
+    }
+}
+
+@Composable
+private fun Modifier.playerSwipe(
+    trackId: String,
+    onTap: () -> Unit,
+    onSkipNext: () -> Unit,
+    onSkipPrevious: () -> Unit,
+    expandOnSwipeUp: Boolean = false,
+): Modifier {
+    val tap by rememberUpdatedState(onTap)
+    val next by rememberUpdatedState(onSkipNext)
+    val previous by rememberUpdatedState(onSkipPrevious)
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    var rebound by remember { mutableStateOf<Job?>(null) }
+    var dragX by remember { mutableFloatStateOf(0f) }
+
+    // Keep the pointer origin stationary while translating the artwork beneath it.
+    return pointerInput(trackId, expandOnSwipeUp) {
+        val threshold = if (expandOnSwipeUp) SwipeMath.miniThreshold.toPx() else SwipeMath.coverThreshold.toPx()
+        val limit = if (expandOnSwipeUp) threshold else SwipeMath.coverLimit.toPx()
+        val expandThreshold = 32.dp.toPx()
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val slop = viewConfiguration.touchSlop
+            var horizontal: Boolean? = null
+            try {
+                while (true) {
+                    val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                    if (change.id != down.id || change.isConsumed) break
+                    val delta = change.position - down.position
+                    if (horizontal == null && maxOf(abs(delta.x), abs(delta.y)) > slop) {
+                        horizontal = SwipeMath.playerHorizontal(delta.x, delta.y)
+                        if (!horizontal && (!expandOnSwipeUp || abs(delta.x) > abs(delta.y))) break
+                        if (horizontal) rebound?.cancel()
+                    }
+                    if (horizontal == true) dragX = delta.x.coerceIn(-limit, limit)
+                    if (horizontal != null || !change.pressed) change.consume()
+                    if (!change.pressed) {
+                        when {
+                            horizontal == null -> tap()
+                            horizontal && SwipeMath.reached(dragX, threshold) -> {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (dragX < 0f) next() else previous()
+                            }
+                            !horizontal && delta.y <= -expandThreshold -> {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                tap()
+                            }
+                        }
+                        break
+                    }
+                }
+            } finally {
+                if (horizontal == true) {
+                    rebound = scope.launch {
+                        Animatable(dragX).animateTo(0f, spring()) { dragX = value }
+                    }
+                }
+            }
+        }
+    }.offset { IntOffset(dragX.roundToInt(), 0) }
+}
+
+@Composable
 fun MiniPlayerBar(
     playback: PlaybackUiState,
     progressStateFlow: StateFlow<PlaybackProgressState>,
@@ -181,25 +260,15 @@ fun MiniPlayerBar(
 ) {
     val track = playback.currentTrack ?: return
     val palette = BiliWaveTheme.colors
-    val haptic = LocalHapticFeedback.current
-    val density = LocalDensity.current
-    val swipeThresholdPx = with(density) { 48.dp.toPx() }
-    val expandThresholdPx = with(density) { 32.dp.toPx() }
-    val maxOffsetPx = with(density) { 72.dp.toPx() }
-    var horizontalDrag by remember(track.id) { mutableFloatStateOf(0f) }
-    var verticalDrag by remember(track.id) { mutableFloatStateOf(0f) }
-    val currentOnExpand by rememberUpdatedState(onExpand)
-    val currentOnSkipNext by rememberUpdatedState(onSkipNext)
-    val currentOnSkipPrevious by rememberUpdatedState(onSkipPrevious)
-
     val containerShape = RoundedCornerShape(BiliWaveRadius.Md)
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         shape = containerShape,
-        color = palette.surfaceElevated,
+        color = palette.surfaceElevated.copy(alpha = 1f),
         contentColor = palette.textPrimary,
+        tonalElevation = 0.dp,
         border = BorderStroke(0.75.dp, palette.borderHairline),
         shadowElevation = 4.dp,
     ) {
@@ -213,76 +282,13 @@ fun MiniPlayerBar(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .offset { IntOffset(horizontalDrag.roundToInt(), 0) }
-                        // BUG-10: only lock drag axis and consume after exceeding touchSlop;
-                        // clean taps (within touchSlop) reliably invoke onExpand().
-                        .pointerInput(track.id) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                val touchSlop = viewConfiguration.touchSlop
-                                var totalX = 0f
-                                var totalY = 0f
-                                var lockedHorizontal: Boolean? = null
-                                var movedPastSlop = false
-                                var cancelled = false
-
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!change.pressed) {
-                                        if (!movedPastSlop && !change.isConsumed) {
-                                            change.consume()
-                                            currentOnExpand()
-                                        }
-                                        break
-                                    }
-                                    if (change.isConsumed) {
-                                        cancelled = true
-                                        break
-                                    }
-                                    val delta = change.positionChange()
-                                    totalX += delta.x
-                                    totalY += delta.y
-                                    if (!movedPastSlop) {
-                                        if (abs(totalX) > touchSlop || abs(totalY) > touchSlop) {
-                                            movedPastSlop = true
-                                            lockedHorizontal = abs(totalX) >= abs(totalY)
-                                        }
-                                    }
-                                    if (movedPastSlop) {
-                                        change.consume()
-                                        if (lockedHorizontal == true) {
-                                            horizontalDrag = totalX.coerceIn(-maxOffsetPx, maxOffsetPx)
-                                        } else if (lockedHorizontal == false) {
-                                            verticalDrag = totalY.coerceIn(-maxOffsetPx, maxOffsetPx)
-                                        }
-                                    }
-                                }
-
-                                if (!cancelled && movedPastSlop) {
-                                    when (lockedHorizontal) {
-                                        true -> {
-                                            if (horizontalDrag <= -swipeThresholdPx) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                currentOnSkipNext()
-                                            } else if (horizontalDrag >= swipeThresholdPx) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                currentOnSkipPrevious()
-                                            }
-                                        }
-                                        false -> {
-                                            if (verticalDrag <= -expandThresholdPx) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                currentOnExpand()
-                                            }
-                                        }
-                                        null -> Unit
-                                    }
-                                }
-                                horizontalDrag = 0f
-                                verticalDrag = 0f
-                            }
-                        }
+                        .playerSwipe(
+                            trackId = track.id,
+                            onTap = onExpand,
+                            onSkipNext = onSkipNext,
+                            onSkipPrevious = onSkipPrevious,
+                            expandOnSwipeUp = true,
+                        )
                         .padding(start = 10.dp, top = 8.dp, bottom = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -290,7 +296,7 @@ fun MiniPlayerBar(
                         coverUrl = track.cover,
                         sizeDp = 42,
                         cornerRadiusDp = 12,
-                        contentDescription = track.title,
+                        contentDescription = track.playbackTitle,
                         modifier = Modifier.border(
                             0.5.dp,
                             palette.borderHairline,
@@ -299,13 +305,11 @@ fun MiniPlayerBar(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = track.title,
-                            style = MaterialTheme.typography.titleSmall,
+                        CompactTrackTitle(
+                            title = track.playbackTitle,
+                            suffix = track.playbackPartSuffix,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = if (playback.qualityLabel.isNotBlank()) {
@@ -421,9 +425,7 @@ fun FullNowPlayingSheet(
     val palette = BiliWaveTheme.colors
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val haptic = LocalHapticFeedback.current
     val dismissThresholdPx = with(density) { 120.dp.toPx() }
-    val coverSwipeThresholdPx = with(density) { 48.dp.toPx() }
     val canMutateLyrics = BiliWaveViewModel.canMutateLyricsForTrack(track)
 
     // AU-21: Cover-first (0) + Full-height Lyrics (1) dual-view player.
@@ -433,10 +435,7 @@ fun FullNowPlayingSheet(
     var showPlaylistPicker by rememberSaveable { mutableStateOf(false) }
     var showTrimEditor by rememberSaveable { mutableStateOf(false) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
-    var coverDragX by remember(track.id) { mutableFloatStateOf(0f) }
     var settleJob by remember { mutableStateOf<Job?>(null) }
-    val currentOnSkipNext by rememberUpdatedState(onSkipNext)
-    val currentOnSkipPrevious by rememberUpdatedState(onSkipPrevious)
 
     var lastStatusNotice by remember { mutableStateOf<String?>(null) }
     var lastStatusNoticeIsError by remember { mutableStateOf(false) }
@@ -550,11 +549,14 @@ fun FullNowPlayingSheet(
                                 val selected = activeViewMode == idx
                                 Surface(
                                     shape = RoundedCornerShape(BiliWaveRadius.Full),
-                                    color = if (selected) {
-                                        if (palette.isDark) palette.surfaceElevated else palette.surfaceBase
-                                    } else {
-                                        Color.Transparent
+                                    color = when {
+                                        !selected -> Color.Transparent
+                                        palette.isDark -> Color.White.copy(alpha = 0.14f).compositeOver(palette.surfaceElevated)
+                                        else -> palette.surfaceBase
                                     },
+                                    border = if (selected && palette.isDark) {
+                                        BorderStroke(1.dp, Color.White.copy(alpha = 0.24f))
+                                    } else null,
                                     onClick = { activeViewMode = idx },
                                 ) {
                                     Text(
@@ -684,71 +686,21 @@ fun FullNowPlayingSheet(
                                 )
                                 ArtworkThumb(
                                     modifier = Modifier
-                                        .offset { IntOffset(coverDragX.roundToInt(), 0) }
+                                        .playerSwipe(
+                                            trackId = track.id,
+                                            onTap = { activeViewMode = 1 },
+                                            onSkipNext = onSkipNext,
+                                            onSkipPrevious = onSkipPrevious,
+                                        )
                                         .shadow(
                                             elevation = if (palette.isDark) 18.dp else 14.dp,
                                             shape = RoundedCornerShape(BiliWaveRadius.Lg),
                                             clip = false,
-                                        )
-                                        // Axis-locked horizontal cover swipe + clean tap to open Lyrics view
-                                        .pointerInput(track.id) {
-                                            awaitEachGesture {
-                                                val down = awaitFirstDown(requireUnconsumed = false)
-                                                val touchSlop = viewConfiguration.touchSlop
-                                                var totalX = 0f
-                                                var totalY = 0f
-                                                var lockedHorizontal: Boolean? = null
-                                                var movedPastSlop = false
-                                                var cancelled = false
-
-                                                while (true) {
-                                                    val event = awaitPointerEvent()
-                                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                                    if (!change.pressed) {
-                                                        if (!movedPastSlop && !change.isConsumed) {
-                                                            change.consume()
-                                                            activeViewMode = 1
-                                                        }
-                                                        break
-                                                    }
-                                                    if (change.isConsumed) {
-                                                        cancelled = true
-                                                        break
-                                                    }
-                                                    val delta = change.positionChange()
-                                                    totalX += delta.x
-                                                    totalY += delta.y
-                                                    if (!movedPastSlop) {
-                                                        if (abs(totalX) > touchSlop || abs(totalY) > touchSlop) {
-                                                            movedPastSlop = true
-                                                            lockedHorizontal = abs(totalX) >= abs(totalY)
-                                                            if (lockedHorizontal == false) {
-                                                                break
-                                                            }
-                                                        }
-                                                    }
-                                                    if (lockedHorizontal == true) {
-                                                        change.consume()
-                                                        coverDragX = totalX.coerceIn(-120f, 120f)
-                                                    }
-                                                }
-
-                                                if (!cancelled && lockedHorizontal == true) {
-                                                    if (coverDragX <= -coverSwipeThresholdPx) {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        currentOnSkipNext()
-                                                    } else if (coverDragX >= coverSwipeThresholdPx) {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        currentOnSkipPrevious()
-                                                    }
-                                                }
-                                                coverDragX = 0f
-                                            }
-                                        },
+                                        ),
                                     coverUrl = track.cover,
                                     sizeDp = coverDp.value.roundToInt(),
                                     cornerRadiusDp = 24,
-                                    contentDescription = track.title,
+                                    contentDescription = track.playbackTitle,
                                 )
                             }
                         }
@@ -762,7 +714,7 @@ fun FullNowPlayingSheet(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = track.title,
+                                text = track.playbackTitle,
                                 style = MaterialTheme.typography.titleLarge,
                                 color = palette.textPrimary,
                                 textAlign = TextAlign.Center,
@@ -862,12 +814,12 @@ fun FullNowPlayingSheet(
                                 coverUrl = track.cover,
                                 sizeDp = 44,
                                 cornerRadiusDp = 12,
-                                contentDescription = track.title,
+                                contentDescription = track.playbackTitle,
                             )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = track.title,
+                                    text = track.playbackTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = palette.textPrimary,
                                     maxLines = 1,
@@ -1072,26 +1024,12 @@ fun FullNowPlayingSheet(
                     PlayMode.REPEAT_ONE -> palette.accentInfo
                     PlayMode.ORDER_ONCE -> palette.textSecondary
                 }
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 52.dp, minHeight = 48.dp)
-                        .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-                        .clickable(onClick = onCyclePlayMode)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                ) {
-                    Icon(
-                        imageVector = playModeIcon(playback.playMode),
-                        contentDescription = playback.playMode.labelZh,
-                        tint = playModeTint,
-                    )
-                    Text(
-                        text = playback.playMode.labelZh,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = playModeTint,
-                    )
-                }
+                TransportAction(
+                    icon = playModeIcon(playback.playMode),
+                    label = playback.playMode.labelZh,
+                    tint = playModeTint,
+                    onClick = onCyclePlayMode,
+                )
                 IconButton(
                     onClick = onSkipPrevious,
                     modifier = Modifier.size(48.dp),
@@ -1138,16 +1076,12 @@ fun FullNowPlayingSheet(
                         modifier = Modifier.size(34.dp),
                     )
                 }
-                IconButton(
+                TransportAction(
+                    icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                    label = "播放队列",
+                    tint = palette.textPrimary,
                     onClick = onOpenQueue,
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
-                        contentDescription = "播放队列",
-                        tint = palette.textPrimary,
-                    )
-                }
+                )
             }
         }
     }
@@ -1823,31 +1757,16 @@ fun PlaybackQueueBottomSheet(
                         contentType = { _, _ -> "queue_item" },
                     ) { index, item ->
                         val isCurrent = index == playback.queue.currentIndex
-                        val currentIndex by rememberUpdatedState(index)
-                        val currentOnRemoveIndex by rememberUpdatedState(onRemoveIndex)
-                        val dismissState = rememberSwipeToDismissBoxState(
-                            confirmValueChange = { target ->
-                                when (target) {
-                                    SwipeToDismissBoxValue.EndToStart -> {
-                                        currentOnRemoveIndex(currentIndex)
-                                        // BUG-07: return false so undo restoration starts in Settled state.
-                                        false
-                                    }
-                                    SwipeToDismissBoxValue.StartToEnd -> false
-                                    SwipeToDismissBoxValue.Settled -> true
-                                }
-                            },
-                            positionalThreshold = { it * 0.38f },
-                        )
                         var showReorderMenu by remember(item.id) { mutableStateOf(false) }
-                        SwipeToDismissBox(
-                            state = dismissState,
-                            backgroundContent = { QueueSwipeBackground(dismissState) },
-                            enableDismissFromStartToEnd = false,
-                            enableDismissFromEndToStart = true,
+                        BiliWaveSwipeActionRow(
+                            rowKey = "queue_${item.id}",
+                            endToStart = SwipeAction(
+                                "移出队列", Icons.Rounded.DeleteSweep, palette.accentWarning, destructive = true,
+                            ) { onRemoveIndex(index) },
                         ) {
                             BiliWaveTrackRow(
-                                title = item.title,
+                                title = item.playbackTitle,
+                                titleSuffix = item.playbackPartSuffix,
                                 subtitle = item.artist,
                                 coverUrl = item.cover,
                                 isPlayingCurrent = isCurrent,
@@ -1997,45 +1916,6 @@ fun PlaybackQueueBottomSheet(
 }
 
 @Composable
-private fun QueueSwipeBackground(state: SwipeToDismissBoxState) {
-    val palette = BiliWaveTheme.colors
-    val direction = state.dismissDirection
-    val background = if (direction == SwipeToDismissBoxValue.EndToStart) {
-        palette.accentWarning
-    } else {
-        Color.Transparent
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .clip(RoundedCornerShape(BiliWaveRadius.Sm))
-            .background(background)
-            .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.CenterEnd,
-    ) {
-        if (direction == SwipeToDismissBoxValue.EndToStart) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteSweep,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "移出队列",
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun LyricsManagerDialog(
     track: TrackItem,
     canMutateLyrics: Boolean,
@@ -2050,7 +1930,7 @@ private fun LyricsManagerDialog(
 ) {
     val palette = BiliWaveTheme.colors
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    var searchQuery by rememberSaveable(track.id) { mutableStateOf(track.title) }
+    var searchQuery by rememberSaveable(track.id) { mutableStateOf(track.lyricsTitle) }
     var customLrc by rememberSaveable(track.id) { mutableStateOf("") }
 
     BiliWaveDialog(
@@ -2411,7 +2291,6 @@ fun ArtworkThumb(
     val context = LocalContext.current
     val palette = BiliWaveTheme.colors
     val normalizedUrl = remember(coverUrl) { BiliImageHeaders.normalizeImageUrl(coverUrl) }
-    var imageLoaded by remember(normalizedUrl) { mutableStateOf(false) }
 
     Box(
         modifier = modifier
@@ -2424,14 +2303,13 @@ fun ArtworkThumb(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        if (!imageLoaded) {
-            Icon(
-                imageVector = Icons.Rounded.MusicNote,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.92f),
-                modifier = Modifier.size((sizeDp * 0.46f).dp),
-            )
-        }
+        // Keep the note visible underneath Coil throughout loading, failure and crossfade.
+        Icon(
+            imageVector = Icons.Rounded.MusicNote,
+            contentDescription = null,
+            tint = Color.White.copy(alpha = 0.92f),
+            modifier = Modifier.size((sizeDp * 0.46f).dp),
+        )
         if (normalizedUrl != null) {
             val request = remember(context, normalizedUrl) {
                 ImageRequest.Builder(context)
@@ -2443,8 +2321,6 @@ fun ArtworkThumb(
                 model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
-                onSuccess = { imageLoaded = true },
-                onError = { imageLoaded = false },
                 modifier = Modifier.fillMaxSize(),
             )
         }

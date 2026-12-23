@@ -39,7 +39,7 @@
 
       <div class="side-search">
         <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="5.2" stroke="currentColor" stroke-width="1.6"/><path d="m13.2 13.2 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-        <input type="text" id="quickInput" placeholder="搜歌名（回车搜 B 站）或贴 BV 号" aria-label="搜索歌曲或粘贴 BV 号" autocomplete="off" />
+        <input type="text" id="quickInput" placeholder="搜歌名或贴 BV 号" aria-label="搜索歌曲或粘贴 BV 号" autocomplete="off" />
         <button class="side-search-clear" id="quickInputClearBtn" type="button" title="清空搜索词" aria-label="清空搜索词" style="display:none;">×</button>
       </div>
 
@@ -314,7 +314,7 @@
             <span class="quality-chip" id="dockQualityChip" style="display:none;">AAC</span>
           </div>
         </div>
-        <button class="dock-add-library-btn" id="dockAddLibraryBtn" type="button" style="display:none;" title="将试听曲目加入曲库">+ 加入曲库</button>
+        <button class="dock-add-library-btn" id="dockAddLibraryBtn" type="button" style="display:none;" title="将试听曲目加入曲库" aria-label="加入曲库">+<span>加入曲库</span></button>
       </div>
 
       <div class="dock-center">
@@ -406,7 +406,7 @@
   </footer>
 
   <!-- Full-Screen Slide-Up Apple Music Immersive Sheet -->
-  <section class="immersive-sheet" id="immersiveSheet" aria-hidden="true" aria-label="沉浸播放舞台">
+  <section class="immersive-sheet" id="immersiveSheet" inert aria-hidden="true" aria-label="沉浸播放舞台">
     <div class="sheet-top">
       <button class="sheet-close" id="closeSheetBtn" title="收起 (Esc)" aria-label="收起沉浸播放舞台">
         <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 7.5 10 12.5l5-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -462,10 +462,10 @@
           <span class="lossless-badge" id="npQualityBadge">原盘直通</span>
           <span class="subtle-badge" id="npCacheBadge" style="display:none;">离线已缓存</span>
           <span class="subtle-badge warn" id="npTrimBadge" style="display:none;">已掐头去尾</span>
+          <button class="pill-action primary pill-sm" id="npAddLibraryBtn" type="button" style="display:none;">+ 加入曲库</button>
         </div>
         <div class="sheet-title-row">
           <h2 class="sheet-title" id="npTitle">尚未播放音乐</h2>
-          <button class="pill-action primary pill-sm" id="npAddLibraryBtn" type="button" style="display:none;">+ 加入曲库</button>
           <button class="tiny-icon-btn sheet-edit-btn" id="sheetEditTitleBtn" title="编辑歌名 / 歌手" aria-label="编辑歌名与歌手" style="display:none;">
             <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M13.8 3.6a1.8 1.8 0 0 1 2.6 2.6L7.2 15.4l-3.4.8.8-3.4 9.2-9.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
           </button>
@@ -788,8 +788,8 @@
       <div class="modal-body">
         <div class="fav-folder-bar" id="favFolderBar"></div>
         <div class="rp-parts-head" id="favItemsHead" style="display:none;margin-top:10px;">
-          <label class="checkbox-row"><input type="checkbox" id="favSelectAll" checked /><span>全选本页 (<span id="favItemsCount">0</span>)</span></label>
-          <label class="checkbox-row"><input type="checkbox" id="favCreatePl" checked /><span>自动建同名歌单</span></label>
+          <label class="checkbox-row"><input type="checkbox" id="favSelectAll" /><span>全选本页 (<span id="favItemsCount">0</span>)</span></label>
+          <label class="checkbox-row"><input type="checkbox" id="favCreatePl" /><span>自动建同名歌单</span></label>
         </div>
         <div class="rp-parts-list" id="favItemsList" style="margin-top:8px;max-height:260px;"></div>
         <div class="modal-footer" style="margin-top:12px;">

@@ -40,6 +40,18 @@ pub(crate) async fn security_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let path = req.uri().path();
+    let is_cover = path == "/api/img_proxy" || path.starts_with("/api/cover/");
+    let mut response = handle_request(state, req, next).await;
+    // 普通图片与匿名 CORS 请求共用 URL，连无 Origin 的响应也必须分开缓存。
+    let headers = response.headers_mut();
+    if is_cover || headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    response
+}
+
+async fn handle_request(state: Arc<AppState>, req: Request<Body>, next: Next) -> Response {
     let has_origin_header = req.headers().contains_key(header::ORIGIN);
     let origin = req
         .headers()
@@ -118,10 +130,6 @@ fn apply_cors_headers(headers: &mut HeaderMap, origin: &str, preflight: bool) {
     headers.insert(
         HeaderName::from_static("access-control-allow-methods"),
         HeaderValue::from_static(CORS_ALLOW_METHODS),
-    );
-    headers.insert(
-        HeaderName::from_static("vary"),
-        HeaderValue::from_static("Origin"),
     );
     if preflight {
         headers.insert(
@@ -345,6 +353,38 @@ fn decode_hex(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cover_responses_vary_by_origin_even_without_origin_header() {
+        use crate::{start_server, ServerConfig};
+
+        let dir = std::env::temp_dir().join(format!("biliwave-vary-{}", uuid::Uuid::new_v4()));
+        let token = SessionToken::generate().unwrap();
+        let config = ServerConfig::new(token.clone())
+            .with_app_paths(ServerConfig::portable_app_paths(&dir))
+            .with_credential_store(Arc::new(biliwave_core::MemoryCredentialStore::new()));
+        let server = start_server(config).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/api/img_proxy", "/api/cover/tr_1"] {
+            for with_origin in [false, true] {
+                let mut request = client
+                    .get(format!("{}{path}", server.base_url()))
+                    .header(TOKEN_HEADER, token.to_hex());
+                if with_origin {
+                    request = request.header(header::ORIGIN, server.base_url());
+                }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.headers()[header::VARY], "Origin", "{path}");
+                assert_eq!(
+                    response.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                    with_origin,
+                    "{path}"
+                );
+            }
+        }
+        server.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn query_param_decodes_names_and_values() {

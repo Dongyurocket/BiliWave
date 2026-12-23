@@ -110,3 +110,29 @@ interface BiliWaveCoreGateway {
         target: String = "android_arm64",
     ): UpdateCheckInfo
 }
+
+/** Use title-aware matching for generic parts while retaining manually supplied lyrics. */
+internal suspend fun BiliWaveCoreGateway.playbackLyrics(track: TrackItem, refresh: Boolean): LyricDocument {
+    if (track.isPreview) {
+        return getPreviewLyrics(track.bvid, track.cid, track.lyricsTitle, track.artist)
+    }
+    if (!track.hasGenericPartTitle()) return getLyrics(track.id, refresh)
+
+    // Saved lyrics carry the user's offset (including an explicit zero).
+    if (!refresh && track.lyricOffset != null) {
+        val saved = getLyrics(track.id)
+        if (saved.source == "custom") return saved
+    }
+    val offset = track.lyricOffset ?: 0.0
+    if (track.bvid.isNotBlank()) {
+        return getPreviewLyrics(track.bvid, track.cid, track.lyricsTitle, track.artist)
+            .copy(trackId = track.id, offsetSec = offset)
+    }
+    val match = searchLyrics(track.id, track.lyricsTitle).firstOrNull { it.lines.isNotEmpty() }
+    return LyricDocument(
+        trackId = track.id,
+        source = match?.source ?: "none",
+        offsetSec = offset,
+        lines = match?.lines.orEmpty(),
+    )
+}

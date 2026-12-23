@@ -25,14 +25,57 @@
   } = window.BiliWaveCore;
 
   const {
-    registerModal,
-    openModal,
     closeModal,
     closeTopModal,
     isAnyModalOpen,
-    confirmAction,
-    promptAction,
   } = window.BiliWaveModals;
+
+  function syncModalBackground() {
+    const blocked = isAnyModalOpen();
+    document.querySelector(".app-shell").inert = blocked;
+    $("playerDock").inert = blocked;
+    $("immersiveSheet").inert = blocked || !state.sheetOpen;
+  }
+
+  function registerModal(id, options = {}) {
+    // 遮罩、Escape 和关闭按钮共用此回调，在弹窗栈恢复焦点前解除 inert。
+    window.BiliWaveModals.registerModal(id, {
+      ...options,
+      onClose() {
+        syncModalBackground();
+        options.onClose?.();
+      },
+    });
+  }
+
+  function openModal(id, show = window.BiliWaveModals.openModal) {
+    closeAllPopovers();
+    if (state.queueDrawerOpen) closeQueueDrawer();
+    const opener = document.activeElement;
+    const result = show(id);
+    syncModalBackground();
+    const dialog = $(id);
+    dialog.tabIndex = -1;
+    const input = [...dialog.querySelectorAll('input[type="text"]:enabled, textarea:enabled')]
+      .find((el) => el.getClientRects().length);
+    (input || dialog).focus({ preventScroll: true });
+
+    // 确认和输入弹窗由公共模块自行注册及关闭。
+    if (result) {
+      return result.finally(() => {
+        syncModalBackground();
+        if (document.activeElement === document.body) opener?.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  function confirmAction(options) {
+    return openModal("confirmModal", () => window.BiliWaveModals.confirmAction(options));
+  }
+
+  function promptAction(options) {
+    return openModal("promptModal", () => window.BiliWaveModals.promptAction(options));
+  }
 
   const SORT_ORDER_VALUES = ["default", "added", "played", "title", "duration"];
   const SORT_ORDER_LABELS = {
@@ -1332,7 +1375,14 @@
 
   document.addEventListener("error", (e) => {
     if (e.target && e.target.tagName === "IMG") {
-      markImageFallback(e.target, true);
+      const img = e.target;
+      if ((img.id === "dockCoverImg" || img.id === "npCover") &&
+          img.crossOrigin === "anonymous" && img.hasAttribute("src")) {
+        img.removeAttribute("crossorigin");
+        img.src = img.src;
+        return;
+      }
+      markImageFallback(img, true);
     }
   }, true);
 
@@ -1527,6 +1577,33 @@
     return sameBvid[0] || null;
   }
 
+  const multiPartBvids = new Set();
+
+  async function resolveVideo(input) {
+    const result = await api("/api/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input }),
+    });
+    const bvid = result.items?.[0]?.bvid;
+    if (result.isMultiPart && bvid) {
+      multiPartBvids.add(bvid);
+      const current = getCurrentTrack();
+      if (current?.isPreview && current.bvid === bvid) {
+        renderDock();
+        renderSheet();
+      }
+    }
+    return result;
+  }
+
+  function playbackSubtitle(track) {
+    const multiPart = track.page > 1 || track.isMultiPart || multiPartBvids.has(track.bvid);
+    return track.isPreview && track.page > 0 && multiPart
+      ? `P${track.page} · ${track.artist}`
+      : track.artist;
+  }
+
   function previewTrackFromItem(item) {
     const bvid = item?.bvid || "";
     const cid = Number(item?.cid || 0);
@@ -1539,7 +1616,8 @@
       source: "bilibili",
       bvid,
       cid,
-      page: Number(item?.page || 1),
+      page: Number(item?.page ?? 1),
+      isMultiPart: item?.isMultiPart === true || item?.pageCount > 1 || item?.pages?.length > 1,
       title: item?.title || "未知曲目",
       artist: item?.artist || "未知歌手",
       album: "",
@@ -3489,7 +3567,7 @@
 
     // Show 16:9 Featured Art Cards Shelf only in "all" library view, with remembered collapse.
     // Batch C4: 按分组后的展示单元取前 4 项，合集整体只占 1 个位置，消除同封面霸屏。
-    const showFeatured = state.view === "all" && units.length > 0 && !state.search.trim();
+    const showFeatured = state.view === "all" && state.tracks.length > 2 && units.length > 0 && !state.search.trim();
     const featuredToggle = $("featuredToggleBtn");
     if (featuredToggle) {
       featuredToggle.textContent = state.featuredCollapsed ? "展开" : "收起";
@@ -3875,6 +3953,7 @@
     const sheet = $("immersiveSheet");
     sheet.classList.toggle("open", state.sheetOpen);
     document.body.classList.toggle("sheet-open", state.sheetOpen);
+    sheet.inert = !state.sheetOpen || isAnyModalOpen();
     sheet.setAttribute("aria-hidden", String(!state.sheetOpen));
 
     const card = $("artworkCard");
@@ -3919,7 +3998,7 @@
       $("trimEndLabel").textContent = "完整结尾";
     } else {
       $("npTitle").textContent = track.title;
-      $("npArtist").textContent = track.artist;
+      $("npArtist").textContent = playbackSubtitle(track);
       $("sheetEditTitleBtn").style.display = track.isPreview ? "none" : "grid";
       $("npAddLibraryBtn").style.display = track.isPreview ? "inline-flex" : "none";
       const q = track.quality || (track.source === "local" ? "本地音频" : "原盘直通");
@@ -3974,7 +4053,7 @@
     const img = $("dockCoverImg");
     if (track) {
       $("dockTitle").textContent = track.title;
-      $("dockArtist").textContent = track.artist;
+      $("dockArtist").textContent = playbackSubtitle(track);
       $("dockFavBtn").classList.toggle("active", !!track.favorite);
       $("dockAddLibraryBtn").style.display = track.isPreview ? "inline-flex" : "none";
       if (track.quality) {
@@ -4005,6 +4084,7 @@
       $("dockAddLibraryBtn").style.display = "none";
       $("dockFavBtn").classList.remove("active");
       img.dataset.tid = "";
+      img.removeAttribute("src");
       box.classList.remove("has-img");
       $("curTimeText").textContent = "0:00";
       $("durTimeText").textContent = "0:00";
@@ -4127,6 +4207,7 @@
       state.searchRemoteItems = [];
       state.searchRemoteHasMore = true;
       state.view = "bili_search";
+      $("stageScroll").scrollTop = 0;
       state.sheetOpen = false;
       clearSelectionState();
     }
@@ -4162,6 +4243,7 @@
   }
 
   async function fetchRecommendations(nextPage = false, append = false) {
+    if (!nextPage && !append) $("stageScroll").scrollTop = 0;
     const mySeq = ++recSeq;
     const targetPage = (nextPage || append) ? state.recPage + 1 : state.recPage;
     state.recLoading = true;
@@ -4513,11 +4595,7 @@
 
     let resolved = null;
     try {
-      resolved = await api("/api/resolve", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ input: bvid }),
-      });
+      resolved = await resolveVideo(bvid);
     } catch (_) {
       // 探测失败不阻断主流程：回退到原有的单条导入。
       return ensureLibraryTrackForItem(item, opts);
@@ -4572,6 +4650,7 @@
     clearSelectionState();
     clearLocalSearch(false);
     state.view = view;
+    $("stageScroll").scrollTop = 0;
     state.sheetOpen = false;
     if (view === "recommend" && !state.recItems.length) {
       fetchRecommendations(false);
@@ -5343,8 +5422,11 @@
     }
   });
 
-  $("dockCoverImg").addEventListener("load", () => updateAmbientFromImage($("dockCoverImg")));
-  $("npCover").addEventListener("load", () => updateAmbientFromImage($("npCover")));
+  for (const img of [$("dockCoverImg"), $("npCover")]) {
+    img.addEventListener("load", () => {
+      if (img.crossOrigin === "anonymous") updateAmbientFromImage(img);
+    });
+  }
 
   // Progress Bar Dragging — Preview during drag, single seek commit on release (W-04 / W-06)
   const progressTrack = $("progressTrack");
@@ -5888,14 +5970,10 @@
   // ===================== Bilibili Favorites Importer (W-08) =====================
 
   let favImportItems = [];
-  let favUncheckedKeys = new Set();
+  const favSelected = new Set();
   let favCurrentFolderId = null;
   let favCurrentFolderName = "";
   let favCurrentPage = 1;
-
-  function favItemKey(item, idx) {
-    return item.bvid ? `${item.bvid}_${item.cid || 0}_${item.page || 1}` : `idx_${idx}`;
-  }
 
   async function openFavImportModal() {
     const mySeq = ++favSeq;
@@ -5939,7 +6017,9 @@
     if (!append) {
       favCurrentPage = 1;
       favImportItems = [];
-      favUncheckedKeys = new Set();
+      favSelected.clear();
+      $("favSelectAll").checked = false;
+      $("favCreatePl").checked = false;
       renderPartListSkeleton($("favItemsList"), 5);
     }
     try {
@@ -5958,8 +6038,7 @@
       listEl.innerHTML = "";
       let allChecked = favImportItems.length > 0;
       favImportItems.forEach((it, i) => {
-        const key = favItemKey(it, i);
-        const isChecked = !favUncheckedKeys.has(key);
+        const isChecked = favSelected.has(i);
         if (!isChecked) allChecked = false;
         const row = document.createElement("label");
         row.className = "rp-part-item";
@@ -5970,9 +6049,9 @@
         `;
         const cb = row.querySelector(".fav-cb");
         cb.addEventListener("change", () => {
-          if (cb.checked) favUncheckedKeys.delete(key);
-          else favUncheckedKeys.add(key);
-          $("favSelectAll").checked = favUncheckedKeys.size === 0;
+          if (cb.checked) favSelected.add(i);
+          else favSelected.delete(i);
+          $("favSelectAll").checked = favSelected.size === favImportItems.length;
         });
         listEl.appendChild(row);
       });
@@ -6262,11 +6341,7 @@
       st.textContent = "正在解析最高音质音频流…";
       $("resolvePreview").style.display = "none";
       try {
-        const res = await api("/api/resolve", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ input: text }),
-        });
+        const res = await resolveVideo(text);
         state.resolvedBatch = res;
         st.style.display = "none";
         $("rpTitle").textContent = res.title;
@@ -6400,11 +6475,7 @@
   async function quickResolveAndPlay(raw) {
     try {
       showToast("正在解析链接…");
-      const res = await api("/api/resolve", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ input: raw }),
-      });
+      const res = await resolveVideo(raw);
       if (res.isMultiPart && !res.requestedPage) { openImportModal(raw); return; }
       const items = res.requestedPage ? res.items.filter((x) => x.page === res.requestedPage) : [res.items[0]];
       const data = await api("/api/tracks/import", {
@@ -6731,7 +6802,9 @@
   $("lufsTriggerBtn").onclick = (e) => {
     e.stopPropagation();
     const pop = $("lufsPopover");
-    pop.style.display = pop.style.display === "none" ? "block" : "none";
+    const open = pop.style.display === "none";
+    closeAllPopovers();
+    if (open) pop.style.display = "block";
   };
   document.querySelectorAll(".seg-btn[data-lufs]").forEach((btn) => {
     btn.onclick = () => {
@@ -6744,14 +6817,10 @@
 
   $("qnTriggerBtn").onclick = (e) => {
     e.stopPropagation();
-    const track = getCurrentTrack();
-    if (track && track.source === "local") return;
     const pop = $("qnPopover");
-    const isOpen = pop.style.display === "block";
-    if (isOpen) {
-      pop.style.display = "none";
-      $("qnTriggerBtn").classList.remove("open");
-    } else {
+    const open = pop.style.display === "none";
+    closeAllPopovers();
+    if (open && getCurrentTrack()?.source !== "local") {
       renderQnMenu();
       pop.style.display = "block";
       $("qnTriggerBtn").classList.add("open");
@@ -7407,6 +7476,7 @@
       }
       if (state.view === deletedId) {
         state.view = "all";
+        $("stageScroll").scrollTop = 0;
         clearSelectionState();
       }
       await loadLibrary();
@@ -7947,11 +8017,11 @@
   $("closeFavImportModalBtn").onclick = () => closeModal("favImportModal");
   $("favSelectAll").addEventListener("change", (e) => {
     const checked = e.target.checked;
-    favUncheckedKeys.clear();
-    if (!checked) {
-      favImportItems.forEach((it, i) => favUncheckedKeys.add(favItemKey(it, i)));
-    }
-    document.querySelectorAll(".fav-cb").forEach((cb) => (cb.checked = checked));
+    favSelected.clear();
+    document.querySelectorAll(".fav-cb").forEach((cb) => {
+      cb.checked = checked;
+      if (checked) favSelected.add(Number(cb.dataset.idx));
+    });
   });
   $("favLoadMoreBtn").onclick = () =>
     withBusy($("favLoadMoreBtn"), "加载中…", () =>
@@ -8014,6 +8084,7 @@
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (closeTopModal()) { e.preventDefault(); return; }
       if (resetDropOverlay()) { e.preventDefault(); return; }
       const qi = $("quickInput");
       if (document.activeElement === qi && qi.value) {
@@ -8023,7 +8094,6 @@
         return;
       }
       if (closeAllPopovers()) { e.preventDefault(); return; }
-      if (closeTopModal()) { e.preventDefault(); return; }
       if (state.queueDrawerOpen) {
         closeQueueDrawer();
         e.preventDefault();

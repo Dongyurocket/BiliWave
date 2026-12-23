@@ -269,6 +269,7 @@ fun BiliWaveFilterChip(
     modifier: Modifier = Modifier,
     leadingIcon: ImageVector? = null,
     usePrimaryFill: Boolean = false,
+    horizontalPadding: Dp = 12.dp,
 ) {
     val palette = BiliWaveTheme.colors
     val containerColor = when {
@@ -294,7 +295,7 @@ fun BiliWaveFilterChip(
         onClick = onClick,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = horizontalPadding, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -628,6 +629,32 @@ fun PlayingEqualizerOverlay(
     }
 }
 
+// Reserve the part label before ellipsizing a long collection title.
+@Composable
+internal fun CompactTrackTitle(
+    title: String,
+    suffix: String,
+    color: Color,
+    fontWeight: FontWeight,
+    modifier: Modifier = Modifier,
+) {
+    val style = MaterialTheme.typography.titleSmall
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = title.removeSuffix(suffix),
+            style = style,
+            fontWeight = fontWeight,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (suffix.isNotEmpty()) {
+            Text(text = suffix, style = style, fontWeight = fontWeight, color = color, maxLines = 1)
+        }
+    }
+}
+
 /**
  * 5. 全端唯一标准曲目行（覆盖 曲库 / 歌单 / 播放队列）：
  * - 标准模式：`48dp` 封面（`Radius.Sm`）+ `titleSmall` + `bodySmall` + 在播音律 + `44dp MoreVert`。
@@ -643,6 +670,7 @@ fun BiliWaveTrackRow(
     isPlayingCurrent: Boolean,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    titleSuffix: String = "",
     isCached: Boolean = false,
     isFavorite: Boolean = false,
     badgeText: String? = null,
@@ -721,13 +749,11 @@ fun BiliWaveTrackRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleSmall,
+                    CompactTrackTitle(
+                        title = title,
+                        suffix = titleSuffix,
                         fontWeight = if (isPlayingCurrent) FontWeight.SemiBold else FontWeight.Medium,
                         color = if (isPlayingCurrent) palette.onBrandSoft else palette.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     if (!badgeText.isNullOrBlank()) {
@@ -914,6 +940,8 @@ fun MediaCoverBox(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BiliWaveFeaturedMediaCard(
+    inLibrary: Boolean,
+    onAdd: () -> Unit,
     title: String,
     subtitle: String,
     coverUrl: String?,
@@ -946,17 +974,35 @@ fun BiliWaveFeaturedMediaCard(
         shadowElevation = palette.cardElevation,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            MediaCoverBox(
-                coverUrl = coverUrl,
-                cornerRadius = BiliWaveRadius.Md,
-                contentDescription = title,
-                durationLabel = durationLabel,
-                isPlaying = isPlaying,
-                showCornerPlayBadge = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1.6f),
-            )
+            Box {
+                MediaCoverBox(
+                    coverUrl = coverUrl,
+                    cornerRadius = BiliWaveRadius.Md,
+                    contentDescription = title,
+                    durationLabel = durationLabel,
+                    isPlaying = isPlaying,
+                    showCornerPlayBadge = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1.6f),
+                )
+                IconButton(
+                    onClick = { if (!inLibrary) onAdd() },
+                    modifier = Modifier.align(Alignment.TopEnd).size(48.dp),
+                ) {
+                    Box(
+                        modifier = Modifier.size(32.dp).background(Color.Black.copy(alpha = 0.58f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (inLibrary) Icons.Rounded.Check else Icons.Rounded.Add,
+                            contentDescription = if (inLibrary) "已在曲库" else "加入曲库",
+                            tint = if (inLibrary) palette.accentSuccess else Color.White,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                }
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

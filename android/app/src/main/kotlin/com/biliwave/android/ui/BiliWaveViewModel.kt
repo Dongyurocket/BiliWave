@@ -37,7 +37,10 @@ import com.biliwave.android.core.TrackPatch
 import com.biliwave.android.core.UniffiCoreGateway
 import com.biliwave.android.core.UpdateCheckInfo
 import com.biliwave.android.core.UpSortOrder
+import com.biliwave.android.core.cleanSongTitle
 import com.biliwave.android.core.findLibraryTrackFor
+import com.biliwave.android.core.lyricsTitle
+import com.biliwave.android.core.playbackLyrics
 import com.biliwave.android.core.identityKey
 import com.biliwave.android.core.previewTrackId
 import com.biliwave.android.core.toImportInput
@@ -221,6 +224,7 @@ data class BiliWaveUiState(
     val favSelectedKeys: Set<String> = emptySet(),
     // Import dialog (manual or via ACTION_SEND share intent)
     val showImportDialog: Boolean = false,
+    val importAutoPlay: Boolean = false,
     val importInputText: String = "",
     val resolvedCandidates: List<ResolvedBiliCandidate> = emptyList(),
     val resolveSessionId: Long = 0L,
@@ -269,6 +273,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun setThemeMode(mode: AppThemeMode) {
         app.themePreferences.setThemeMode(mode)
+    }
+
+    fun setListSwipeGesturesEnabled(enabled: Boolean) {
+        app.themePreferences.setListSwipeGesturesEnabled(enabled)
     }
 
     fun setDynamicColor(enabled: Boolean) {
@@ -708,24 +716,26 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             pendingShareText = extracted
             return
         }
-        _uiState.update {
-            it.copy(
-                selectedTab = MainTab.LIBRARY,
-                showImportDialog = true,
-                importInputText = extracted,
-                resolvedCandidates = emptyList(),
-                resolveSessionId = it.resolveSessionId + 1L,
-            )
-        }
+        openImportDialog(prefill = extracted, selectLibrary = true)
         resolveImportUrl(extracted)
     }
 
-    fun openImportDialog(prefill: String = "") {
+    fun openImportDialog(
+        prefill: String = "",
+        selectLibrary: Boolean = false,
+        autoPlay: Boolean = playbackController.state.value.currentTrack == null,
+        candidates: List<ResolvedBiliCandidate> = emptyList(),
+    ) {
+        resolveJob?.cancel()
+        resolveRequestId.incrementAndGet()
         _uiState.update {
             it.copy(
+                selectedTab = if (selectLibrary) MainTab.LIBRARY else it.selectedTab,
                 showImportDialog = true,
+                importAutoPlay = autoPlay,
                 importInputText = prefill,
-                resolvedCandidates = emptyList(),
+                resolvedCandidates = candidates,
+                isResolving = false,
                 resolveSessionId = it.resolveSessionId + 1L,
             )
         }
@@ -776,7 +786,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         selectedCandidates: List<ResolvedBiliCandidate> = _uiState.value.resolvedCandidates,
         newPlaylistName: String? = null,
         customAlbumTitle: String? = null,
-        autoPlay: Boolean = true,
+        autoPlay: Boolean = _uiState.value.importAutoPlay,
     ) {
         if (selectedCandidates.isEmpty()) {
             postError("请至少勾选 1 首曲目")
@@ -812,7 +822,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         resolvedCandidates = emptyList(),
                     )
                 }
-                if (autoPlay && added.isNotEmpty()) {
+                if (autoPlay && added.isNotEmpty() && playbackController.state.value.currentTrack == null) {
                     val createdPl = cleanPlaylistName?.let { name ->
                         snapshot.playlists.firstOrNull { it.name == name }
                     }
@@ -831,7 +841,9 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         val source = createdPl?.let { QueueSource.playlist(it.id, it.name) }
                             ?: QueueSource.imported()
                         val modeOverride = consumeQueueStartModeOverride(playlistDefaultMode = null)
-                        playbackController.playQueue(added, 0, source = source, playModeOverride = modeOverride)
+                        val byId = snapshot.tracks.associateBy { it.id }
+                        val imported = added.map { byId[it.id] ?: it }
+                        playbackController.playQueue(imported, 0, source = source, playModeOverride = modeOverride)
                     }
                 }
                 val plSuffix = cleanPlaylistName?.let { "并创建歌单「$it」" }.orEmpty()
@@ -1054,15 +1066,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         null
                     }
                     if (resolved != null && resolved.size > 1) {
-                        _uiState.update {
-                            it.copy(
-                                showImportDialog = true,
-                                importInputText = item.bvid,
-                                resolvedCandidates = resolved,
-                                resolveSessionId = it.resolveSessionId + 1L,
-                                isResolving = false,
-                            )
-                        }
+                        openImportDialog(prefill = item.bvid, autoPlay = false, candidates = resolved)
                         return@runCatchingNonCancellation
                     }
                     if (resolved != null && resolved.size == 1) {
@@ -1371,14 +1375,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun openImportResolverFromDiscover(input: String) {
         val clean = input.trim()
         if (clean.isEmpty()) return
-        _uiState.update {
-            it.copy(
-                showImportDialog = true,
-                importInputText = clean,
-                resolvedCandidates = emptyList(),
-                resolveSessionId = it.resolveSessionId + 1L,
-            )
-        }
+        openImportDialog(prefill = clean, autoPlay = false)
         resolveImportUrl(clean)
     }
 
@@ -1545,14 +1542,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             postMessage("仅 B 站多 P 合集支持检查并补齐分 P", NoticeTone.INFO)
             return
         }
-        _uiState.update {
-            it.copy(
-                showImportDialog = true,
-                importInputText = collection.bvid,
-                resolvedCandidates = emptyList(),
-                resolveSessionId = it.resolveSessionId + 1L,
-            )
-        }
+        openImportDialog(prefill = collection.bvid, autoPlay = false)
         resolveImportUrl(collection.bvid)
     }
 
@@ -1962,7 +1952,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             postMessage("试听曲目请先加入曲库后再搜索替换歌词", NoticeTone.INFO)
             return
         }
-        val q = query.trim().ifEmpty { track.title }
+        val q = query.trim().ifEmpty { track.lyricsTitle }
         lyricSearchJob?.cancel()
         val reqId = lyricSearchRequestId.incrementAndGet()
         lyricSearchJob = viewModelScope.launch {
@@ -2031,19 +2021,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         val track = playbackController.state.value.currentTrack ?: return
         viewModelScope.launch {
             runCatchingNonCancellation {
+                if (!track.isPreview) gateway.deleteLyrics(track.id)
+                val fresh = gateway.playbackLyrics(track, refresh = true)
+                playbackController.applySavedLyrics(fresh)
                 if (track.isPreview) {
-                    val fresh = gateway.getPreviewLyrics(
-                        bvid = track.bvid,
-                        cid = track.cid,
-                        title = track.title,
-                        artist = track.artist,
-                    )
-                    playbackController.applySavedLyrics(fresh)
                     postSuccess(if (fresh.lines.isNotEmpty()) "已重新获取试听歌词" else "暂无匹配歌词")
                 } else {
-                    gateway.deleteLyrics(track.id)
-                    val fresh = gateway.getLyrics(track.id, refresh = true)
-                    playbackController.applySavedLyrics(fresh)
                     postSuccess(if (fresh.lines.isNotEmpty()) "已重新匹配歌词" else "已清除自定义歌词")
                 }
             }.onFailure { err ->
@@ -2359,29 +2342,21 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             runCatchingNonCancellation {
-                val nextItems = gateway.getDiscoverFeed(
-                    category = request.mode.wireValue,
-                    page = targetPage,
-                    upMid = request.upMid,
-                    order = request.order.wireValue,
-                )
-                if (nextItems.isNotEmpty()) {
-                    targetPage to nextItems
-                } else {
-                    val wrapped = gateway.getDiscoverFeed(
+                loadDiscoverBatch(targetPage) { page ->
+                    gateway.getDiscoverFeed(
                         category = request.mode.wireValue,
-                        page = 1,
+                        page = page,
                         upMid = request.upMid,
                         order = request.order.wireValue,
                     )
-                    1 to wrapped
                 }
             }
                 .onSuccess { (effectivePage, list) ->
                     if (discoverRequestId.get() != reqId) return@launch
+                    val hasNewItems = hasNewRecommendations(_uiState.value.discoverItems, list)
                     _uiState.update {
                         it.copy(
-                            discoverItems = list,
+                            discoverItems = list.ifEmpty { it.discoverItems },
                             discoverPage = effectivePage,
                             isLoadingDiscover = false,
                             hasMoreDiscover = list.isNotEmpty(),
@@ -2389,6 +2364,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             discoverLoadMoreError = null,
                         )
                     }
+                    if (!hasNewItems) postMessage("暂无更多新推荐")
                 }
                 .onFailure { err ->
                     if (discoverRequestId.get() != reqId) return@launch
@@ -3504,6 +3480,19 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
+        internal suspend fun loadDiscoverBatch(
+            targetPage: Int,
+            fetch: suspend (Int) -> List<DiscoverItem>,
+        ): Pair<Int, List<DiscoverItem>> {
+            val next = fetch(targetPage)
+            return if (next.isEmpty()) 1 to fetch(1) else targetPage to next
+        }
+
+        internal fun hasNewRecommendations(current: List<DiscoverItem>, incoming: List<DiscoverItem>): Boolean {
+            val known = current.mapTo(hashSetOf()) { it.identityKey() }
+            return incoming.any { it.identityKey() !in known }
+        }
+
         /**
          * Clears stale Discover list items and resets pagination on channel/UP/sort switch (`LD-12`)
          * so old items never linger if the new channel request fails.
@@ -3531,11 +3520,6 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         internal fun shouldAutoRetryDiscoverOnTabSelect(state: BiliWaveUiState): Boolean =
             state.discoverItems.isEmpty() && state.discoverError != null && !state.isLoadingDiscover
 
-        private val SONG_BRACKET_REGEX = Regex("《([^》]{1,48})》")
-        private val REMOVE_TAGS_REGEX = Regex(
-            "(?i)【[^】]*】|\\[[^\\]]*\\]|（[^）]*(?:无损|Hi-?Res|音质|歌词|现场|Live|MV|翻唱)[^）]*）",
-        )
-        private val TRIM_SEPARATORS_REGEX = Regex("^[\\s\\-–—|｜·]+|[\\s\\-–—|｜·]+$")
         private val SINGER_AFTER_BRACKET_REGEX = Regex(
             """》\s*[\-–—|｜]\s*([^\s\-–—|｜‘'"【(（]{1,28})""",
         )
@@ -3741,14 +3725,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         fun smartExtractMeta(rawTitle: String, rawArtist: String): Pair<String, String> {
             val title = rawTitle.trim()
             val artist = rawArtist.trim()
-            val songMatch = SONG_BRACKET_REGEX.find(title)
-            val song = if (songMatch != null) {
-                songMatch.groupValues[1].trim()
-            } else {
-                val withoutTags = REMOVE_TAGS_REGEX.replace(title, "")
-                val cleaned = TRIM_SEPARATORS_REGEX.replace(withoutTags, "").trim()
-                if (cleaned.isEmpty()) title else cleaned
-            }
+            val song = cleanSongTitle(title)
             var singer = artist
             val afterBracket = SINGER_AFTER_BRACKET_REGEX.find(title)?.groupValues?.getOrNull(1)?.trim()
             if (!afterBracket.isNullOrEmpty()) {

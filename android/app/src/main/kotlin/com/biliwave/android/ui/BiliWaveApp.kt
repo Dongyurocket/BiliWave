@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,6 +80,7 @@ import com.biliwave.android.playback.QueueSourceType
 import com.biliwave.android.ui.components.BiliWaveModalSheet
 import com.biliwave.android.ui.components.BiliWaveToastBanner
 import com.biliwave.android.ui.components.FullNowPlayingSheet
+import com.biliwave.android.ui.components.LocalListSwipeGesturesEnabled
 import com.biliwave.android.ui.components.MiniPlayerBar
 import com.biliwave.android.ui.components.PlaybackQueueBottomSheet
 import com.biliwave.android.ui.components.ToastNoticePolicy
@@ -252,7 +254,9 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                     }
                 }
             }
-            is CoreInitState.Ready -> {
+            is CoreInitState.Ready -> CompositionLocalProvider(
+                LocalListSwipeGesturesEnabled provides themePref.listSwipeGesturesEnabled,
+            ) {
                 Scaffold(
                     containerColor = Color.Transparent,
                     bottomBar = {
@@ -338,6 +342,8 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                             MainTab.LIBRARY -> LibraryScreen(
                                 state = state,
                                 currentTrackId = playback.currentTrack?.id,
+                                isPlaying = playback.isPlaying,
+                                onTogglePlayPause = { viewModel.playbackController.togglePlayPause() },
                                 listState = libraryListState,
                                 onSwipeActive = onSwipeActive,
                                 onPlayTrack = viewModel::playTrack,
@@ -459,6 +465,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 themePreference = themePref,
                                 onSelectThemeMode = viewModel::setThemeMode,
                                 onToggleDynamicColor = viewModel::setDynamicColor,
+                                onToggleListSwipe = viewModel::setListSwipeGesturesEnabled,
                                 onStartQrLogin = viewModel::startQrLogin,
                                 onPollQrLogin = viewModel::pollQrLogin,
                                 onRetryQrLogin = viewModel::retryQrLogin,
@@ -553,7 +560,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 selectedCandidates = selected,
                                 newPlaylistName = playlistName,
                                 customAlbumTitle = customAlbum,
-                                autoPlay = true,
+                                autoPlay = state.importAutoPlay,
                             )
                         },
                     )

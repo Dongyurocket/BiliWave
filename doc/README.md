@@ -7,7 +7,7 @@
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
 - [GLOSSARY.md](../GLOSSARY.md) — Windows 与 Android 双端共享领域术语表（含三列表与 4 态播放模式定义）
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.6.0` → `[Unreleased]`）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v2.6.1` → `[Unreleased]`）
 
 ## 架构决策（ADR）与交付记录
 
@@ -26,6 +26,8 @@
 - （当前无进行中专题规划）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
+
+- [2026-12-23-live-ui-gesture-logic-audit-plan.md](plan/2026-12-23-live-ui-gesture-logic-audit-plan.md) — 双端实机/模拟器 UI、手势与播放逻辑深度审计及 22 项缺陷分批整改方案（Batch R1–R4 及双端实拍验收全部通过，随 `v2.6.1` 发布）
 
 - [2026-12-23-full-audit-login-discover-ui-remediation-plan.md](plan/2026-12-23-full-audit-login-discover-ui-remediation-plan.md) — 全端深度审计（84 条已核验缺陷）、安卓登录/发现页根治、安卓全端 UI 统一重塑（"BiliWave Tactile Depth"）与双端安全/稳定性/CI 分批修复规划（Batch 1–6 及双架构 `.so`/APK 已完成离线验收，随 `v2.6.0` 发布）
 
