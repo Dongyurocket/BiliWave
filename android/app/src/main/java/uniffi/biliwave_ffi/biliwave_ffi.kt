@@ -796,6 +796,12 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -847,11 +853,15 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_cache_stats_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_collection_items_v2_json(`ptr`: Pointer,`mediaId`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`upperMid`: RustBuffer.ByValue,`page`: Int,`fetchAll`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_discover_feed_json(`ptr`: Pointer,`mode`: RustBuffer.ByValue,`page`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_discover_feed_v2_json(`ptr`: Pointer,`mode`: RustBuffer.ByValue,`page`: Long,`upMid`: RustBuffer.ByValue,`order`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_folders_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_folders_v2_json(`ptr`: Pointer,`includeCollected`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_items_json(`ptr`: Pointer,`folderId`: Long,`page`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -882,6 +892,8 @@ internal interface UniffiLib : Library {
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_audio_stream_fresh_json(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,`forceRefresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_audio_stream_json(`ptr`: Pointer,`trackId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_bilibili_input_v2_json(`ptr`: Pointer,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_bilibili_url_json(`ptr`: Pointer,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1039,11 +1051,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_cache_stats_json(
     ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_collection_items_v2_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_discover_feed_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_discover_feed_v2_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_folders_json(
+    ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_folders_v2_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_items_json(
     ): Short
@@ -1074,6 +1090,8 @@ internal interface UniffiLib : Library {
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_audio_stream_fresh_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_audio_stream_json(
+    ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_input_v2_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_url_json(
     ): Short
@@ -1151,6 +1169,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_cache_stats_json() != 55413.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_collection_items_v2_json() != 16428.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_discover_feed_json() != 5288.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1158,6 +1179,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_folders_json() != 14897.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_folders_v2_json() != 40288.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_items_json() != 26975.toShort()) {
@@ -1203,6 +1227,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_audio_stream_json() != 59139.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_input_v2_json() != 3438.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_url_json() != 58330.toShort()) {
@@ -1669,6 +1696,12 @@ public interface BiliWaveFfiCoreInterface {
     fun `getCacheStatsJson`(): kotlin.String
     
     /**
+     * Lists items inside a created favorite folder, collected folder, or subscribed season
+     * (`{"items": [...], "hasMore": bool}`), supporting both single-page pagination and `fetch_all`.
+     */
+    fun `getCollectionItemsV2Json`(`mediaId`: kotlin.String, `kind`: kotlin.String, `upperMid`: kotlin.Long?, `page`: kotlin.UInt, `fetchAll`: kotlin.Boolean): kotlin.String
+    
+    /**
      * Fetches discover/recommend feed from Bilibili.
      */
     fun `getDiscoverFeedJson`(`mode`: kotlin.String, `page`: kotlin.Long): kotlin.String
@@ -1682,6 +1715,12 @@ public interface BiliWaveFfiCoreInterface {
      * Lists authenticated user's Bilibili favorite folders.
      */
     fun `getFavoriteFoldersJson`(): kotlin.String
+    
+    /**
+     * Lists authenticated user's Bilibili favorite folders and optionally subscribed collections/folders
+     * (`{"folders": [...], "collectedFolders": [...]}`), matching desktop `handlers/extras.rs::fav_folders`.
+     */
+    fun `getFavoriteFoldersV2Json`(`includeCollected`: kotlin.Boolean): kotlin.String
     
     /**
      * Lists items inside a Bilibili favorite folder.
@@ -1769,6 +1808,16 @@ public interface BiliWaveFfiCoreInterface {
      * [`Self::resolve_audio_stream_fresh_json`] with `force_refresh = false`.
      */
     fun `resolveAudioStreamJson`(`trackId`: kotlin.String): kotlin.String
+    
+    /**
+     * Resolves Bilibili input with the full 4-stage pipeline matching desktop `handlers/extras.rs::resolve`:
+     * 1) Collection / favorite / series link (`extract_collection_ref` -> `resolve_collection_ref`);
+     * 2) Batch multi-line / multi-token links (`extract_batch_video_inputs` len >= 2 -> `resolve_batch_inputs`,
+     * falling back to `resolve_view` when only 1 non-collection video succeeded so `requestedPage` & `season` are preserved);
+     * 3) Single / multi-part video (`extract_bvid_and_page` -> `resolve_view`, including `ugc_season` probe & `requestedPage`).
+     * Returns full serialized `ResolveResult` JSON with `"requestedPage"` (`null` or page number).
+     */
+    fun `resolveBilibiliInputV2Json`(`input`: kotlin.String): kotlin.String
     
     /**
      * Resolves a Bilibili URL, `b23.tv` short link, or BV/av identifier into candidates JSON.
@@ -2140,6 +2189,23 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
+     * Lists items inside a created favorite folder, collected folder, or subscribed season
+     * (`{"items": [...], "hasMore": bool}`), supporting both single-page pagination and `fetch_all`.
+     */
+    @Throws(FfiException::class)override fun `getCollectionItemsV2Json`(`mediaId`: kotlin.String, `kind`: kotlin.String, `upperMid`: kotlin.Long?, `page`: kotlin.UInt, `fetchAll`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_get_collection_items_v2_json(
+        it, FfiConverterString.lower(`mediaId`),FfiConverterString.lower(`kind`),FfiConverterOptionalLong.lower(`upperMid`),FfiConverterUInt.lower(`page`),FfiConverterBoolean.lower(`fetchAll`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Fetches discover/recommend feed from Bilibili.
      */
     @Throws(FfiException::class)override fun `getDiscoverFeedJson`(`mode`: kotlin.String, `page`: kotlin.Long): kotlin.String {
@@ -2180,6 +2246,23 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_folders_json(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists authenticated user's Bilibili favorite folders and optionally subscribed collections/folders
+     * (`{"folders": [...], "collectedFolders": [...]}`), matching desktop `handlers/extras.rs::fav_folders`.
+     */
+    @Throws(FfiException::class)override fun `getFavoriteFoldersV2Json`(`includeCollected`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_get_favorite_folders_v2_json(
+        it, FfiConverterBoolean.lower(`includeCollected`),_status)
 }
     }
     )
@@ -2432,6 +2515,27 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_audio_stream_json(
         it, FfiConverterString.lower(`trackId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Resolves Bilibili input with the full 4-stage pipeline matching desktop `handlers/extras.rs::resolve`:
+     * 1) Collection / favorite / series link (`extract_collection_ref` -> `resolve_collection_ref`);
+     * 2) Batch multi-line / multi-token links (`extract_batch_video_inputs` len >= 2 -> `resolve_batch_inputs`,
+     * falling back to `resolve_view` when only 1 non-collection video succeeded so `requestedPage` & `season` are preserved);
+     * 3) Single / multi-part video (`extract_bvid_and_page` -> `resolve_view`, including `ugc_season` probe & `requestedPage`).
+     * Returns full serialized `ResolveResult` JSON with `"requestedPage"` (`null` or page number).
+     */
+    @Throws(FfiException::class)override fun `resolveBilibiliInputV2Json`(`input`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_resolve_bilibili_input_v2_json(
+        it, FfiConverterString.lower(`input`),_status)
 }
     }
     )
@@ -2694,6 +2798,38 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalLong: FfiConverterRustBuffer<kotlin.Long?> {
+    override fun read(buf: ByteBuffer): kotlin.Long? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterLong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Long?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterLong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Long?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterLong.write(value, buf)
+        }
+    }
 }
 
 

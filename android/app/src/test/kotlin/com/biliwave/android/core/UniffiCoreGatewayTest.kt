@@ -320,6 +320,253 @@ class UniffiCoreGatewayTest {
     }
 
     @Test
+    fun subscribedCollectionsAndResolveInputV2DecodeRustFfiPayloads() = runTest {
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val capturedIncludeCollected = mutableListOf<Boolean>()
+        val capturedCollectionArgs = mutableListOf<List<Any?>>()
+        var capturedResolveInput = ""
+        val fakeNative = fakeFfiCore { method, args ->
+            when {
+                method == "coreVersion" -> "biliwave-core 3.1.0 (test)"
+                method == "setCredentials" -> Unit
+                method == "getFavoriteFoldersV2Json" -> {
+                    val include = args[0] as Boolean
+                    capturedIncludeCollected += include
+                    if (include) {
+                        """
+                        {
+                          "folders": [
+                            { "id": 1001, "title": "我的默认收藏夹", "count": 12 }
+                          ],
+                          "collectedFolders": [
+                            { "id": 1001, "title": "追更钢琴合集", "count": 24, "kind": "season",
+                              "upperName": "钢琴UP", "upperMid": 88001, "cover": "https://i0.hdslb.com/season.jpg" },
+                            { "id": 2002, "title": "订阅他人收藏夹", "count": 8, "kind": "collected_folder",
+                              "upperName": "歌单君", "upperMid": 88002 },
+                            { "id": 3003, "title": "该合集已失效", "count": 0, "kind": "season", "invalid": true }
+                          ]
+                        }
+                        """.trimIndent()
+                    } else {
+                        """{"folders": [{ "id": 1001, "title": "我的默认收藏夹", "count": 12 }], "collectedFolders": []}"""
+                    }
+                }
+                method.startsWith("getCollectionItemsV2Json") -> {
+                    val pageArg = when (val raw = args[3]) {
+                        is UInt -> raw
+                        is Int -> raw.toUInt()
+                        else -> error("Unexpected page arg type: $raw")
+                    }
+                    capturedCollectionArgs.add(listOf(args[0], args[1], args[2], pageArg, args[4]))
+                    val fetchAll = args[4] as Boolean
+                    if (fetchAll) {
+                        """
+                        {
+                          "items": [
+                            { "source": "bilibili", "bvid": "BV1SEASON001", "cid": 51001, "page": 1, "title": "第一乐章", "artist": "交响UP", "duration": 300 },
+                            { "source": "bilibili", "bvid": "BV1SEASON002", "cid": 51002, "page": 1, "title": "第二乐章", "artist": "交响UP", "duration": 320 }
+                          ],
+                          "hasMore": false
+                        }
+                        """.trimIndent()
+                    } else {
+                        """
+                        {
+                          "items": [
+                            { "source": "bilibili", "bvid": "BV1SEASON001", "cid": 51001, "page": 1, "title": "第一乐章", "artist": "交响UP", "duration": 300 }
+                          ],
+                          "hasMore": true
+                        }
+                        """.trimIndent()
+                    }
+                }
+                method == "resolveBilibiliInputV2Json" -> {
+                    capturedResolveInput = args[0] as String
+                    """
+                    {
+                      "title": "带合集单视频",
+                      "artist": "单曲UP",
+                      "cover": "https://i0.hdslb.com/single.jpg",
+                      "isMultiPart": true,
+                      "items": [
+                        { "source": "bilibili", "bvid": "BV1SINGLE001", "cid": 71001, "page": 1, "title": "第一P", "artist": "单曲UP",
+                          "album": "带合集单视频", "cover": "https://i0.hdslb.com/single.jpg", "duration": 200,
+                          "sourceUrl": "https://www.bilibili.com/video/BV1SINGLE001?p=1" },
+                        { "source": "bilibili", "bvid": "BV1SINGLE001", "cid": 71002, "page": 2, "title": "第二P", "artist": "单曲UP",
+                          "album": "带合集单视频", "cover": "https://i0.hdslb.com/single.jpg", "duration": 220,
+                          "sourceUrl": "https://www.bilibili.com/video/BV1SINGLE001?p=2" }
+                      ],
+                      "season": {
+                        "seasonId": 9901,
+                        "collectionId": "bili_season_9901",
+                        "title": "所属UGC合集",
+                        "artist": "单曲UP",
+                        "cover": "https://i0.hdslb.com/ugc.jpg",
+                        "items": [
+                          { "source": "bilibili", "bvid": "BV1SINGLE001", "cid": 71001, "page": 1, "title": "合集EP1", "artist": "单曲UP",
+                            "cover": "", "duration": 200, "sourceUrl": "https://www.bilibili.com/video/BV1SINGLE001",
+                            "collectionId": "bili_season_9901", "collectionTitle": "所属UGC合集" },
+                          { "source": "bilibili", "bvid": "BV1SINGLE002", "cid": 72001, "page": 2, "title": "合集EP2", "artist": "单曲UP",
+                            "cover": "", "duration": 230, "sourceUrl": "https://www.bilibili.com/video/BV1SINGLE002",
+                            "collectionId": "bili_season_9901", "collectionTitle": "所属UGC合集" }
+                        ]
+                      },
+                      "requestedPage": 2
+                    }
+                    """.trimIndent()
+                }
+                else -> error("Unexpected FFI call: $method")
+            }
+        }
+        val gw = UniffiCoreGateway(
+            credentialStore = credStore,
+            fallback = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false),
+            allowFallbackOnNativeFailure = false,
+            nativeCoreFactory = { _, _ -> fakeNative },
+        )
+        gw.initPaths("/tmp/data", "/tmp/cache")
+        assertTrue(gw.isUsingNativeCore())
+
+        // 1. Favorite folders V2: created-only and created + collected bundles.
+        val createdOnly = gw.getFavoriteFoldersV2(includeCollected = false)
+        assertEquals(1, createdOnly.folders.size)
+        assertTrue(createdOnly.collectedFolders.isEmpty())
+
+        val bundle = gw.getFavoriteFoldersV2(includeCollected = true)
+        assertEquals(listOf(false, true), capturedIncludeCollected)
+        val created = bundle.folders.single()
+        assertEquals(1001L, created.id)
+        assertEquals(1001L, created.mediaId)
+        assertEquals(12, created.mediaCount)
+        assertEquals(FavFolderKind.CREATED, created.resolvedKind)
+        assertFalse(created.isCollected)
+        assertEquals(3, bundle.collectedFolders.size)
+        val season = bundle.collectedFolders[0]
+        assertEquals(FavFolderKind.SEASON, season.resolvedKind)
+        assertEquals("钢琴UP", season.upperName)
+        assertEquals(88001L, season.upperMid)
+        assertEquals("https://i0.hdslb.com/season.jpg", season.cover)
+        assertEquals("bili_season_1001", season.collectionId)
+        assertEquals(FavFolderKind.COLLECTED_FOLDER, bundle.collectedFolders[1].resolvedKind)
+        assertTrue(bundle.collectedFolders[2].invalid)
+        // Same numeric id across kinds must not collide in compositeKey.
+        assertTrue(created.compositeKey != season.compositeKey)
+        assertEquals(4, bundle.merged().size)
+
+        // 2. Collection items V2: single season page (hasMore) and fetchAll (hasMore forced false).
+        val seasonPage = gw.getCollectionItemsV2(
+            mediaId = 8888L,
+            kind = FavFolderKind.SEASON,
+            upperMid = 66001L,
+            page = 2,
+            fetchAll = false,
+        )
+        assertEquals(listOf<Any?>("8888", "season", 66001L, 2u, false), capturedCollectionArgs[0])
+        assertTrue(seasonPage.hasMore)
+        assertEquals("BV1SEASON001", seasonPage.items.single().bvid)
+        assertEquals(51001L, seasonPage.items.single().cid)
+
+        val seasonAll = gw.getCollectionItemsV2(
+            mediaId = 8888L,
+            kind = FavFolderKind.SEASON,
+            upperMid = 66001L,
+            fetchAll = true,
+        )
+        assertEquals(listOf<Any?>("8888", "season", 66001L, 1u, true), capturedCollectionArgs[1])
+        assertFalse(seasonAll.hasMore)
+        assertEquals(listOf("BV1SEASON001", "BV1SEASON002"), seasonAll.items.map { it.bvid })
+
+        // Created folder with non-positive upperMid sends null + "created" wire kind.
+        gw.getCollectionItemsV2(mediaId = 1001L, kind = FavFolderKind.CREATED, upperMid = 0L, page = 0)
+        assertEquals(listOf<Any?>("1001", "created", null, 1u, false), capturedCollectionArgs[2])
+
+        // 3. Resolve input V2: full ResolveResult + requestedPage + ugc_season.
+        val outcome = gw.resolveBilibiliInputV2("https://www.bilibili.com/video/BV1SINGLE001?p=2")
+        assertEquals("https://www.bilibili.com/video/BV1SINGLE001?p=2", capturedResolveInput)
+        assertEquals("带合集单视频", outcome.title)
+        assertTrue(outcome.isMultiPart)
+        assertEquals(2, outcome.requestedPage)
+        assertNull(outcome.collectionKind)
+        assertNull(outcome.collectionId)
+        assertEquals(2, outcome.items.size)
+        assertEquals(71002L, outcome.items[1].cid)
+        assertEquals("带合集单视频", outcome.items[1].album)
+        val resolvedSeason = outcome.season
+        assertNotNull(resolvedSeason)
+        assertEquals(9901L, resolvedSeason!!.seasonId)
+        assertEquals("bili_season_9901", resolvedSeason.collectionId)
+        assertEquals(2, resolvedSeason.items.size)
+        assertEquals("bili_season_9901", resolvedSeason.items[1].collectionId)
+        assertEquals("所属UGC合集", resolvedSeason.items[1].collectionTitle)
+        assertTrue(outcome.hasSeasonOption)
+    }
+
+    @Test
+    fun resolveInputV2DecodesCollectionAndBatchPayloads() = runTest {
+        val credStore = AndroidKeystoreCredentialStore(
+            storage = InMemoryEncryptedStorage(),
+            cipher = InMemoryAesGcmCipherBackend(),
+        )
+        val fakeNative = fakeFfiCore { method, args ->
+            when (method) {
+                "coreVersion" -> "biliwave-core 3.1.0 (test)"
+                "setCredentials" -> Unit
+                "resolveBilibiliInputV2Json" -> when (args[0] as String) {
+                    "collection" -> """
+                        {
+                          "title": "空间合集精选", "artist": "合集UP", "cover": "", "isMultiPart": true,
+                          "collectionId": "bili_season_8888", "collectionKind": "season",
+                          "items": [
+                            { "source": "bilibili", "bvid": "BV1COLITEM001", "cid": 61001, "page": 1, "title": "合集首曲",
+                              "artist": "合集UP", "cover": "", "duration": 200, "sourceUrl": "",
+                              "collectionId": "bili_season_8888", "collectionTitle": "空间合集精选" }
+                          ],
+                          "requestedPage": null
+                        }
+                    """.trimIndent()
+                    "batch" -> """
+                        {
+                          "title": "批量导入（共 2 首曲目）", "artist": "", "cover": "", "isMultiPart": true,
+                          "collectionKind": "batch",
+                          "items": [
+                            { "source": "bilibili", "bvid": "BV1A", "cid": 1, "page": 1, "title": "A", "artist": "X", "cover": "", "duration": 1, "sourceUrl": "" },
+                            { "source": "bilibili", "bvid": "BV1B", "cid": 2, "page": 1, "title": "B", "artist": "Y", "cover": "", "duration": 2, "sourceUrl": "" }
+                          ],
+                          "requestedPage": null
+                        }
+                    """.trimIndent()
+                    else -> error("Unexpected resolve input: ${args[0]}")
+                }
+                else -> error("Unexpected FFI call: $method")
+            }
+        }
+        val gw = UniffiCoreGateway(
+            credentialStore = credStore,
+            fallback = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false),
+            allowFallbackOnNativeFailure = false,
+            nativeCoreFactory = { _, _ -> fakeNative },
+        )
+        gw.initPaths("/tmp/data", "/tmp/cache")
+
+        val collection = gw.resolveBilibiliInputV2("collection")
+        assertEquals("season", collection.collectionKind)
+        assertEquals("bili_season_8888", collection.collectionId)
+        assertNull(collection.requestedPage)
+        assertTrue(collection.isCrossBvidCollection)
+        assertFalse(collection.hasSeasonOption)
+        assertEquals("空间合集精选", collection.items.single().collectionTitle)
+
+        val batch = gw.resolveBilibiliInputV2("batch")
+        assertTrue(batch.isBatchInput)
+        assertNull(batch.collectionId)
+        assertEquals(listOf("BV1A", "BV1B"), batch.items.map { it.bvid })
+        assertEquals("", batch.items[0].album)
+    }
+
+    @Test
     fun biliAuthDeepLinkHelperBuildsBilibiliSchemeUriAndRasterizesQrMatrix() {
         val qrUrl = "https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=abc123&from=test"
         val deepLink = BiliAuthDeepLinkHelper.buildBiliAppAuthUri(qrUrl)

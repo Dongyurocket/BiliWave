@@ -6,6 +6,34 @@
 
 ---
 
+## [3.2.0] - 2026-12-24
+
+基于 [Android 追更合集/批量导入移植与 v1 残留彻底清理计划](doc/plan/2026-12-24-android-subscribed-collections-and-batch-import-plan.md)（`A-01` 采纳极简 2 键版 **A1**，`A-02`–`A-04` 全选 **A**）完成 Batch S1–S6 全量落地、AVD 双主题实拍验收与仓库零 Python 化收口：
+
+### Added
+- **FFI V2 桥接与 Android 追更合集 / 多源解析能力（`Batch S1` / `Batch S2`）**：
+  - `crates/biliwave-ffi` 向后兼容新增 `get_favorite_folders_v2_json`（并发拉取自建收藏夹与我追的合集/收藏夹，支持单边降级）、`get_collection_items_v2_json`（支持 `created`/`season`/`collected_folder` 单页与 `fetch_all` 全量拉取）及 `resolve_bilibili_input_v2_json`（完整复刻 4 级分流、单有效项回退与 `ugc_season` / `requestedPage` 输出），并同步重编 `arm64-v8a` 与 `x86_64` 双架构 `libbiliwave_ffi.so` 及 UniFFI Kotlin 绑定。
+  - Android 数据层扩展 `FavFolderKind`、`FavCategoryFilter`、`FavFolderItem.compositeKey`（`kind:id` 复合键防 ID 碰撞）、`FavFoldersBundle`、`ResolvedSeasonData`、`ResolveInputOutcome` 及 `BiliWaveCoreGateway` / `UniffiCoreGateway` / `LocalDemoCoreGateway` V2 接口；`ShareUrlExtractor` 扩展识别 6 类空间合集/收藏夹/系列链接、`medialist`、`b22.top` 短链及多行批量输入（`extractInputForResolve`）。
+- **发现页「收藏夹」极简 2 键升级与「批量添加合集」抽屉（`Batch S3`，Decision `A-01 A1` / `A-04`）**：
+  - 发现页「收藏夹」条件展示 `34dp` 紧凑分段条（`全部 / 我追的 / 自建`，无追更项时收拢为轻标题「我的收藏夹」），右侧提供「批量导合集」轻入口；文件夹横条切换复合键并展示 `合集` / `订阅` 语义角标、`UP 主 · N 首` 及失效合集半透明提示；内容层精简为「试听全部」+「导入曲库」（弹出 2 选 1 轻菜单：「导入当前全部（共 N 首）」与「挑几首导入」）。
+  - 新增 `BatchSubscribedCollectionsSheet` 原生底部抽屉：支持分类分段、实时搜索、全选/清空/刷新、统计 `已选 N 个 · 约 M 首`、失效/空合集禁选、「收拢为曲库合集（默认开）」/「同时创建同名歌单（默认关）」、逐合集进度条与「取消剩余」，运行期拦截下拉手势、遮罩点击与系统返回，单合集失败/为空自动跳过并汇总名单，结合 `authGeneration` 防登出/切号竞态。
+- **「导入音乐」抽屉三态预览与 `ugc_season` 一键切换（`Batch S4`，Decision `A-02`）**：
+  - `ImportMusicBottomSheet` 升级 4 行多行输入框、剪贴板合集/多条链接分类识别与「从『我追的合集 / 收藏夹』批量选择 →」快捷入口（未登录态内联提示并可直达登录）。
+  - 单视频隶属 B 站合集时默认仅预览当前单曲，并在顶部展示柔和卡片一键切换整套 `ugc_season`；清晰区分同 BV 多 P（`P1 · `）、跨 BV 合集/收藏夹/系列（`1. `，自动归组 `collectionId`）与多行批量（`bili_batch_<ts>` 可选收拢）三种预览态。
+- **跨 BV 合集「第 N 首」展示与离线测试扩充（`Batch S2`–`S5`）**：
+  - 按 `A-03` 区分曲库跨 BV 合集（`LibraryCollectionKind.CUSTOM`）为 `01`–`NN` 序号与「续播 第 N 首」，避免与同 BV 多 P 的 `P1` 混淆；Android JVM 单元测试扩充至 **270 项全绿**，并完成本机 `biliwave_avd` 暗/亮双主题实拍验收（0 崩溃、0 裁切）。
+
+### Changed
+- **彻底清理 v1 Python 残留、CI 精简与文档/ADR 收口（`Batch S6`）**：删除 `server.py`、`requirements.txt`、`legacy/` 与 `tests/contract/`，38 路由与 `library.json` v1 契约快照迁至 `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 并由 `cargo test --workspace` 持续守护；`.github/workflows/ci.yml` 移除 Python 双跑 `contract-tests` Job 并新增 v1 残留反向防回归检查；`ADR-002` 追加 v3.2.0 退役修订，`AGENTS.md`、`README.md` 清理过时 Python 指引。
+- **macOS CI / Release 机池弹性配置**：`.github/workflows/ci.yml` 的 `macos-desktop-check` 切换至 `macos-14`；`.github/workflows/release.yml` 在 `workflow_dispatch.inputs` 新增可选 `macos_runner`（默认 `macos-14`），支持在 GitHub 托管 macOS 机池波动时按需切换重试。
+
+### Fixed
+- **FFI 并发导入、跨 BV 防错播与状态机加固（`Batch S1` / `Batch S2`）**：
+  - `crates/biliwave-ffi` 的 `import_tracks_json` 升级 `Semaphore(4)` + `JoinSet` 保序并发补齐 `cid` 并保护跨 BV 合集元数据与 D-05 单曲回挂；`resolve_audio_stream_fresh_json` 补齐 `ensure_cid_page`（跨 BV `cid <= 0` 固定传 `page = 1`），根除错播原视频第 N 分 P。
+  - 修复非合集批量导入误传合集序号为 `page`、部分勾选追更合集曲目序号未保留原位，以及整套/批量导入回调未包裹 `runCatchingNonCancellation` 的异常逃逸风险。
+
+---
+
 ## [3.1.0] - 2026-12-24
 
 基于 [合作者成果合并吸收与 macOS 正式版发布计划](doc/plan/2026-12-24-collaborator-merge-and-macos-release-plan.md)（`D-01`–`D-05` 全选 A）完成 Batch M1–M6 全量合入与三端正式版发布：

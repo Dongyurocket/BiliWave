@@ -75,9 +75,14 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          foreach ($f in @("LICENSE", "NOTICE", "server.py")) {
+          foreach ($f in @("LICENSE", "NOTICE")) {
               if (-not (Test-Path -LiteralPath $f) -or ((Get-Item -LiteralPath $f).Length -le 0)) {
                   throw "Required file missing or empty: $f"
+              }
+          }
+          foreach ($legacyPath in @("server.py", "requirements.txt", "legacy", "tests/contract")) {
+              if (Test-Path -LiteralPath $legacyPath) {
+                  throw "Legacy v1 Python artifact must not exist in repository: $legacyPath"
               }
           }
           if (Test-Path -LiteralPath "BiliWave.exe") {
@@ -122,7 +127,7 @@ jobs:
 
   macos-desktop-check:
     name: macOS Rust Workspace, Tauri Desktop & Build Script
-    runs-on: macos-15-intel
+    runs-on: macos-14
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -149,40 +154,6 @@ jobs:
       - name: Run Tauri desktop shell tests
         run: |
           cargo test --manifest-path desktop/src-tauri/Cargo.toml
-
-  contract-tests:
-    name: Python vs Rust Dual-Run Contract Tests
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Python test dependencies
-        shell: powershell
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run contract tests against Python baseline
-        shell: powershell
-        run: |
-          pytest -q tests/contract --target=python
-
-      - name: Run contract tests against Rust biliwave-server
-        shell: powershell
-        run: |
-          pytest -q tests/contract --target=rust
 
   android-jvm-and-lint:
     name: Android JVM Unit Tests, Lint & R8 Dry-Run

@@ -201,4 +201,129 @@ class LocalDemoCoreGatewayTest {
             assertNull(reloadedGateway.loadLibrary().playlists.first { it.id == created.id }.defaultPlayMode)
         }
     }
+
+    @Test
+    fun favoriteFoldersV2AndCollectionItemsV2SupportSubscribedPaginationAndFetchAll() = runTest {
+        val gateway = createGateway(seed = false)
+
+        val onlyCreated = gateway.getFavoriteFoldersV2(includeCollected = false)
+        assertEquals(2, onlyCreated.folders.size)
+        assertTrue(onlyCreated.collectedFolders.isEmpty())
+
+        val bundle = gateway.getFavoriteFoldersV2(includeCollected = true)
+        assertEquals(2, bundle.folders.size)
+        assertEquals(3, bundle.collectedFolders.size)
+        assertTrue(bundle.collectedFolders.any { it.invalid })
+
+        // Overlapping numeric id=1001L across created and season keeps distinct composite keys.
+        val merged = bundle.merged()
+        assertEquals(5, merged.size)
+        assertEquals(5, merged.map { it.compositeKey }.distinct().size)
+        assertTrue(merged.any { it.compositeKey == "created:1001" })
+        assertTrue(merged.any { it.compositeKey == "season:1001" })
+
+        // Paginated vs fetchAll for subscribed season 1001L
+        val page1 = gateway.getCollectionItemsV2(
+            mediaId = 1001L,
+            kind = FavFolderKind.SEASON,
+            page = 1,
+            fetchAll = false,
+        )
+        assertEquals(2, page1.items.size)
+        assertTrue(page1.hasMore)
+
+        val page2 = gateway.getCollectionItemsV2(
+            mediaId = 1001L,
+            kind = FavFolderKind.SEASON,
+            page = 2,
+            fetchAll = false,
+        )
+        assertEquals(1, page2.items.size)
+        assertFalse(page2.hasMore)
+
+        val allSeason = gateway.getCollectionItemsV2(
+            mediaId = 1001L,
+            kind = FavFolderKind.SEASON,
+            page = 1,
+            fetchAll = true,
+        )
+        assertEquals(3, allSeason.items.size)
+        assertFalse(allSeason.hasMore)
+
+        // Invalid folder returns empty page cleanly
+        val invalidPage = gateway.getCollectionItemsV2(
+            mediaId = 2099L,
+            kind = FavFolderKind.SEASON,
+            fetchAll = true,
+        )
+        assertTrue(invalidPage.items.isEmpty())
+        assertFalse(invalidPage.hasMore)
+    }
+
+    @Test
+    fun resolveBilibiliInputV2SupportsSingleSeasonCollectionUrlAndMultiLineBatch() = runTest {
+        val gateway = createGateway(seed = false)
+
+        // 1. Single video with ugc_season metadata
+        val single = gateway.resolveBilibiliInputV2("https://www.bilibili.com/video/BV1GJ411x7h7?p=2")
+        assertEquals(1, single.items.size)
+        assertEquals(2, single.requestedPage)
+        assertNull(single.collectionKind)
+        assertTrue(single.hasSeasonOption)
+        assertEquals(3, single.season?.items?.size)
+        assertTrue(single.season?.collectionId?.startsWith("bili_season_") == true)
+
+        // 2. Direct collection URL
+        val col = gateway.resolveBilibiliInputV2(
+            "https://space.bilibili.com/123456/channel/collectiondetail?sid=9001",
+        )
+        assertEquals("season", col.collectionKind)
+        assertEquals("bili_season_9001", col.collectionId)
+        assertTrue(col.isCrossBvidCollection)
+        assertEquals(3, col.items.size)
+        assertTrue(col.items.all { it.collectionId == "bili_season_9001" })
+
+        // 3. Multi-line batch input
+        val batch = gateway.resolveBilibiliInputV2(
+            "https://www.bilibili.com/video/BV1GJ411x7h7\nBV17x411w7KC",
+        )
+        assertEquals("batch", batch.collectionKind)
+        assertTrue(batch.isBatchInput)
+        assertEquals(2, batch.items.size)
+        assertTrue(batch.items.all { it.collectionId == null })
+    }
+
+    @Test
+    fun importTracksReattachesCollectionIdToExistingStandaloneTrack() = runTest {
+        val gateway = createGateway(seed = false)
+
+        val standalone = gateway.importTracks(
+            listOf(
+                TrackImportInput(
+                    bvid = "BV1REATTACH",
+                    cid = 9001L,
+                    title = "单曲原版",
+                    artist = "UP",
+                ),
+            ),
+        ).single()
+        assertNull(standalone.collectionId)
+
+        val reimported = gateway.importTracks(
+            listOf(
+                TrackImportInput(
+                    bvid = "BV1REATTACH",
+                    cid = 9001L,
+                    title = "单曲原版",
+                    artist = "UP",
+                    collectionId = "bili_season_5001",
+                    collectionTitle = "归属合集",
+                ),
+            ),
+        ).single()
+        assertEquals(standalone.id, reimported.id)
+        assertEquals("bili_season_5001", reimported.collectionId)
+        assertEquals("归属合集", reimported.collectionTitle)
+        assertEquals("bili_season_5001", gateway.loadLibrary().tracks.single().collectionId)
+    }
 }

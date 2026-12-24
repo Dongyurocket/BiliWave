@@ -60,7 +60,7 @@ cargo test --workspace        # 运行 Rust 根 Workspace 单元测试
 ./scripts/build_macos.sh --target x86_64-apple-darwin  # 指定构建 Intel DMG
 ```
 
-> 根目录 `server.py` 保留为 v1 只读 38 路由契约基线，其余 v1 遗留脚本归档于 `legacy/`。
+> 仓库为纯 Rust + Kotlin + Web 结构，零 Python 依赖；38 条路由契约与 `library.json` v1 默认结构由 `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 与 `cargo test --workspace` 持续守护。
 
 ## 桌面快捷键
 

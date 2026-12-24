@@ -58,6 +58,8 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -81,6 +83,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -101,6 +104,8 @@ import androidx.compose.ui.unit.dp
 import com.biliwave.android.core.DiscoverItem
 import com.biliwave.android.core.DiscoverLibraryLookup
 import com.biliwave.android.core.DiscoverRecommendMode
+import com.biliwave.android.core.FavCategoryFilter
+import com.biliwave.android.core.FavFolderItem
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.SearchSortOrder
 import com.biliwave.android.core.ShareUrlExtractor
@@ -112,6 +117,8 @@ import com.biliwave.android.ui.BiliWaveUiState
 import com.biliwave.android.ui.BiliWaveViewModel
 import com.biliwave.android.ui.DiscoverSubTab
 import com.biliwave.android.ui.MainTab
+import com.biliwave.android.ui.selectedFavFolder
+import com.biliwave.android.ui.visibleFavFolders
 import com.biliwave.android.ui.components.AddToPlaylistDialog
 import com.biliwave.android.ui.components.ArtworkThumb
 import com.biliwave.android.ui.components.BiliWaveCircleIconButton
@@ -124,15 +131,18 @@ import com.biliwave.android.ui.components.BiliWaveMultiSelectTopBar
 import com.biliwave.android.ui.components.BiliWavePlayPillButton
 import com.biliwave.android.ui.components.BiliWavePrimaryButton
 import com.biliwave.android.ui.components.BiliWaveSearchBar
+import com.biliwave.android.ui.components.BiliWaveSegmentedControl
 import com.biliwave.android.ui.components.BiliWaveSwipeActionRow
 import com.biliwave.android.ui.components.BiliWaveTrackRow
 import com.biliwave.android.ui.components.DiscoverSkeletonList
 import com.biliwave.android.ui.components.DrawerMetaBadge
 import com.biliwave.android.ui.components.DrawerQuickActionTile
 import com.biliwave.android.ui.components.DrawerSheetActionRow
+import com.biliwave.android.ui.components.FolderKindBadge
 import com.biliwave.android.ui.components.LocalSwipeRowCoordinator
 import com.biliwave.android.ui.components.SoftCardContainer
 import com.biliwave.android.ui.components.SwipeAction
+import com.biliwave.android.ui.components.favFolderSubtitle
 import com.biliwave.android.ui.components.formatMs
 import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveSpacing
@@ -155,6 +165,49 @@ private val SEARCH_QUICK_MOOD_CHIPS = listOf(
 
 private val MULTI_PART_COUNT_REGEX = Regex("(\\d+)\\s*[Pp集]")
 private const val LIBRARY_SEARCH_PREVIEW_LIMIT = 3
+
+// --- Discover 「收藏夹」 Tab pure helpers (A-01 A1) ---
+
+/** Category segmented control only appears when at least one subscribed season/folder exists. */
+internal fun shouldShowFavCategoryControl(folders: List<FavFolderItem>): Boolean =
+    folders.any { it.isCollected }
+
+/** `全部 (N)` / `我追的 (N)` / `自建 (N)` segments in plan order. */
+internal fun favCategoryOptions(folders: List<FavFolderItem>): List<Pair<FavCategoryFilter, String>> {
+    val collected = folders.count { it.isCollected }
+    val created = folders.size - collected
+    return listOf(
+        FavCategoryFilter.ALL to "${FavCategoryFilter.ALL.labelZh} (${folders.size})",
+        FavCategoryFilter.COLLECTED to "${FavCategoryFilter.COLLECTED.labelZh} ($collected)",
+        FavCategoryFilter.CREATED to "${FavCategoryFilter.CREATED.labelZh} ($created)",
+    )
+}
+
+/** Collision-free LazyRow key (`kind:id`) so a created folder and a season sharing an id never crash. */
+internal fun favFolderLazyKey(folder: FavFolderItem): String = "fav_folder_${folder.compositeKey}"
+
+internal fun isFavFolderSelected(folder: FavFolderItem, state: BiliWaveUiState): Boolean {
+    val key = state.selectedFavFolderKey
+    return if (!key.isNullOrBlank()) key == folder.compositeKey else folder.id == state.selectedFavFolderId
+}
+
+/** Total count shown in 「导入当前全部（共 N 首）」: folder metadata count, never less than what is loaded. */
+internal fun favImportAllCount(state: BiliWaveUiState): Int {
+    val folder = state.selectedFavFolder()
+    return maxOf(folder?.mediaCount ?: 0, state.favItems.size)
+}
+
+internal fun favImportAllMenuLabel(state: BiliWaveUiState): String =
+    "导入当前全部（共 ${favImportAllCount(state)} 首）"
+
+internal fun canImportCurrentFavFolderAll(state: BiliWaveUiState): Boolean {
+    val folder = state.selectedFavFolder() ?: return false
+    return state.settings.hasCookie &&
+        !folder.invalid &&
+        favImportAllCount(state) > 0 &&
+        !state.importingFavCollection &&
+        !state.isImportingFavBatch
+}
 
 internal enum class FeaturedRailAxisDecision {
     UNDECIDED,
@@ -333,6 +386,10 @@ fun DiscoverScreen(
     onOpenDirectLogin: (() -> Unit)? = null,
     onOpenImportLink: (() -> Unit)? = null,
     onPlayLibraryTrack: ((TrackItem) -> Unit)? = null,
+    onSelectFavFolderItem: ((FavFolderItem) -> Unit)? = null,
+    onSelectFavCategory: (FavCategoryFilter) -> Unit = {},
+    onOpenBatchSubscribed: (() -> Unit)? = null,
+    onImportCurrentFavFolderAll: () -> Unit = {},
 ) {
     val palette = BiliWaveTheme.colors
     val context = LocalContext.current
@@ -466,7 +523,7 @@ fun DiscoverScreen(
     LaunchedEffect(state.discoverMode, state.selectedUpMid, state.upSortOrder) {
         if (recommendListState.layoutInfo.totalItemsCount > 0) recommendListState.scrollToItem(0)
     }
-    LaunchedEffect(state.selectedFavFolderId) {
+    LaunchedEffect(state.selectedFavFolderKey, state.selectedFavFolderId) {
         if (favoritesListState.layoutInfo.totalItemsCount > 0) favoritesListState.scrollToItem(0)
     }
     LaunchedEffect(state.committedSearchQuery, state.searchSortOrder) {
@@ -675,6 +732,10 @@ fun DiscoverScreen(
                         onSelectUpSortOrder = onSelectUpSortOrder,
                         onOpenUpManager = { showUpManager = true },
                         onSelectFavFolder = onSelectFavFolder,
+                        onSelectFavFolderItem = onSelectFavFolderItem,
+                        onSelectFavCategory = onSelectFavCategory,
+                        onOpenBatchSubscribed = onOpenBatchSubscribed,
+                        onImportCurrentFavFolderAll = onImportCurrentFavFolderAll,
                         onToggleFavSelectionMode = onToggleFavSelectionMode,
                         onSelectSearchSortOrder = onSelectSearchSortOrder,
                         onToggleFavItemSelected = onToggleFavItemSelected,
@@ -1687,12 +1748,22 @@ private fun DiscoverFeedList(
     onOpenDirectLogin: (() -> Unit)?,
     onGoToSettingsLogin: () -> Unit,
     modifier: Modifier = Modifier,
+    onSelectFavFolderItem: ((FavFolderItem) -> Unit)? = null,
+    onSelectFavCategory: (FavCategoryFilter) -> Unit = {},
+    onOpenBatchSubscribed: (() -> Unit)? = null,
+    onImportCurrentFavFolderAll: () -> Unit = {},
 ) {
     val palette = BiliWaveTheme.colors
     val density = LocalDensity.current
     val swipeCoordinator = LocalSwipeRowCoordinator.current
     val subTab = state.discoverSubTab
     val selectionMode = subTab == DiscoverSubTab.FAVORITES && state.favSelectionMode
+    val visibleFavFolders = remember(state.favFolders, state.favCategoryFilter) {
+        state.visibleFavFolders()
+    }
+    val handleSelectFolder: (FavFolderItem) -> Unit = { folder ->
+        if (onSelectFavFolderItem != null) onSelectFavFolderItem(folder) else onSelectFavFolder(folder.id)
+    }
 
     val featuredCoverWidthPx = with(density) { 210.dp.roundToPx() }
     val featuredCoverHeightPx = with(density) { 132.dp.roundToPx() }
@@ -1831,53 +1902,34 @@ private fun DiscoverFeedList(
 
             if (subTab == DiscoverSubTab.FAVORITES) {
                 if (state.favFolders.isNotEmpty()) {
-                    item(key = "fav_folder_bar", contentType = "fav_folder_bar") {
-                        LazyRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            items(
-                                items = state.favFolders,
-                                key = { folder -> "fav_folder_${folder.id}" },
-                                contentType = { "fav_folder_card" },
-                            ) { folder ->
-                                val selected = folder.id == state.selectedFavFolderId
-                                Surface(
-                                    shape = RoundedCornerShape(BiliWaveRadius.Md),
-                                    color = if (selected) palette.brandSoftContainer else palette.surfaceBase,
-                                    border = BorderStroke(
-                                        width = if (selected) 1.dp else 0.75.dp,
-                                        color = if (selected) palette.brandPrimary else palette.borderHairline,
-                                    ),
-                                    shadowElevation = if (selected) 0.dp else palette.cardElevation,
-                                    onClick = { onSelectFavFolder(folder.id) },
-                                    modifier = Modifier
-                                        .widthIn(min = 112.dp, max = 180.dp)
-                                        .heightIn(min = 64.dp),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-                                    ) {
-                                        Text(
-                                            text = folder.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (selected) palette.onBrandSoft else palette.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = "${folder.mediaCount} 个内容",
-                                            style = BiliWaveTextStyles.numericLabel,
-                                            color = if (selected) {
-                                                palette.onBrandSoft.copy(alpha = 0.82f)
-                                            } else {
-                                                palette.textSecondary
-                                            },
-                                            maxLines = 1,
-                                        )
-                                    }
+                    item(key = "fav_category_bar", contentType = "fav_category_bar") {
+                        FavFolderCategoryBar(
+                            state = state,
+                            onSelectCategory = onSelectFavCategory,
+                            onOpenBatchSubscribed = onOpenBatchSubscribed,
+                        )
+                    }
+                    if (visibleFavFolders.isEmpty()) {
+                        item(key = "fav_category_empty", contentType = "fav_category_empty") {
+                            FavCategoryEmptyRow(onShowAll = { onSelectFavCategory(FavCategoryFilter.ALL) })
+                        }
+                    } else {
+                        item(key = "fav_folder_bar", contentType = "fav_folder_bar") {
+                            LazyRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(
+                                    items = visibleFavFolders,
+                                    key = { folder -> favFolderLazyKey(folder) },
+                                    contentType = { "fav_folder_card" },
+                                ) { folder ->
+                                    FavFolderCard(
+                                        folder = folder,
+                                        selected = isFavFolderSelected(folder, state),
+                                        enabled = !state.importingFavCollection,
+                                        onClick = { handleSelectFolder(folder) },
+                                    )
                                 }
                             }
                         }
@@ -1885,22 +1937,12 @@ private fun DiscoverFeedList(
                 }
                 if (items.isNotEmpty() && !state.favSelectionMode) {
                     item(key = "fav_action_bar", contentType = "fav_action_bar") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            BiliWavePlayPillButton(
-                                text = "试听全部",
-                                onClick = { onPlayAll(items, sourceLabel) },
-                            )
-                            BiliWaveFilterChip(
-                                text = "批量导入",
-                                selected = false,
-                                leadingIcon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                                onClick = { onToggleFavSelectionMode(true) },
-                            )
-                        }
+                        FavContentActionBar(
+                            state = state,
+                            onPlayAll = { onPlayAll(items, sourceLabel) },
+                            onImportAll = onImportCurrentFavFolderAll,
+                            onPickSome = { onToggleFavSelectionMode(true) },
+                        )
                     }
                 }
             }
@@ -1982,7 +2024,7 @@ private fun DiscoverFeedList(
                             icon = Icons.Rounded.FolderSpecial,
                             iconTint = palette.accentInfo,
                             title = "登录查看个人收藏夹",
-                            subtitle = "登录 B 站账号后，即可同步你的收藏夹并一键导入曲库。",
+                            subtitle = "登录 B 站账号，试听或整套导入个人收藏夹与我追的合集",
                             primaryActionLabel = if (onOpenDirectLogin != null) "扫码登录 B 站" else "前往设置登录",
                             onPrimaryAction = onOpenDirectLogin ?: onGoToSettingsLogin,
                             secondaryActionLabel = if (onOpenDirectLogin != null) "前往设置" else null,
@@ -2331,5 +2373,212 @@ private fun openExternalUrl(context: Context, url: String) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
+    }
+}
+
+/**
+ * 收藏夹 Tab 的「文件夹/分类」控制行（A-01 A1）：仅当存在追更项时显示 34dp 紧凑分段，
+ * 否则显示轻标题「我的收藏夹」；右侧固定轻文字入口「批量导合集」。
+ */
+@Composable
+private fun FavFolderCategoryBar(
+    state: BiliWaveUiState,
+    onSelectCategory: (FavCategoryFilter) -> Unit,
+    onOpenBatchSubscribed: (() -> Unit)?,
+) {
+    val palette = BiliWaveTheme.colors
+    val showControl = shouldShowFavCategoryControl(state.favFolders)
+    val options = remember(state.favFolders) { favCategoryOptions(state.favFolders) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (showControl) {
+            BiliWaveSegmentedControl(
+                options = options.map { it.second },
+                selectedIndex = options.indexOfFirst { it.first == state.favCategoryFilter }.coerceAtLeast(0),
+                onSelect = { idx -> onSelectCategory(options[idx].first) },
+                compact = true,
+                enabled = !state.importingFavCollection,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Text(
+                text = "我的收藏夹",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (onOpenBatchSubscribed != null) {
+            Spacer(modifier = Modifier.width(4.dp))
+            TextButton(
+                onClick = onOpenBatchSubscribed,
+                enabled = !state.importingFavCollection,
+                modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+            ) {
+                Text(
+                    text = "批量导合集",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FavCategoryEmptyRow(onShowAll: () -> Unit) {
+    val palette = BiliWaveTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "该分类下暂无收藏夹或合集",
+            style = MaterialTheme.typography.bodyMedium,
+            color = palette.textMuted,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            onClick = onShowAll,
+            modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+        ) {
+            Text("查看全部", maxLines = 1)
+        }
+    }
+}
+
+/** 复合键文件夹卡片：合集/订阅角标 + 标题；次行 `UP 主 · N 首` 或「已失效」（整卡 alpha 0.5）。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FavFolderCard(
+    folder: FavFolderItem,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = BiliWaveTheme.colors
+    Surface(
+        shape = RoundedCornerShape(BiliWaveRadius.Md),
+        color = if (selected) palette.brandSoftContainer else palette.surfaceBase,
+        border = BorderStroke(
+            width = if (selected) 1.dp else 0.75.dp,
+            color = if (selected) palette.brandPrimary else palette.borderHairline,
+        ),
+        shadowElevation = if (selected) 0.dp else palette.cardElevation,
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier
+            .alpha(if (folder.invalid) 0.5f else 1f)
+            .widthIn(min = 112.dp, max = 180.dp)
+            .heightIn(min = 64.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                FolderKindBadge(folder = folder)
+                Text(
+                    text = folder.title.ifBlank { "未命名收藏夹" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (selected) palette.onBrandSoft else palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = favFolderSubtitle(folder),
+                style = BiliWaveTextStyles.numericLabel,
+                color = if (selected) palette.onBrandSoft.copy(alpha = 0.82f) else palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * 当前歌单内容层（A-01 A1）：仅 2 键——「试听全部」+「导入曲库」，后者弹出 2 选 1 轻菜单：
+ * 「导入当前全部（共 N 首）」/「挑几首导入」。整套导入进行中禁用重复点击。
+ */
+@Composable
+private fun FavContentActionBar(
+    state: BiliWaveUiState,
+    onPlayAll: () -> Unit,
+    onImportAll: () -> Unit,
+    onPickSome: () -> Unit,
+) {
+    val palette = BiliWaveTheme.colors
+    var menuExpanded by remember { mutableStateOf(false) }
+    val busy = state.importingFavCollection || state.isImportingFavBatch
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        BiliWavePlayPillButton(
+            text = "试听全部",
+            onClick = onPlayAll,
+            enabled = !state.importingFavCollection,
+        )
+        Box {
+            BiliWaveFilterChip(
+                text = if (state.importingFavCollection) "整套导入中…" else "导入曲库",
+                selected = false,
+                leadingIcon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                enabled = !busy,
+                onClick = { menuExpanded = true },
+            )
+            DropdownMenu(
+                expanded = menuExpanded && !busy,
+                onDismissRequest = { menuExpanded = false },
+                shape = RoundedCornerShape(BiliWaveRadius.Md),
+                containerColor = palette.surfaceElevated,
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = favImportAllMenuLabel(state),
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                        )
+                    },
+                    enabled = canImportCurrentFavFolderAll(state),
+                    onClick = {
+                        menuExpanded = false
+                        onImportAll()
+                    },
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "挑几首导入",
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                        )
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onPickSome()
+                    },
+                )
+            }
+        }
+        if (state.importingFavCollection) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = palette.brandPrimary,
+            )
+        }
     }
 }

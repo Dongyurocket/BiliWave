@@ -21,3 +21,14 @@
 - 前端与旧曲库可在迁移期保持零改动兼容，降低桌面化回归风险。
 - 契约变更必须先更新快照与 ADR，禁止 Rust 实现凭感觉偏离基线。
 - 基线与新实现会短暂并存，需要双跑对照测试投入；这是避免大规模重写遗漏的必要成本。
+
+---
+
+## v3.2.0 退役修订
+
+- **日期**：2026-12-24
+- **状态**：已生效（Accepted）
+
+截至 `v3.1.0`，路线 B 迁移已全面收口并稳定发布多个版本，`server.py` 与 Python 双跑完成历史使命并正式退役：仓库移除 `server.py`、`requirements.txt`、`legacy/` 与 `tests/contract/`，实现零 Python 依赖。
+
+38 条路由契约与 `library.json` v1 默认结构改由 `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 冻结，并由 `cargo test --workspace` 持续守护；`library.json` v1 Schema 100% 向前兼容的承诺保持不变。

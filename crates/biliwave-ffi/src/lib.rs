@@ -12,11 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use biliwave_core::{
     build_default_http_client, build_request_headers, clear_login_settings, default_priority_ups,
-    extract_bili_cookie_fields, parse_library_json, parse_priority_up_mid,
-    resolve_managed_local_path, BiliClient, BiliEndpoints, BiliUserProfile, CacheManager,
-    CoreError, LibraryStore, LyricsEndpoints, LyricsService, Playlist, PriorityUp, Settings, Track,
-    TrackImportItem, UpdateClient, UpdateEndpoints, UpdateTarget, WbiKeyCache,
-    DEFAULT_ORPHAN_PART_MAX_AGE, DEFAULT_PRIORITY_UP_TAG,
+    extract_batch_video_inputs, extract_bili_cookie_fields, parse_library_json,
+    parse_priority_up_mid, resolve_managed_local_path, BiliClient, BiliEndpoints, BiliUserProfile,
+    CacheManager, CoreError, FavFolder, FavItemsPage, LibraryStore, LyricsEndpoints,
+    LyricsService, Playlist, PriorityUp, ResolveResult, Settings, Track, TrackImportItem,
+    UpdateClient, UpdateEndpoints, UpdateTarget, WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
+    DEFAULT_PRIORITY_UP_TAG,
 };
 use serde_json::{json, Map, Value};
 use tokio::runtime::Runtime;
@@ -140,6 +141,74 @@ impl BiliWaveFfiCore {
         to_json_string(&result.items)
     }
 
+    /// Resolves Bilibili input with the full 4-stage pipeline matching desktop `handlers/extras.rs::resolve`:
+    /// 1) Collection / favorite / series link (`extract_collection_ref` -> `resolve_collection_ref`);
+    /// 2) Batch multi-line / multi-token links (`extract_batch_video_inputs` len >= 2 -> `resolve_batch_inputs`,
+    ///    falling back to `resolve_view` when only 1 non-collection video succeeded so `requestedPage` & `season` are preserved);
+    /// 3) Single / multi-part video (`extract_bvid_and_page` -> `resolve_view`, including `ugc_season` probe & `requestedPage`).
+    /// Returns full serialized `ResolveResult` JSON with `"requestedPage"` (`null` or page number).
+    pub fn resolve_bilibili_input_v2_json(&self, input: String) -> Result<String, FfiError> {
+        let raw = input.trim();
+        if raw.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "请粘贴 B 站视频链接、合集/收藏夹链接或 BV/av 号".to_string(),
+            )
+            .into());
+        }
+        let settings = self.effective_settings()?;
+        let value = self.runtime.block_on(async {
+            // 1. Collection / favorite / series link
+            if let Some(col_ref) = self.bili.extract_collection_ref(raw).await {
+                let result = self.bili.resolve_collection_ref(&col_ref, &settings).await?;
+                return serialize_resolve_result(result, None);
+            }
+
+            // 2. Batch multi-line / multi-token video links or BV/av identifiers
+            let batch_inputs = extract_batch_video_inputs(raw);
+            if batch_inputs.len() >= 2 {
+                let result = self
+                    .bili
+                    .resolve_batch_inputs(&batch_inputs, &settings)
+                    .await?;
+                if result.items.len() == 1 && result.items[0].collection_id.is_none() {
+                    let fallback_bvid = result.items[0].bvid.clone();
+                    let mut requested_page = None;
+                    for token in &batch_inputs {
+                        let parsed = self.bili.extract_bvid_and_page(token).await;
+                        if parsed.bvid.as_deref() == Some(fallback_bvid.as_str()) {
+                            requested_page = parsed.page;
+                            break;
+                        }
+                    }
+                    if let Ok(single) = self
+                        .bili
+                        .resolve_view(Some(&fallback_bvid), None, &settings)
+                        .await
+                    {
+                        return serialize_resolve_result(single, requested_page);
+                    }
+                }
+                return serialize_resolve_result(result, None);
+            }
+
+            // 3. Single / multi-part Bilibili video (with ugc_season probe)
+            let parsed = self.bili.extract_bvid_and_page(raw).await;
+            if parsed.bvid.is_some() || parsed.aid.is_some() {
+                let result = self
+                    .bili
+                    .resolve_view(parsed.bvid.as_deref(), parsed.aid, &settings)
+                    .await?;
+                return serialize_resolve_result(result, parsed.page);
+            }
+
+            // 4. Unrecognized input
+            Err(FfiError::from(CoreError::InvalidArgument(
+                "未识别到有效的 B 站视频链接、合集/收藏夹链接或 BV/av 号".to_string(),
+            )))
+        })?;
+        to_json_string(&value)
+    }
+
     /// Imports tracks (JSON array of `TrackImportItem`), optionally attaching to a playlist.
     pub fn import_tracks_json(
         &self,
@@ -149,54 +218,10 @@ impl BiliWaveFfiCore {
     ) -> Result<String, FfiError> {
         let raw_items: Vec<Value> = serde_json::from_str(&items_json)?;
         let effective = self.effective_settings()?;
-        let mut import_items = Vec::with_capacity(raw_items.len());
+        let mut parsed_items = Vec::with_capacity(raw_items.len());
         let mut local_paths: Vec<Option<String>> = Vec::with_capacity(raw_items.len());
         for raw in &raw_items {
-            let mut item = TrackImportItem::from_value(raw)?;
-            // Align with `biliwave-server/src/handlers/library.rs`:
-            // Backfill missing `cid` (and metadata) for Bilibili tracks from discover/search/favorites
-            // so deduplication, playback (`playurl`), and Bilibili subtitles work from import time.
-            if item.source == "bilibili" && !item.bvid.is_empty() && item.cid <= 0 {
-                if let Ok(view) = self
-                    .runtime
-                    .block_on(self.bili.resolve_view(Some(&item.bvid), None, &effective))
-                {
-                    let chosen = if item.page > 0 {
-                        view.items
-                            .iter()
-                            .find(|candidate| candidate.page == item.page)
-                            .or_else(|| view.items.first())
-                            .cloned()
-                    } else {
-                        view.items.into_iter().next()
-                    };
-                    if let Some(resolved) = chosen {
-                        item.source = resolved.source;
-                        item.bvid = resolved.bvid;
-                        item.cid = resolved.cid;
-                        item.page = resolved.page;
-                        if !resolved.title.is_empty() {
-                            item.title = resolved.title;
-                        }
-                        if !resolved.artist.is_empty() {
-                            item.artist = resolved.artist;
-                        }
-                        if let Some(album) = resolved.album {
-                            item.album = album;
-                        }
-                        if !resolved.cover.is_empty() {
-                            item.cover = resolved.cover;
-                        }
-                        if resolved.duration > 0 {
-                            item.duration = resolved.duration;
-                        }
-                        if !resolved.source_url.is_empty() {
-                            item.source_url = resolved.source_url;
-                        }
-                    }
-                }
-            }
-
+            let item = TrackImportItem::from_value(raw)?;
             let local_path = raw
                 .get("localPath")
                 .or_else(|| raw.get("local_path"))
@@ -213,9 +238,125 @@ impl BiliWaveFfiCore {
                 }
                 None => None,
             };
-            import_items.push(item);
+            parsed_items.push(item);
             local_paths.push(validated_local_path);
         }
+
+        // Align with `biliwave-server/src/handlers/library.rs`:
+        // Concurrently backfill missing `cid` for Bilibili tracks with `Semaphore(4)` + `JoinSet`
+        // while preserving input order and cross-BV collection metadata (`collection_id`, `collection_title`,
+        // `album`, and `page`).
+        let needs_cid = parsed_items
+            .iter()
+            .any(|item| item.source == "bilibili" && !item.bvid.is_empty() && item.cid <= 0);
+        let import_items: Vec<TrackImportItem> = if !needs_cid {
+            parsed_items
+        } else {
+            let bili = self.bili.clone();
+            let eff = effective.clone();
+            self.runtime.block_on(async move {
+                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                let mut tasks = tokio::task::JoinSet::new();
+                let count = parsed_items.len();
+                for (idx, mut item) in parsed_items.into_iter().enumerate() {
+                    if item.source == "bilibili" && !item.bvid.is_empty() && item.cid <= 0 {
+                        let bili = bili.clone();
+                        let eff = eff.clone();
+                        let sem_clone = Arc::clone(&sem);
+                        tasks.spawn(async move {
+                            let _permit = sem_clone.acquire_owned().await;
+                            if let Ok(view) = bili.resolve_view(Some(&item.bvid), None, &eff).await {
+                                let is_collection_item = item.collection_id.is_some();
+                                let chosen = if is_collection_item {
+                                    // Cross-BV collection item: `item.page` is the collection index,
+                                    // not the source video's part number.
+                                    view.items.into_iter().next()
+                                } else if item.page > 0 {
+                                    view.items
+                                        .iter()
+                                        .find(|candidate| candidate.page == item.page)
+                                        .or_else(|| view.items.first())
+                                        .cloned()
+                                } else {
+                                    view.items.into_iter().next()
+                                };
+                                if let Some(resolved) = chosen {
+                                    item.source = resolved.source;
+                                    item.bvid = resolved.bvid;
+                                    item.cid = resolved.cid;
+                                    if is_collection_item {
+                                        if item.page <= 0 {
+                                            item.page = resolved.page;
+                                        }
+                                        if (item.title.trim().is_empty() || item.title == "Untitled")
+                                            && !resolved.title.is_empty()
+                                        {
+                                            item.title = resolved.title;
+                                        }
+                                        if (item.artist.trim().is_empty()
+                                            || item.artist == "Unknown")
+                                            && !resolved.artist.is_empty()
+                                        {
+                                            item.artist = resolved.artist;
+                                        }
+                                        if item.album.trim().is_empty() {
+                                            if let Some(album) = resolved.album {
+                                                item.album = album;
+                                            }
+                                        }
+                                        if item.cover.trim().is_empty() && !resolved.cover.is_empty()
+                                        {
+                                            item.cover = resolved.cover;
+                                        }
+                                        if item.duration <= 0 && resolved.duration > 0 {
+                                            item.duration = resolved.duration;
+                                        }
+                                        if item.source_url.trim().is_empty()
+                                            && !resolved.source_url.is_empty()
+                                        {
+                                            item.source_url = resolved.source_url;
+                                        }
+                                    } else {
+                                        item.page = resolved.page;
+                                        if !resolved.title.is_empty() {
+                                            item.title = resolved.title;
+                                        }
+                                        if !resolved.artist.is_empty() {
+                                            item.artist = resolved.artist;
+                                        }
+                                        if item.album.trim().is_empty() {
+                                            if let Some(album) = resolved.album {
+                                                item.album = album;
+                                            }
+                                        }
+                                        if !resolved.cover.is_empty() {
+                                            item.cover = resolved.cover;
+                                        }
+                                        if resolved.duration > 0 {
+                                            item.duration = resolved.duration;
+                                        }
+                                        if !resolved.source_url.is_empty() {
+                                            item.source_url = resolved.source_url;
+                                        }
+                                    }
+                                }
+                            }
+                            (idx, item)
+                        });
+                    } else {
+                        tasks.spawn(async move { (idx, item) });
+                    }
+                }
+                let mut ordered = Vec::with_capacity(count);
+                while let Some(joined) = tasks.join_next().await {
+                    if let Ok(pair) = joined {
+                        ordered.push(pair);
+                    }
+                }
+                ordered.sort_by_key(|(idx, _)| *idx);
+                ordered.into_iter().map(|(_, item)| item).collect()
+            })
+        };
 
         let mut store = self.lock_store()?;
         let mut result = store.import_tracks(
@@ -515,14 +656,15 @@ impl BiliWaveFfiCore {
             });
         }
 
-        // Heal legacy `cid <= 0` tracks (prefer matching `track.page`) and persist back to library.json.
+        // Heal legacy `cid <= 0` tracks (using `ensure_cid_page` so cross-BV collection items
+        // resolve P1 instead of treating collection index as video part) and persist back to library.json.
         let mut cid = track.cid;
         let mut cid_healed = false;
         if cid <= 0 {
             cid = self.runtime.block_on(self.bili.ensure_cid(
                 &track.bvid,
                 track.cid,
-                track.page,
+                ensure_cid_page(&track),
                 &settings,
             ))?;
             cid_healed = cid != track.cid;
@@ -1168,6 +1310,50 @@ impl BiliWaveFfiCore {
         to_json_string(&folders)
     }
 
+    /// Lists authenticated user's Bilibili favorite folders and optionally subscribed collections/folders
+    /// (`{"folders": [...], "collectedFolders": [...]}`), matching desktop `handlers/extras.rs::fav_folders`.
+    pub fn get_favorite_folders_v2_json(
+        &self,
+        include_collected: bool,
+    ) -> Result<String, FfiError> {
+        let settings = self.effective_settings()?;
+        if !include_collected {
+            let folders = self
+                .runtime
+                .block_on(self.bili.fetch_fav_folders(&settings))?;
+            return to_json_string(&json!({
+                "folders": folders,
+                "collectedFolders": Vec::<FavFolder>::new(),
+            }));
+        }
+        let (created_res, collected_res) = self.runtime.block_on(async {
+            tokio::join!(
+                self.bili.fetch_fav_folders(&settings),
+                self.bili.fetch_collected_fav_folders(&settings),
+            )
+        });
+        match created_res {
+            Ok(folders) => {
+                let collected = collected_res.unwrap_or_default();
+                to_json_string(&json!({
+                    "folders": folders,
+                    "collectedFolders": collected,
+                }))
+            }
+            Err(err) => {
+                if let Ok(collected) = collected_res {
+                    if !collected.is_empty() {
+                        return to_json_string(&json!({
+                            "folders": Vec::<FavFolder>::new(),
+                            "collectedFolders": collected,
+                        }));
+                    }
+                }
+                Err(err.into())
+            }
+        }
+    }
+
     /// Lists items inside a Bilibili favorite folder.
     pub fn get_favorite_items_json(&self, folder_id: i64, page: i64) -> Result<String, FfiError> {
         let settings = self.effective_settings()?;
@@ -1192,6 +1378,51 @@ impl BiliWaveFfiCore {
             &settings,
         ))?;
         to_json_string(&res)
+    }
+
+    /// Lists items inside a created favorite folder, collected folder, or subscribed season
+    /// (`{"items": [...], "hasMore": bool}`), supporting both single-page pagination and `fetch_all`.
+    pub fn get_collection_items_v2_json(
+        &self,
+        media_id: String,
+        kind: String,
+        upper_mid: Option<i64>,
+        page: u32,
+        fetch_all: bool,
+    ) -> Result<String, FfiError> {
+        let trimmed_id = media_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(CoreError::InvalidArgument("缺少 media_id".to_string()).into());
+        }
+        let kind_trimmed = kind.trim();
+        let kind_str = if kind_trimmed.is_empty() {
+            "created"
+        } else {
+            kind_trimmed
+        };
+        let upper_mid = upper_mid.filter(|v| *v > 0);
+        let page_i64 = i64::from(page.max(1));
+        let settings = self.effective_settings()?;
+        let outcome = self.runtime.block_on(async {
+            if fetch_all {
+                self.bili
+                    .fetch_all_collection_items(trimmed_id, kind_str, upper_mid, &settings)
+                    .await
+                    .map(|items| FavItemsPage {
+                        items,
+                        has_more: false,
+                    })
+            } else if kind_str.eq_ignore_ascii_case("season") {
+                self.bili
+                    .fetch_season_items(trimmed_id, upper_mid, page_i64, &settings)
+                    .await
+            } else {
+                self.bili
+                    .fetch_fav_items(trimmed_id, page_i64, &settings)
+                    .await
+            }
+        })?;
+        to_json_string(&outcome)
     }
 
     /// Exports sanitized `library.json` v1 string with ZERO credentials (`sessdata`/`biliJct`/`dedeUserId`/`user`).
@@ -1398,6 +1629,37 @@ impl BiliWaveFfiCore {
 
 fn to_json_string<T: serde::Serialize>(value: &T) -> Result<String, FfiError> {
     Ok(serde_json::to_string(value)?)
+}
+
+fn serialize_resolve_result(
+    result: ResolveResult,
+    requested_page: Option<i64>,
+) -> Result<Value, FfiError> {
+    let mut value = serde_json::to_value(result)?;
+    if let Value::Object(object) = &mut value {
+        object.insert(
+            "requestedPage".to_string(),
+            requested_page.map(Value::from).unwrap_or(Value::Null),
+        );
+    }
+    Ok(value)
+}
+
+/// Mirrors `biliwave-server/src/handlers/media.rs::ensure_cid_page`:
+/// cross-BV collection tracks store their collection index in `page`, so when `cid <= 0`
+/// we must resolve P1 of that video rather than treating collection index as video part.
+fn ensure_cid_page(track: &Track) -> i64 {
+    let has_collection = track
+        .extra
+        .get("collectionId")
+        .and_then(Value::as_str)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    if track.cid <= 0 && has_collection {
+        1
+    } else {
+        track.page
+    }
 }
 
 fn profile_mid_string(profile: &BiliUserProfile) -> Option<String> {
@@ -3657,5 +3919,729 @@ mod tests {
             disk_after_offline["settings"]["dedeUserId"],
             Value::String(String::new())
         );
+    }
+
+    #[test]
+    fn get_favorite_folders_v2_json_supports_subscribed_and_graceful_degradation() {
+        use std::sync::atomic::AtomicBool;
+        let fail_created = Arc::new(AtomicBool::new(false));
+        let fail_created_mock = Arc::clone(&fail_created);
+        let mock = MiniMockServer::start(move |req| match req.path.as_str() {
+            "/x/v3/fav/folder/created/list-all" => {
+                if fail_created_mock.load(Ordering::SeqCst) {
+                    (
+                        200,
+                        json!({"code": -400, "message": "自建夹暂不可用"}).to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "list": [
+                                    {"id": 1001, "title": "我的默认收藏夹", "media_count": 12}
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            "/x/v3/fav/folder/collected/list" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "has_more": false,
+                        "list": [
+                            {
+                                "id": 1001,
+                                "type": 21,
+                                "attr": 0,
+                                "title": "追更钢琴合集",
+                                "media_count": 24,
+                                "state": 0,
+                                "cover": "http://i0.hdslb.com/season.jpg",
+                                "upper": {"name": "钢琴UP", "mid": 88001}
+                            },
+                            {
+                                "id": 2002,
+                                "type": 11,
+                                "attr": 22,
+                                "title": "订阅他人收藏夹",
+                                "media_count": 8,
+                                "state": 0,
+                                "upper": {"name": "歌单君", "mid": 88002}
+                            },
+                            {
+                                "id": 3003,
+                                "type": 21,
+                                "attr": 0,
+                                "title": "该合集已失效",
+                                "media_count": 0,
+                                "state": 1,
+                                "upper": {"name": "失效UP", "mid": 88003}
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            _ => (404, json!({"code": -404}).to_string()),
+        });
+
+        let dirs = TestDirs::new("s1-fav-folders-v2");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+        core.set_credentials(
+            "placeholder-sess-fav-v2".to_string(),
+            "placeholder-jct-fav-v2".to_string(),
+            "776655".to_string(),
+        )
+        .unwrap();
+
+        // 1. include_collected = false: only created folders requested, collectedFolders is empty.
+        let created_only: Value =
+            serde_json::from_str(&core.get_favorite_folders_v2_json(false).unwrap()).unwrap();
+        assert_eq!(created_only["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            created_only["collectedFolders"].as_array().unwrap().len(),
+            0
+        );
+        assert!(
+            !mock
+                .requests()
+                .iter()
+                .any(|(p, _)| p == "/x/v3/fav/folder/collected/list"),
+            "include_collected=false must not request collected list"
+        );
+
+        // 2. include_collected = true: both created and collected folders returned.
+        let both: Value =
+            serde_json::from_str(&core.get_favorite_folders_v2_json(true).unwrap()).unwrap();
+        assert_eq!(both["folders"].as_array().unwrap().len(), 1);
+        let collected = both["collectedFolders"].as_array().unwrap();
+        assert_eq!(collected.len(), 3);
+        assert_eq!(collected[0]["kind"], Value::String("season".to_string()));
+        assert_eq!(collected[0]["upperMid"], Value::from(88001));
+        assert_eq!(
+            collected[1]["kind"],
+            Value::String("collected_folder".to_string())
+        );
+        assert_eq!(collected[2]["invalid"], Value::Bool(true));
+
+        // 3. Graceful degradation: created fails, collected succeeds -> returns collectedFolders.
+        fail_created.store(true, Ordering::SeqCst);
+        let degraded: Value =
+            serde_json::from_str(&core.get_favorite_folders_v2_json(true).unwrap()).unwrap();
+        assert_eq!(degraded["folders"].as_array().unwrap().len(), 0);
+        assert_eq!(degraded["collectedFolders"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn get_collection_items_v2_json_supports_single_page_season_and_fetch_all() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/v3/fav/resource/list" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "has_more": true,
+                        "info": {"title": "自建收藏夹", "upper": {"name": "本人"}},
+                        "medias": [
+                            {"attr": 0, "bvid": "BV1CREATED001", "title": "收藏曲一", "cover": "http://i0.hdslb.com/c1.jpg", "upper": {"name": "UP_A"}, "duration": 180, "ugc": {"first_cid": 41001}}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/space/fav/season/list" => {
+                let pn = req.query_param("pn").unwrap_or("1");
+                if pn == "1" {
+                    (
+                        200,
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "has_more": true,
+                                "info": {"title": "交响合集", "media_count": 2, "upper": {"name": "交响UP"}},
+                                "medias": [
+                                    {"attr": 0, "bvid": "BV1SEASON001", "title": "第一乐章", "cover": "http://i0.hdslb.com/s1.jpg", "upper": {"name": "交响UP"}, "duration": 300, "ugc": {"first_cid": 51001}}
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "has_more": false,
+                                "info": {"title": "交响合集", "media_count": 2, "upper": {"name": "交响UP"}},
+                                "medias": [
+                                    {"attr": 0, "bvid": "BV1SEASON002", "title": "第二乐章", "cover": "http://i0.hdslb.com/s2.jpg", "upper": {"name": "交响UP"}, "duration": 320, "ugc": {"first_cid": 51002}}
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            _ => (404, json!({"code": -404}).to_string()),
+        });
+
+        let dirs = TestDirs::new("s1-collection-items-v2");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // 1. Single page created folder
+        let fav_page: Value = serde_json::from_str(
+            &core
+                .get_collection_items_v2_json(
+                    "9001".to_string(),
+                    "created".to_string(),
+                    None,
+                    1,
+                    false,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fav_page["hasMore"], Value::Bool(true));
+        assert_eq!(fav_page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fav_page["items"][0]["bvid"],
+            Value::String("BV1CREATED001".to_string())
+        );
+        assert_eq!(fav_page["items"][0]["cid"], Value::from(41001));
+
+        // 2. Single page season
+        let season_page: Value = serde_json::from_str(
+            &core
+                .get_collection_items_v2_json(
+                    "8888".to_string(),
+                    "season".to_string(),
+                    Some(66001),
+                    1,
+                    false,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(season_page["hasMore"], Value::Bool(true));
+        assert_eq!(season_page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            season_page["items"][0]["bvid"],
+            Value::String("BV1SEASON001".to_string())
+        );
+
+        // 3. fetch_all = true across both pages of season
+        let season_all: Value = serde_json::from_str(
+            &core
+                .get_collection_items_v2_json(
+                    "8888".to_string(),
+                    "season".to_string(),
+                    Some(66001),
+                    1,
+                    true,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(season_all["hasMore"], Value::Bool(false));
+        let all_items = season_all["items"].as_array().unwrap();
+        assert_eq!(all_items.len(), 2);
+        assert_eq!(all_items[0]["bvid"], Value::String("BV1SEASON001".to_string()));
+        assert_eq!(all_items[1]["bvid"], Value::String("BV1SEASON002".to_string()));
+    }
+
+    #[test]
+    fn resolve_bilibili_input_v2_json_covers_collection_batch_fallback_and_ugc_season() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/space/fav/season/list" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "info": {
+                            "title": "空间合集精选",
+                            "cover": "http://i0.hdslb.com/col_cover.jpg",
+                            "media_count": 2,
+                            "upper": {"name": "合集UP"}
+                        },
+                        "medias": [
+                            {"attr": 0, "bvid": "BV1COLITEM001", "title": "合集首曲", "cover": "http://i0.hdslb.com/i1.jpg", "upper": {"name": "合集UP"}, "duration": 200, "ugc": {"first_cid": 61001}},
+                            {"attr": 0, "bvid": "BV1COLITEM002", "title": "合集次曲", "cover": "http://i0.hdslb.com/i2.jpg", "upper": {"name": "合集UP"}, "duration": 210, "ugc": {"first_cid": 61002}}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/web-interface/view" => {
+                let bvid = req.query_param("bvid").unwrap_or("");
+                match bvid {
+                    "BV1SINGLE001" => (
+                        200,
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "bvid": "BV1SINGLE001",
+                                "title": "带合集单视频",
+                                "pic": "http://i0.hdslb.com/single.jpg",
+                                "duration": 420,
+                                "owner": {"name": "单曲UP"},
+                                "pages": [
+                                    {"page": 1, "cid": 71001, "part": "第一P", "duration": 200},
+                                    {"page": 2, "cid": 71002, "part": "第二P", "duration": 220}
+                                ],
+                                "ugc_season": {
+                                    "id": 9901,
+                                    "title": "所属UGC合集",
+                                    "cover": "http://i0.hdslb.com/ugc.jpg",
+                                    "sections": [{
+                                        "episodes": [
+                                            {"bvid": "BV1SINGLE001", "cid": 71001, "title": "合集EP1", "arc": {"pic": "http://i0.hdslb.com/e1.jpg", "duration": 200}},
+                                            {"bvid": "BV1SINGLE002", "cid": 72001, "title": "合集EP2", "arc": {"pic": "http://i0.hdslb.com/e2.jpg", "duration": 230}}
+                                        ]
+                                    }]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    "BV1BATCH0002" => (
+                        200,
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "bvid": "BV1BATCH0002",
+                                "title": "批量第二首",
+                                "pic": "http://i0.hdslb.com/b2.jpg",
+                                "duration": 180,
+                                "owner": {"name": "批量UP"},
+                                "cid": 73001,
+                                "pages": [
+                                    {"page": 1, "cid": 73001, "part": "P1", "duration": 180}
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    _ => (
+                        200,
+                        json!({"code": -404, "message": "稿件不存在"}).to_string(),
+                    ),
+                }
+            }
+            _ => (404, json!({"code": -404}).to_string()),
+        });
+
+        let dirs = TestDirs::new("s1-resolve-v2");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // 1. Collection link
+        let col: Value = serde_json::from_str(
+            &core
+                .resolve_bilibili_input_v2_json(
+                    "https://space.bilibili.com/12345/channel/collectiondetail?sid=8888"
+                        .to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            col["collectionId"],
+            Value::String("bili_season_8888".to_string())
+        );
+        assert_eq!(
+            col["collectionKind"],
+            Value::String("season".to_string())
+        );
+        assert!(col["requestedPage"].is_null());
+        assert_eq!(col["items"].as_array().unwrap().len(), 2);
+
+        // 2. Batch input with 2 valid videos
+        let batch: Value = serde_json::from_str(
+            &core
+                .resolve_bilibili_input_v2_json(
+                    "https://www.bilibili.com/video/BV1SINGLE001\nhttps://www.bilibili.com/video/BV1BATCH0002"
+                        .to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            batch["collectionKind"],
+            Value::String("batch".to_string())
+        );
+        assert!(batch["requestedPage"].is_null());
+        assert_eq!(batch["items"].as_array().unwrap().len(), 3);
+
+        // 3. Batch input where only 1 valid non-collection video resolves -> falls back to resolve_view,
+        // preserving requestedPage and ugc_season!
+        let fallback: Value = serde_json::from_str(
+            &core
+                .resolve_bilibili_input_v2_json(
+                    "https://www.bilibili.com/video/BV1SINGLE001?p=2\nBV1INVALID99"
+                        .to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            fallback.get("collectionKind").is_none(),
+            "single valid batch fallback must not return collectionKind=batch"
+        );
+        assert_eq!(fallback["requestedPage"], Value::from(2));
+        assert_eq!(fallback["items"].as_array().unwrap().len(), 2);
+        assert_eq!(fallback["season"]["seasonId"], Value::from(9901));
+        assert_eq!(fallback["season"]["items"].as_array().unwrap().len(), 2);
+
+        // 4. Direct single video with ?p=2 and ugc_season
+        let single: Value = serde_json::from_str(
+            &core
+                .resolve_bilibili_input_v2_json(
+                    "https://www.bilibili.com/video/BV1SINGLE001?p=2".to_string(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(single["requestedPage"], Value::from(2));
+        assert_eq!(single["isMultiPart"], Value::Bool(true));
+        assert_eq!(
+            single["season"]["collectionId"],
+            Value::String("bili_season_9901".to_string())
+        );
+    }
+
+    #[test]
+    fn import_tracks_json_concurrently_fills_cid_preserves_collection_meta_and_d05_reattaches() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/web-interface/view" => {
+                let bvid = req.query_param("bvid").unwrap_or("");
+                let idx = bvid
+                    .chars()
+                    .last()
+                    .and_then(|c| c.to_digit(10))
+                    .unwrap_or(1) as i64;
+                let p1_cid = idx * 1000 + 1;
+                let p2_cid = idx * 1000 + 2;
+                let p3_cid = idx * 1000 + 3;
+                (
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "bvid": bvid,
+                            "title": format!("远端视频标题{idx}"),
+                            "pic": format!("http://i0.hdslb.com/remote_{idx}.jpg"),
+                            "duration": 200 + idx * 10,
+                            "owner": {"name": format!("远端UP{idx}")},
+                            "pages": [
+                                {"page": 1, "cid": p1_cid, "part": format!("原视频P1_{idx}"), "duration": 200 + idx * 10},
+                                {"page": 2, "cid": p2_cid, "part": format!("原视频P2_{idx}"), "duration": 180},
+                                {"page": 3, "cid": p3_cid, "part": format!("原视频P3_{idx}"), "duration": 190}
+                            ]
+                        }
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (404, json!({"code": -404}).to_string()),
+        });
+
+        let dirs = TestDirs::new("s1-concurrent-import-d05");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // Pre-import BV1CONC00001 as a standalone track (no collectionId) to verify D-05 re-attachment.
+        let standalone: Vec<Value> = serde_json::from_str(
+            &core
+                .import_tracks_json(
+                    json!([{
+                        "source": "bilibili",
+                        "bvid": "BV1CONC00001",
+                        "cid": 1001,
+                        "page": 1,
+                        "title": "先前单曲",
+                        "artist": "老UP",
+                        "duration": 210,
+                        "sourceUrl": "https://www.bilibili.com/video/BV1CONC00001"
+                    }])
+                    .to_string(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let existing_id = standalone[0]["id"].as_str().unwrap().to_string();
+
+        // Concurrently import 5 cross-BV collection tracks (all with cid = 0 and page = 1..=5).
+        // Item 3 leaves cover/duration/sourceUrl blank so we verify blank-only backfill.
+        let batch_items = json!([
+            {
+                "source": "bilibili",
+                "bvid": "BV1CONC00001",
+                "cid": 0,
+                "page": 1,
+                "title": "合集曲目1",
+                "artist": "合集UP1",
+                "album": "追更合集Alpha",
+                "cover": "https://i0.hdslb.com/caller_1.jpg",
+                "duration": 210,
+                "sourceUrl": "https://www.bilibili.com/video/BV1CONC00001",
+                "collectionId": "bili_season_777",
+                "collectionTitle": "追更合集Alpha"
+            },
+            {
+                "source": "bilibili",
+                "bvid": "BV1CONC00002",
+                "cid": 0,
+                "page": 2,
+                "title": "合集曲目2",
+                "artist": "合集UP2",
+                "album": "追更合集Alpha",
+                "cover": "https://i0.hdslb.com/caller_2.jpg",
+                "duration": 220,
+                "sourceUrl": "https://www.bilibili.com/video/BV1CONC00002",
+                "collectionId": "bili_season_777",
+                "collectionTitle": "追更合集Alpha"
+            },
+            {
+                "source": "bilibili",
+                "bvid": "BV1CONC00003",
+                "cid": 0,
+                "page": 3,
+                "title": "合集曲目3",
+                "artist": "合集UP3",
+                "album": "追更合集Alpha",
+                "cover": "",
+                "duration": 0,
+                "sourceUrl": "",
+                "collectionId": "bili_season_777",
+                "collectionTitle": "追更合集Alpha"
+            },
+            {
+                "source": "bilibili",
+                "bvid": "BV1CONC00004",
+                "cid": 0,
+                "page": 4,
+                "title": "合集曲目4",
+                "artist": "合集UP4",
+                "album": "追更合集Alpha",
+                "cover": "https://i0.hdslb.com/caller_4.jpg",
+                "duration": 240,
+                "sourceUrl": "https://www.bilibili.com/video/BV1CONC00004",
+                "collectionId": "bili_season_777",
+                "collectionTitle": "追更合集Alpha"
+            },
+            {
+                "source": "bilibili",
+                "bvid": "BV1CONC00005",
+                "cid": 0,
+                "page": 5,
+                "title": "合集曲目5",
+                "artist": "合集UP5",
+                "album": "追更合集Alpha",
+                "cover": "https://i0.hdslb.com/caller_5.jpg",
+                "duration": 250,
+                "sourceUrl": "https://www.bilibili.com/video/BV1CONC00005",
+                "collectionId": "bili_season_777",
+                "collectionTitle": "追更合集Alpha"
+            }
+        ])
+        .to_string();
+
+        let imported: Vec<Value> = serde_json::from_str(
+            &core.import_tracks_json(batch_items, None, None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(imported.len(), 5);
+
+        // Input order, P1 CIDs (never P2/P3), collection metadata, and page index preserved.
+        for (i, track) in imported.iter().enumerate() {
+            let idx = (i + 1) as i64;
+            assert_eq!(track["bvid"], Value::String(format!("BV1CONC0000{idx}")));
+            assert_eq!(
+                track["cid"],
+                Value::from(idx * 1000 + 1),
+                "cross-BV track must pick P1 cid, not video part {idx}"
+            );
+            assert_eq!(
+                track["collectionId"],
+                Value::String("bili_season_777".to_string())
+            );
+            assert_eq!(
+                track["collectionTitle"],
+                Value::String("追更合集Alpha".to_string())
+            );
+            assert_eq!(
+                track["album"],
+                Value::String("追更合集Alpha".to_string())
+            );
+        }
+
+        // Non-empty caller metadata preserved; blank metadata on item #3 filled from view.
+        assert_eq!(imported[1]["page"], Value::from(2));
+        assert_eq!(imported[1]["title"], Value::String("合集曲目2".to_string()));
+        assert_eq!(imported[2]["page"], Value::from(3));
+        assert_eq!(
+            imported[2]["cover"],
+            Value::String("https://i0.hdslb.com/remote_3.jpg".to_string())
+        );
+        assert_eq!(imported[2]["duration"], Value::from(230));
+        assert_eq!(
+            imported[2]["sourceUrl"],
+            Value::String("https://www.bilibili.com/video/BV1CONC00003?p=1".to_string())
+        );
+        assert_eq!(imported[4]["page"], Value::from(5));
+
+        // D-05: previously standalone track deduplicated and re-attached to collection.
+        assert_eq!(imported[0]["id"], Value::String(existing_id.clone()));
+        let snapshot: Value = serde_json::from_str(&core.load_library_json().unwrap()).unwrap();
+        let tracks = snapshot["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 5);
+        let reattached = tracks
+            .iter()
+            .find(|t| t["id"] == Value::String(existing_id.clone()))
+            .unwrap();
+        assert_eq!(
+            reattached["collectionId"],
+            Value::String("bili_season_777".to_string())
+        );
+        assert_eq!(
+            reattached["collectionTitle"],
+            Value::String("追更合集Alpha".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_audio_stream_fresh_json_cross_bv_zero_cid_hits_part_one() {
+        let mock = MiniMockServer::start(|req| match req.path.as_str() {
+            "/x/web-interface/nav" => (200, mock_nav_json()),
+            "/x/web-interface/view" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": "BV1CROSSBV01",
+                        "title": "跨BV合集单曲",
+                        "pic": "https://i0.hdslb.com/bfs/archive/cross.jpg",
+                        "duration": 500,
+                        "owner": {"name": "合集UP"},
+                        "pages": [
+                            {"page": 1, "cid": 111001, "part": "正片P1", "duration": 240},
+                            {"page": 5, "cid": 555005, "part": "无关P5", "duration": 260}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/player/wbi/playurl" => {
+                let cid = req.query_param("cid").unwrap_or("0");
+                (
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "quality": 80,
+                            "accept_quality": [80],
+                            "accept_description": ["1080P 高清"],
+                            "dash": {
+                                "audio": [{
+                                    "id": 30280,
+                                    "bandwidth": 192000,
+                                    "baseUrl": format!("https://cdn.invalid/cross_{cid}.m4a")
+                                }]
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (404, json!({"code": -404}).to_string()),
+        });
+
+        let dirs = TestDirs::new("s1-cross-bv-cid-zero");
+        let seeded_doc = json!({
+            "version": 1,
+            "tracks": [{
+                "id": "tr_cross_bv_05",
+                "source": "bilibili",
+                "bvid": "BV1CROSSBV01",
+                "cid": 0,
+                "page": 5,
+                "title": "合集第5首",
+                "artist": "合集UP",
+                "album": "跨BV合集",
+                "cover": "https://i0.hdslb.com/bfs/archive/cross.jpg",
+                "duration": 240,
+                "sourceUrl": "https://www.bilibili.com/video/BV1CROSSBV01",
+                "collectionId": "bili_season_999",
+                "collectionTitle": "跨BV合集",
+                "favorite": false,
+                "trimStart": 0.0,
+                "trimEnd": 0.0,
+                "playCount": 0,
+                "addedAt": 1700000000
+            }],
+            "playlists": [],
+            "settings": {}
+        });
+        fs::write(
+            dirs.data.join("library.json"),
+            serde_json::to_string_pretty(&seeded_doc).unwrap(),
+        )
+        .unwrap();
+
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        let stream: Value = serde_json::from_str(
+            &core
+                .resolve_audio_stream_fresh_json("tr_cross_bv_05".to_string(), false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stream["url"],
+            Value::String("https://cdn.invalid/cross_111001.m4a".to_string()),
+            "cross-BV track with cid=0 and page=5 must resolve P1 (111001), not P5 (555005)"
+        );
+
+        let disk: Value =
+            serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk["tracks"][0]["cid"], Value::from(111001));
     }
 }

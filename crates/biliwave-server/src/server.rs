@@ -26,7 +26,7 @@ const UPLOAD_BODY_LIMIT: usize = 200 * 1024 * 1024;
 /// 优雅退出等待在途连接关闭的上限（超时后主动 `abort()`，`C-P2-1`）。
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 返回与 `tests/contract/routes_snapshot.json` 一致的 38 条 `(method, path)` 路由清单。
+/// 返回与 `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 一致的 38 条 `(method, path)` 路由清单。
 ///
 /// 其中最后一条 `GET /{filename:.*}` 为静态文件通配路由，`axum` 内部注册为
 /// `/{*filename}`，但对外契约路径保持快照冻结文本。

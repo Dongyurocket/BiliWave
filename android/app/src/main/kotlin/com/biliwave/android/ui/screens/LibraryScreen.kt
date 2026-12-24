@@ -121,6 +121,7 @@ import com.biliwave.android.core.LibraryCollectionItem
 import com.biliwave.android.core.LibraryCollectionKind
 import com.biliwave.android.core.LibraryDisplayEntry
 import com.biliwave.android.core.LibraryFilterTab
+import com.biliwave.android.core.ResolveInputOutcome
 import com.biliwave.android.core.ResolvedBiliCandidate
 import com.biliwave.android.core.ShareUrlExtractor
 import com.biliwave.android.core.TrackItem
@@ -178,9 +179,151 @@ internal fun shouldResetImportDialogState(
     hasCandidates: Boolean,
 ): Boolean = hasCandidates && resolveSessionId != lastAppliedSessionId
 
-/** Pure clipboard Bilibili URL detector backed by [ShareUrlExtractor]. */
+/**
+ * Pure clipboard Bilibili input detector backed by [ShareUrlExtractor.extractInputForResolve]:
+ * returns a single video / short link / collection URL, or a clean multi-line batch string
+ * when `>= 2` distinct Bilibili entries are present.
+ */
 internal fun detectClipboardBiliUrl(clipboardText: String?): String? =
-    ShareUrlExtractor.extract(clipboardText)
+    ShareUrlExtractor.extractInputForResolve(clipboardText)
+
+/** Banner headline for the clipboard quick-resolve bar (`S4` / Decision A-02). */
+internal fun clipboardBannerLabel(detectedInput: String?): String = when {
+    ShareUrlExtractor.isMultiLineBatchInput(detectedInput) -> "检测到多条 B 站链接"
+    ShareUrlExtractor.isCollectionUrl(detectedInput) -> "检测到 B 站合集/收藏夹链接"
+    else -> "检测到剪贴板 B 站链接"
+}
+
+/** Single-line banner subtitle; multi-line batch input collapses to `共 N 条 · <first>`. */
+internal fun clipboardBannerPreview(detectedInput: String?): String {
+    if (detectedInput.isNullOrBlank()) return ""
+    val tokens = ShareUrlExtractor.extractBatchTokens(detectedInput)
+    return if (tokens.size >= 2) {
+        "共 ${tokens.size} 条 · ${tokens.first()}"
+    } else {
+        detectedInput.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    }
+}
+
+/** Preview mode of [ImportMusicBottomSheet] after a resolve completes (`S4` §4.3 part 3). */
+internal enum class ImportPreviewMode {
+    /** Single video (optionally belonging to an unswitched `ugc_season`). */
+    SINGLE,
+
+    /** Same-BV multi-P video (no `collectionKind`). */
+    MULTI_PART,
+
+    /** User switched a single video into its parent `ugc_season` preview. */
+    SEASON_SWITCHED,
+
+    /** Direct cross-BV collection / favlist / series URL (`season` / `fav` / `series`). */
+    CROSS_BV_COLLECTION,
+
+    /** Multi-line batch input (`collectionKind == "batch"`). */
+    BATCH,
+}
+
+/** Pure preview-mode detector; tolerates legacy `resolvedCandidates` without an outcome. */
+internal fun resolveImportPreviewMode(
+    outcome: ResolveInputOutcome?,
+    previewUseSeason: Boolean,
+    candidateCount: Int,
+): ImportPreviewMode = when {
+    outcome?.isBatchInput == true -> ImportPreviewMode.BATCH
+    outcome?.isCrossBvidCollection == true -> ImportPreviewMode.CROSS_BV_COLLECTION
+    previewUseSeason && outcome?.season != null -> ImportPreviewMode.SEASON_SWITCHED
+    candidateCount > 1 -> ImportPreviewMode.MULTI_PART
+    else -> ImportPreviewMode.SINGLE
+}
+
+/** Collection-style modes group the selection into one library collection by default. */
+internal val ImportPreviewMode.isCollectionLike: Boolean
+    get() = this == ImportPreviewMode.MULTI_PART ||
+        this == ImportPreviewMode.SEASON_SWITCHED ||
+        this == ImportPreviewMode.CROSS_BV_COLLECTION
+
+/** Explanatory hint shown above the preview list; `null` when no hint is needed. */
+internal fun importPreviewHint(mode: ImportPreviewMode, count: Int): String? = when (mode) {
+    ImportPreviewMode.MULTI_PART -> "检测到 $count 个分 P，将作为 1 个合集加入曲库"
+    ImportPreviewMode.CROSS_BV_COLLECTION ->
+        "已解析整套 B 站合集/收藏夹/系列（共 $count 首），将收拢为 1 个曲库合集"
+    ImportPreviewMode.BATCH -> "已批量解析 $count 首曲目；填名称可收拢为合集，留空则按单曲入库"
+    ImportPreviewMode.SEASON_SWITCHED, ImportPreviewMode.SINGLE -> null
+}
+
+/** Row prefix: `P<page> · ` for multi-P, `<n>. ` for collection / batch lists, empty for single. */
+internal fun importPreviewRowPrefix(mode: ImportPreviewMode, index: Int, page: Int): String = when (mode) {
+    ImportPreviewMode.MULTI_PART -> "P${page.coerceAtLeast(1)} · "
+    ImportPreviewMode.SEASON_SWITCHED,
+    ImportPreviewMode.CROSS_BV_COLLECTION,
+    ImportPreviewMode.BATCH,
+    -> "${index + 1}. "
+    ImportPreviewMode.SINGLE -> ""
+}
+
+/** Default collection name per mode (batch stays empty so tracks import as singles unless named). */
+internal fun defaultImportCollectionName(
+    mode: ImportPreviewMode,
+    outcome: ResolveInputOutcome?,
+    candidates: List<ResolvedBiliCandidate>,
+): String {
+    val fallback = candidates.firstOrNull { it.album.isNotBlank() }?.album
+        ?: candidates.firstOrNull()?.title.orEmpty()
+    return when (mode) {
+        ImportPreviewMode.BATCH -> ""
+        ImportPreviewMode.SEASON_SWITCHED -> outcome?.season?.title?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+        ImportPreviewMode.CROSS_BV_COLLECTION -> outcome?.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: candidates.firstNotNullOfOrNull { it.collectionTitle?.trim()?.takeIf { t -> t.isNotEmpty() } }
+            ?: fallback
+        ImportPreviewMode.MULTI_PART -> outcome?.title?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+        ImportPreviewMode.SINGLE -> fallback
+    }
+}
+
+/** Multi-P imports require a non-blank collection name (`S4`: 名称必填). */
+internal fun isImportCollectionNameRequired(mode: ImportPreviewMode): Boolean =
+    mode == ImportPreviewMode.MULTI_PART
+
+/** Value forwarded as `customAlbumTitle` to `importResolvedCandidates`; `null` for single videos. */
+internal fun importCollectionNameArg(mode: ImportPreviewMode, name: String): String? =
+    if (mode == ImportPreviewMode.SINGLE) null else name.trim().ifBlank { null }
+
+/** Sheet headline per preview mode. */
+internal fun importSheetTitle(mode: ImportPreviewMode): String = when (mode) {
+    ImportPreviewMode.MULTI_PART -> "导入多 P 合集"
+    ImportPreviewMode.SEASON_SWITCHED, ImportPreviewMode.CROSS_BV_COLLECTION -> "导入 B 站合集"
+    ImportPreviewMode.BATCH -> "批量导入"
+    ImportPreviewMode.SINGLE -> "导入音乐"
+}
+
+/** Primary import button label. */
+internal fun importPrimaryButtonText(
+    mode: ImportPreviewMode,
+    autoPlay: Boolean,
+    selectedCount: Int,
+    collectionName: String,
+): String {
+    val groups = mode.isCollectionLike || (mode == ImportPreviewMode.BATCH && collectionName.isNotBlank())
+    return when {
+        groups && autoPlay -> "导入合集并播放 ($selectedCount)"
+        groups -> "作为合集导入 ($selectedCount)"
+        mode == ImportPreviewMode.BATCH && autoPlay -> "导入并播放 ($selectedCount)"
+        mode == ImportPreviewMode.BATCH -> "逐首导入 ($selectedCount)"
+        autoPlay -> "导入并播放"
+        else -> "导入曲库"
+    }
+}
+
+/** `ugc_season` switch-card text (Decision A-02, default unswitched). */
+internal fun seasonSwitchCardText(seasonTitle: String, count: Int, switched: Boolean): String =
+    if (switched) {
+        "当前预览合集《$seasonTitle》（共 $count 首）"
+    } else {
+        "该视频属于合集《$seasonTitle》（共 $count 首）"
+    }
+
+/** `ugc_season` switch-card pill label. */
+internal fun seasonSwitchPillLabel(switched: Boolean): String = if (switched) "仅当前视频" else "切换整套"
 
 /** Pure visibility predicate for the dismissible clipboard quick-import banner. */
 internal fun shouldShowClipboardBanner(
@@ -1883,24 +2026,17 @@ private fun CollectionDetailBottomSheet(
         resolveCollectionLocateIndex(visibleParts, currentTrackId, progress) >= 0
     }
 
-    val primaryPlayLabel = when {
-        isPlayingInside -> {
-            val playingPage = currentPartInCol?.let { chapterNumbers[it.id] ?: it.page }
-            if (playingPage != null && playingPage > 0) "暂停播放 · P$playingPage" else "暂停播放"
-        }
-        progress != null && !progress.completed && progress.lastPage > 0 -> {
-            if (progress.lastPositionMs > 0L) {
-                "续播 P${progress.lastPage} · ${formatMs(progress.lastPositionMs)}"
-            } else {
-                "续播 P${progress.lastPage}"
-            }
-        }
-        else -> {
-            val first = collection.tracks.firstOrNull()
-            val number = chapterNumbers[first?.id] ?: first?.page ?: 1
-            if (isReversed) "从 P$number 倒序播放" else "从 P$number 顺序播放"
-        }
-    }
+    val playingPage = currentPartInCol?.let { chapterNumbers[it.id] ?: it.page }
+    val firstTrack = collection.tracks.firstOrNull()
+    val firstNumber = chapterNumbers[firstTrack?.id] ?: firstTrack?.page ?: 1
+    val primaryPlayLabel = formatCollectionPrimaryPlayLabel(
+        kind = collection.kind,
+        isPlayingInside = isPlayingInside,
+        playingPage = playingPage,
+        progress = progress,
+        firstNumber = firstNumber,
+        isReversed = isReversed,
+    )
 
     BiliWaveModalSheet(
         onDismissRequest = onDismiss,
@@ -2040,7 +2176,11 @@ private fun CollectionDetailBottomSheet(
                     }
                     BiliWaveCircleIconButton(
                         icon = Icons.Rounded.Search,
-                        contentDescription = "搜索合集分 P",
+                        contentDescription = when (collection.kind) {
+                            LibraryCollectionKind.CUSTOM -> "搜索合集曲目"
+                            LibraryCollectionKind.CHAPTERS -> "搜索合集章节"
+                            LibraryCollectionKind.MULTI_PART -> "搜索合集分 P"
+                        },
                         onClick = {
                             if (partSearchActive) {
                                 partSearchActive = false
@@ -2113,8 +2253,12 @@ private fun CollectionDetailBottomSheet(
                     item(key = "detail_empty_parts_${collection.key}", contentType = "empty_parts") {
                         BiliWaveEmptyState(
                             icon = Icons.Rounded.Search,
-                            title = "未找到匹配分 P",
-                            subtitle = "可尝试输入集数（如 P2）或关键词",
+                            title = if (collection.kind == LibraryCollectionKind.CUSTOM) "未找到匹配曲目" else "未找到匹配分 P",
+                            subtitle = if (collection.kind == LibraryCollectionKind.CUSTOM) {
+                                "可尝试输入序号（如 第 2 首、2）或关键词"
+                            } else {
+                                "可尝试输入集数（如 P2）或关键词"
+                            },
                             secondaryActionLabel = if (partSearchQuery.isNotBlank()) "清空筛选" else null,
                             onSecondaryAction = if (partSearchQuery.isNotBlank()) {
                                 { partSearchQuery = "" }
@@ -2131,7 +2275,7 @@ private fun CollectionDetailBottomSheet(
                         items = visibleParts,
                         key = { _, part -> "detail_part_${collection.key}_${part.id}" },
                         contentType = { _, _ -> "collection_part" },
-                    ) { _, part ->
+                    ) { listIndex, part ->
                         val isCached = BiliWaveViewModel.isTrackCachedForUi(part, cachedTrackKeys)
                         val partProgressFraction = if (
                             progress != null &&
@@ -2154,7 +2298,7 @@ private fun CollectionDetailBottomSheet(
                         ) {
                             CollectionPartRow(
                                 part = part,
-                                displayIndex = chapterNumbers[part.id] ?: part.page,
+                                displayIndex = chapterNumbers[part.id] ?: if (part.page > 0) part.page else listIndex + 1,
                                 kind = collection.kind,
                                 isPlayingCurrent = part.id == currentTrackId,
                                 isAudioPlaying = isAudioPlaying,
@@ -2194,11 +2338,130 @@ internal fun resolveVisiblePartsForCollection(
     val base = collection.tracks
     val q = partQuery.trim()
     if (q.isEmpty()) return base
+    val compactQ = q.replace(" ", "")
     return base.filter { part ->
         val number = chapterNumbers[part.id] ?: part.page
         part.title.contains(q, ignoreCase = true) ||
             "p$number".contains(q, ignoreCase = true) ||
+            (collection.kind == LibraryCollectionKind.CUSTOM && "第${number}首".contains(compactQ, ignoreCase = true)) ||
             number.toString() == q
+    }
+}
+
+/**
+ * Formats a collection item ordinal (`A-03`):
+ * - [LibraryCollectionKind.CUSTOM] (cross-BV subscribed season / fav / series / batch): `"第 N 首"`
+ * - [LibraryCollectionKind.MULTI_PART] / [LibraryCollectionKind.CHAPTERS]: `"PN"`
+ */
+internal fun formatCollectionOrdinal(
+    kind: LibraryCollectionKind,
+    number: Int,
+): String {
+    val safeNumber = number.coerceAtLeast(1)
+    return when (kind) {
+        LibraryCollectionKind.CUSTOM -> "第 $safeNumber 首"
+        LibraryCollectionKind.MULTI_PART,
+        LibraryCollectionKind.CHAPTERS,
+        -> "P$safeNumber"
+    }
+}
+
+/**
+ * Formats the resume action label (`A-03`):
+ * - [LibraryCollectionKind.CUSTOM]: `"续播 第 N 首"` or `"续播 第 N 首 · mm:ss"`
+ * - [LibraryCollectionKind.MULTI_PART] / [LibraryCollectionKind.CHAPTERS]: `"续播 PN"` or `"续播 PN · mm:ss"`
+ */
+internal fun formatCollectionResumeLabel(
+    kind: LibraryCollectionKind,
+    lastPage: Int,
+    positionText: String = "",
+): String {
+    val ordinal = formatCollectionOrdinal(kind, lastPage)
+    val cleanPosition = positionText.trim()
+    return if (cleanPosition.isNotEmpty()) {
+        "续播 $ordinal · $cleanPosition"
+    } else {
+        "续播 $ordinal"
+    }
+}
+
+/**
+ * Formats the resume prefix inside [buildCollectionSubtitle] (`A-03`):
+ * - [LibraryCollectionKind.CUSTOM]: `"上次 第 N 首 mm:ss · "`
+ * - [LibraryCollectionKind.MULTI_PART] / [LibraryCollectionKind.CHAPTERS]: `"上次 PN mm:ss · "`
+ */
+internal fun formatCollectionSubtitleResumePrefix(
+    kind: LibraryCollectionKind,
+    lastPage: Int,
+    positionText: String,
+): String {
+    val ordinal = formatCollectionOrdinal(kind, lastPage)
+    val cleanPosition = positionText.trim()
+    return if (cleanPosition.isNotEmpty()) {
+        "上次 $ordinal $cleanPosition · "
+    } else {
+        "上次 $ordinal · "
+    }
+}
+
+/** Formats the primary play/pause/resume button label inside [CollectionDetailBottomSheet]. */
+internal fun formatCollectionPrimaryPlayLabel(
+    kind: LibraryCollectionKind,
+    isPlayingInside: Boolean,
+    playingPage: Int?,
+    progress: CollectionProgress?,
+    firstNumber: Int,
+    isReversed: Boolean,
+): String = when {
+    isPlayingInside -> {
+        if (playingPage != null && playingPage > 0) {
+            "暂停播放 · ${formatCollectionOrdinal(kind, playingPage)}"
+        } else {
+            "暂停播放"
+        }
+    }
+    progress != null && !progress.completed && progress.lastPage > 0 -> {
+        val positionText = if (progress.lastPositionMs > 0L) formatMs(progress.lastPositionMs) else ""
+        formatCollectionResumeLabel(kind, progress.lastPage, positionText)
+    }
+    else -> {
+        val number = firstNumber.coerceAtLeast(1)
+        when (kind) {
+            LibraryCollectionKind.CUSTOM -> {
+                if (isReversed) "从第 $number 首倒序播放" else "从第 $number 首顺序播放"
+            }
+            LibraryCollectionKind.MULTI_PART,
+            LibraryCollectionKind.CHAPTERS,
+            -> {
+                if (isReversed) "从 P$number 倒序播放" else "从 P$number 顺序播放"
+            }
+        }
+    }
+}
+
+/**
+ * Formats the compact leading badge inside [CollectionPartRow]'s fixed `44.dp` box (`A-03`) so
+ * labels never clip even for 3-digit collections:
+ * - [LibraryCollectionKind.CUSTOM]: zero-padded track index (`"01"`, `"02"`, ..., `"100"`),
+ *   preferring positive [page] and falling back to 0-based [index] + 1.
+ * - [LibraryCollectionKind.CHAPTERS]: zero-padded chapter index (`"01"`, `"02"`).
+ * - [LibraryCollectionKind.MULTI_PART]: preserves `"P01"`, `"P02"` multi-part badge.
+ */
+internal fun formatCollectionItemBadge(
+    kind: LibraryCollectionKind,
+    page: Int,
+    index: Int,
+): String = when (kind) {
+    LibraryCollectionKind.CHAPTERS -> {
+        val number = if (index >= 0) index + 1 else page.coerceAtLeast(1)
+        String.format(Locale.US, "%02d", number)
+    }
+    LibraryCollectionKind.CUSTOM -> {
+        val number = if (page > 0) page else (index + 1).coerceAtLeast(1)
+        String.format(Locale.US, "%02d", number)
+    }
+    LibraryCollectionKind.MULTI_PART -> {
+        String.format(Locale.US, "P%02d", page.coerceAtLeast(1))
     }
 }
 
@@ -2213,13 +2476,19 @@ private fun formatCollectionDuration(totalSec: Long): String {
     }
 }
 
-private fun buildCollectionSubtitle(
+internal fun buildCollectionSubtitle(
     collection: LibraryCollectionItem,
     progress: CollectionProgress?,
 ): String = buildString {
     val resume = progress?.takeIf { !it.completed && it.lastPage > 0 }
     if (resume != null) {
-        append("上次 P${resume.lastPage} ${formatMs(resume.lastPositionMs)} · ")
+        append(
+            formatCollectionSubtitleResumePrefix(
+                kind = collection.kind,
+                lastPage = resume.lastPage,
+                positionText = formatMs(resume.lastPositionMs),
+            ),
+        )
     }
     if (collection.tracks.size < collection.totalCountInLibrary) {
         append("已筛选 ${collection.tracks.size} / ")
@@ -2416,11 +2685,11 @@ private fun CollectionPartRow(
     val palette = BiliWaveTheme.colors
     val haptics = rememberBiliWaveHaptics()
     val highlight = isPlayingCurrent || (selectionMode && selected)
-    val badgeText = if (kind == LibraryCollectionKind.CHAPTERS) {
-        String.format(Locale.US, "%02d", displayIndex)
-    } else {
-        String.format(Locale.US, "P%02d", part.page.coerceAtLeast(1))
-    }
+    val badgeText = formatCollectionItemBadge(
+        kind = kind,
+        page = part.page,
+        index = (displayIndex - 1).coerceAtLeast(0),
+    )
 
     Surface(
         modifier = Modifier
@@ -2555,7 +2824,7 @@ private fun CollectionPartRow(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = "分 P 更多操作",
+                            contentDescription = if (kind == LibraryCollectionKind.CUSTOM) "曲目更多操作" else "分 P 更多操作",
                             tint = if (highlight) palette.onBrandSoft else palette.textMuted,
                             modifier = Modifier.size(18.dp),
                         )
@@ -2849,6 +3118,9 @@ fun ImportMusicBottomSheet(
     onImportLocalAudio: (() -> Unit)? = null,
     onImportLocalAudioUris: ((List<Uri>) -> Unit)? = null,
     onQuickResolveUrl: ((String) -> Unit)? = null,
+    onOpenBatchSubscribed: (() -> Unit)? = null,
+    onToggleSeason: ((Boolean) -> Unit)? = null,
+    onRequestLogin: (() -> Unit)? = null,
 ) {
     val palette = BiliWaveTheme.colors
     val context = LocalContext.current
@@ -2864,6 +3136,13 @@ fun ImportMusicBottomSheet(
 
     var clipboardDetectedUrl by remember { mutableStateOf<String?>(null) }
     var clipboardDismissed by remember { mutableStateOf(false) }
+    var showBatchLoginHint by remember { mutableStateOf(false) }
+
+    val previewMode = resolveImportPreviewMode(
+        outcome = state.resolveInputOutcome,
+        previewUseSeason = state.previewUseSeason,
+        candidateCount = state.resolvedCandidates.size,
+    )
 
     LaunchedEffect(Unit) {
         clipboardDetectedUrl = readClipboardBiliUrl(context)
@@ -2892,9 +3171,11 @@ fun ImportMusicBottomSheet(
             return@LaunchedEffect
         }
         if (shouldResetImportDialogState(state.resolveSessionId, lastAppliedSessionId, hasCandidates = true)) {
-            val defaultAlbum = candidates.firstOrNull { it.album.isNotBlank() }?.album
-                ?: candidates.firstOrNull()?.title.orEmpty()
-            customAlbumTitle = defaultAlbum
+            customAlbumTitle = defaultImportCollectionName(
+                mode = resolveImportPreviewMode(state.resolveInputOutcome, state.previewUseSeason, candidates.size),
+                outcome = state.resolveInputOutcome,
+                candidates = candidates,
+            )
             alsoCreatePlaylist = false
             newPlaylistName = ""
             val missingIndices = candidates.indices.filter { idx ->
@@ -2910,7 +3191,7 @@ fun ImportMusicBottomSheet(
         }
     }
 
-    val isMultiPart = state.resolvedCandidates.size > 1
+    val hasMultipleCandidates = state.resolvedCandidates.size > 1
     val selectedCandidates = remember(selectedIndices, state.resolvedCandidates) {
         selectedIndices
             .distinct()
@@ -2933,7 +3214,7 @@ fun ImportMusicBottomSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = if (isMultiPart) "导入多 P 合集" else "导入音乐",
+                text = importSheetTitle(previewMode),
                 style = MaterialTheme.typography.titleLarge,
                 color = palette.textPrimary,
             )
@@ -2972,13 +3253,14 @@ fun ImportMusicBottomSheet(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "检测到剪贴板 B 站链接",
+                                text = clipboardBannerLabel(detectedUrl),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = palette.onBrandSoft,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = detectedUrl,
+                                text = clipboardBannerPreview(detectedUrl),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.onBrandSoft.copy(alpha = 0.85f),
                                 maxLines = 1,
@@ -3030,9 +3312,9 @@ fun ImportMusicBottomSheet(
             OutlinedTextField(
                 value = state.importInputText,
                 onValueChange = onInputChange,
-                label = { Text("粘贴 B 站链接、b23.tv 或 BV 号") },
+                label = { Text("粘贴视频、合集/收藏夹链接，或多行 BV 号") },
                 singleLine = false,
-                maxLines = 3,
+                maxLines = 4,
                 shape = RoundedCornerShape(BiliWaveRadius.Sm),
                 trailingIcon = if (state.importInputText.isNotEmpty()) {
                     {
@@ -3056,8 +3338,9 @@ fun ImportMusicBottomSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (isMultiPart) {
+                if (hasMultipleCandidates) {
                     val allSelected = selectedIndices.size == state.resolvedCandidates.size
+                    val unit = if (previewMode == ImportPreviewMode.MULTI_PART) "集" else "首"
                     TextButton(
                         onClick = {
                             selectedIndices = if (allSelected) {
@@ -3068,7 +3351,7 @@ fun ImportMusicBottomSheet(
                         },
                         contentPadding = PaddingValues(horizontal = 4.dp),
                     ) {
-                        Text(if (allSelected) "取消全选" else "全选 (${state.resolvedCandidates.size} 集)")
+                        Text(if (allSelected) "取消全选" else "全选 (${state.resolvedCandidates.size} $unit)")
                     }
                 } else {
                     Spacer(modifier = Modifier.width(1.dp))
@@ -3088,6 +3371,50 @@ fun ImportMusicBottomSheet(
                         text = if (state.isResolving) "解析中…" else "重新解析",
                         onClick = onResolve,
                         enabled = !state.isResolving && state.importInputText.isNotBlank(),
+                    )
+                }
+            }
+
+            if (onOpenBatchSubscribed != null && state.resolvedCandidates.isEmpty()) {
+                TextButton(
+                    onClick = {
+                        haptics.crispClick()
+                        if (state.settings.hasCookie) {
+                            showBatchLoginHint = false
+                            onDismiss()
+                            onOpenBatchSubscribed()
+                        } else {
+                            showBatchLoginHint = true
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                ) {
+                    Text(
+                        text = "从「我追的合集 / 收藏夹」批量选择 →",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.brandPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                AnimatedVisibility(
+                    visible = showBatchLoginHint && !state.settings.hasCookie,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
+                ) {
+                    ImportSoftInfoCard(
+                        text = if (onRequestLogin != null) {
+                            "登录 B 站账号后，即可批量选择我追的合集 / 收藏夹"
+                        } else {
+                            "请先在「设置」中扫码登录 B 站账号，再批量选择我追的合集 / 收藏夹"
+                        },
+                        pillLabel = if (onRequestLogin != null) "去登录" else null,
+                        onPillClick = {
+                            haptics.crispClick()
+                            onDismiss()
+                            onRequestLogin?.invoke()
+                        },
                     )
                 }
             }
@@ -3112,23 +3439,57 @@ fun ImportMusicBottomSheet(
             }
 
             if (state.resolvedCandidates.isNotEmpty()) {
-                if (isMultiPart) {
+                val outcome = state.resolveInputOutcome
+                val season = outcome?.season
+                if (outcome?.hasSeasonOption == true && season != null) {
+                    ImportSoftInfoCard(
+                        text = seasonSwitchCardText(
+                            seasonTitle = season.title,
+                            count = season.items.size,
+                            switched = state.previewUseSeason,
+                        ),
+                        pillLabel = if (onToggleSeason != null) seasonSwitchPillLabel(state.previewUseSeason) else null,
+                        pillEnabled = !state.isResolving,
+                        onPillClick = {
+                            haptics.crispClick()
+                            onToggleSeason?.invoke(!state.previewUseSeason)
+                        },
+                    )
+                }
+
+                val previewHint = importPreviewHint(previewMode, state.resolvedCandidates.size)
+                if (previewHint != null) {
                     Surface(
                         shape = RoundedCornerShape(BiliWaveRadius.Sm),
                         color = palette.surfaceRecessed,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "检测到 ${state.resolvedCandidates.size} 个分 P，将作为 1 个合集加入曲库，不刷屏单曲列表。",
+                            text = previewHint,
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textSecondary,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                         )
                     }
+                }
+                if (previewMode != ImportPreviewMode.SINGLE) {
+                    val isBatchMode = previewMode == ImportPreviewMode.BATCH
+                    val nameMissing = isImportCollectionNameRequired(previewMode) && customAlbumTitle.isBlank()
                     OutlinedTextField(
                         value = customAlbumTitle,
                         onValueChange = { customAlbumTitle = it },
-                        label = { Text("合集名称") },
+                        label = { Text(if (isBatchMode) "合集名称（可选）" else "合集名称") },
+                        placeholder = if (isBatchMode) {
+                            { Text("留空则按单曲逐首入库") }
+                        } else {
+                            null
+                        },
+                        isError = nameMissing,
+                        supportingText = if (nameMissing) {
+                            { Text("请填写合集名称") }
+                        } else {
+                            null
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(BiliWaveRadius.Sm),
                         modifier = Modifier.fillMaxWidth(),
@@ -3143,7 +3504,7 @@ fun ImportMusicBottomSheet(
                 ) {
                     itemsIndexed(
                         items = state.resolvedCandidates,
-                        key = { _, c -> "${c.bvid}_${c.cid}_${c.page}" },
+                        key = { index, c -> "${index}_${c.bvid}_${c.cid}_${c.page}" },
                         contentType = { _, _ -> "resolved_candidate" },
                     ) { index, candidate ->
                         val checked = index in selectedIndices
@@ -3180,11 +3541,7 @@ fun ImportMusicBottomSheet(
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = if (isMultiPart) {
-                                            "P${candidate.page} · ${candidate.title}"
-                                        } else {
-                                            candidate.title
-                                        },
+                                        text = importPreviewRowPrefix(previewMode, index, candidate.page) + candidate.title,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = palette.textPrimary,
                                         maxLines = 2,
@@ -3303,13 +3660,14 @@ fun ImportMusicBottomSheet(
                         modifier = Modifier.weight(1f),
                     )
                     BiliWavePrimaryButton(
-                        text = when {
-                            isMultiPart && autoPlayAfterImport -> "导入合集并播放 (${selectedCandidates.size})"
-                            isMultiPart -> "作为合集导入 (${selectedCandidates.size})"
-                            autoPlayAfterImport -> "导入并播放"
-                            else -> "导入曲库"
-                        },
-                        enabled = selectedCandidates.isNotEmpty(),
+                        text = importPrimaryButtonText(
+                            mode = previewMode,
+                            autoPlay = autoPlayAfterImport,
+                            selectedCount = selectedCandidates.size,
+                            collectionName = customAlbumTitle,
+                        ),
+                        enabled = selectedCandidates.isNotEmpty() &&
+                            !(isImportCollectionNameRequired(previewMode) && customAlbumTitle.isBlank()),
                         onClick = {
                             haptics.crispClick()
                             val playlistArg = if (alsoCreatePlaylist) {
@@ -3317,7 +3675,7 @@ fun ImportMusicBottomSheet(
                             } else {
                                 null
                             }
-                            val albumArg = if (isMultiPart) customAlbumTitle.trim().ifBlank { null } else null
+                            val albumArg = importCollectionNameArg(previewMode, customAlbumTitle)
                             if (onImportWithAutoPlay != null) {
                                 onImportWithAutoPlay(selectedCandidates, playlistArg, albumArg, autoPlayAfterImport)
                             } else {
@@ -3406,6 +3764,9 @@ fun ImportBilibiliDialog(
     onImportLocalAudio: (() -> Unit)? = null,
     onImportLocalAudioUris: ((List<Uri>) -> Unit)? = null,
     onQuickResolveUrl: ((String) -> Unit)? = null,
+    onOpenBatchSubscribed: (() -> Unit)? = null,
+    onToggleSeason: ((Boolean) -> Unit)? = null,
+    onRequestLogin: (() -> Unit)? = null,
 ) {
     ImportMusicBottomSheet(
         state = state,
@@ -3417,5 +3778,90 @@ fun ImportBilibiliDialog(
         onImportLocalAudio = onImportLocalAudio,
         onImportLocalAudioUris = onImportLocalAudioUris,
         onQuickResolveUrl = onQuickResolveUrl,
+        onOpenBatchSubscribed = onOpenBatchSubscribed,
+        onToggleSeason = onToggleSeason,
+        onRequestLogin = onRequestLogin,
     )
+}
+
+/**
+ * Soft `brandSoftContainer` info card used by [ImportMusicBottomSheet] for the `ugc_season`
+ * switch (Decision A-02) and the batch-subscribed login hint. The optional pill keeps a
+ * 44dp touch target while rendering a compact 32dp capsule.
+ */
+@Composable
+private fun ImportSoftInfoCard(
+    text: String,
+    pillLabel: String?,
+    onPillClick: () -> Unit,
+    pillEnabled: Boolean = true,
+) {
+    val palette = BiliWaveTheme.colors
+    val cardShape = RoundedCornerShape(BiliWaveRadius.Md)
+    Surface(
+        shape = cardShape,
+        color = palette.brandSoftContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 0.75.dp,
+                color = palette.brandPrimary.copy(alpha = 0.25f),
+                shape = cardShape,
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.LibraryMusic,
+                contentDescription = null,
+                tint = palette.onBrandSoft,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.onBrandSoft,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (pillLabel != null) {
+                val pillShape = RoundedCornerShape(BiliWaveRadius.Full)
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = BiliWaveSpacing.MinTouchTarget)
+                        .clip(pillShape)
+                        .clickable(
+                            enabled = pillEnabled,
+                            role = Role.Button,
+                            onClick = onPillClick,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(pillShape)
+                            .background(palette.brandPrimaryFill)
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = pillLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.onBrandPrimaryFill,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

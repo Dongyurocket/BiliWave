@@ -1,7 +1,9 @@
 package com.biliwave.android.core
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 
 /** Reserved ID prefix for ephemeral discover-preview tracks that never enter `library.json`. */
 const val PREVIEW_ID_PREFIX = "preview_"
@@ -318,7 +320,7 @@ data class ResolvedStream(
 @Serializable
 data class ResolvedBiliCandidate(
     val bvid: String,
-    val cid: Long,
+    val cid: Long = 0L,
     val page: Int = 1,
     val title: String,
     val artist: String,
@@ -326,7 +328,54 @@ data class ResolvedBiliCandidate(
     val duration: Long = 0L,
     val sourceUrl: String = "",
     val album: String = "",
+    val collectionId: String? = null,
+    val collectionTitle: String? = null,
 )
+
+/**
+ * Cross-BV Bilibili `ugc_season` collection attached to a single resolved video
+ * (matches `biliwave-core::bilibili::ResolvedSeason`).
+ */
+@Serializable
+data class ResolvedSeasonData(
+    val seasonId: Long = 0L,
+    val collectionId: String = "",
+    val title: String = "",
+    val artist: String = "",
+    val cover: String = "",
+    val items: List<ResolvedBiliCandidate> = emptyList(),
+)
+
+/**
+ * Full V2 resolution payload matching `biliwave-core::bilibili::ResolveResult` + `requestedPage`.
+ *
+ * Covers single/multi-P videos (with optional `ugc_season`), direct collection/favlist/series links
+ * (`collectionKind` in `season` / `fav` / `series`), and multi-line batch input (`collectionKind == "batch"`).
+ */
+@Serializable
+data class ResolveInputOutcome(
+    val title: String = "",
+    val artist: String = "",
+    val cover: String = "",
+    val isMultiPart: Boolean = false,
+    val requestedPage: Int? = null,
+    val collectionId: String? = null,
+    val collectionKind: String? = null,
+    val season: ResolvedSeasonData? = null,
+    val items: List<ResolvedBiliCandidate> = emptyList(),
+) {
+    /** True when input directly resolved a Bilibili cross-BV collection/favlist/series link. */
+    val isCrossBvidCollection: Boolean
+        get() = collectionKind in setOf("season", "fav", "series")
+
+    /** True when input resolved multiple independent links/BV tokens as a batch. */
+    val isBatchInput: Boolean
+        get() = collectionKind == "batch"
+
+    /** True when a single video belongs to a Bilibili `ugc_season` that the user can opt to switch into. */
+    val hasSeasonOption: Boolean
+        get() = season != null && season.items.isNotEmpty() && collectionKind == null
+}
 
 @Serializable
 enum class QrLoginStatus(val labelZh: String) {
@@ -557,16 +606,90 @@ data class FavItemsPage(
 )
 
 /**
- * Bilibili user favorite folder metadata.
+ * Folder / collection kind matching `biliwave-core::bilibili::FavFolder::kind`.
  */
+@Serializable
+enum class FavFolderKind(val wireValue: String, val labelZh: String) {
+    @SerialName("created")
+    CREATED("created", "自建"),
+
+    @SerialName("season")
+    SEASON("season", "合集"),
+
+    @SerialName("collected_folder")
+    COLLECTED_FOLDER("collected_folder", "订阅");
+
+    val isCollected: Boolean
+        get() = this != CREATED
+
+    companion object {
+        fun fromWire(value: String?): FavFolderKind = when (value?.trim()?.lowercase()) {
+            "season" -> SEASON
+            "collected_folder", "collected", "subscribed" -> COLLECTED_FOLDER
+            else -> CREATED
+        }
+    }
+}
+
+/**
+ * Category filter for Discover Favorites and Batch Subscribed Collections sheet.
+ */
+enum class FavCategoryFilter(val labelZh: String) {
+    ALL("全部"),
+    COLLECTED("我追的"),
+    CREATED("自建"),
+}
+
+/**
+ * Bilibili user favorite folder or subscribed season/collection metadata
+ * (matches `biliwave-core::bilibili::FavFolder` and accepts both `count` and `mediaCount` JSON keys).
+ */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class FavFolderItem(
     val id: Long,
-    val mediaId: Long,
+    val mediaId: Long = id,
     val title: String,
+    @JsonNames("count")
     val mediaCount: Int = 0,
-    val cover: String = "",
-)
+    val kind: String? = null,
+    val upperName: String? = null,
+    val upperMid: Long? = null,
+    val cover: String? = null,
+    val invalid: Boolean = false,
+) {
+    val resolvedKind: FavFolderKind
+        get() = FavFolderKind.fromWire(kind)
+
+    val isCollected: Boolean
+        get() = resolvedKind.isCollected
+
+    /** Stable composite key (`"${resolvedKind.wireValue}:$id"`) preventing ID collisions across kinds. */
+    val compositeKey: String
+        get() = "${resolvedKind.wireValue}:$id"
+
+    /** Effective media/season numeric ID used for upstream queries. */
+    val effectiveMediaId: Long
+        get() = if (mediaId > 0L) mediaId else id
+
+    /** Canonical library `collectionId` matching `biliwave-core` (`bili_season_<id>` / `bili_fav_<id>`). */
+    val collectionId: String
+        get() = if (resolvedKind == FavFolderKind.SEASON) "bili_season_$id" else "bili_fav_$id"
+}
+
+/**
+ * Bundle of user-created favorite folders and subscribed collections/folders
+ * returned by `getFavoriteFoldersV2`.
+ */
+@Serializable
+data class FavFoldersBundle(
+    val folders: List<FavFolderItem> = emptyList(),
+    val collectedFolders: List<FavFolderItem> = emptyList(),
+) {
+    /** Merges created and collected folders while deduplicating by [FavFolderItem.compositeKey]. */
+    fun merged(): List<FavFolderItem> =
+        (folders + collectedFolders).distinctBy { it.compositeKey }
+}
 
 /**
  * Application update check result matching `biliwave-core::update::UpdateCheckResult`.

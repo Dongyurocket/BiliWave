@@ -138,6 +138,17 @@ class UniffiCoreGateway internal constructor(
         fallbackCall = { fallback.resolveBilibiliUrl(input) },
     )
 
+    /**
+     * Full 4-stage resolution (collection link / multi-line batch / single video with `ugc_season`)
+     * backed by `resolve_bilibili_input_v2_json`; decodes the complete `ResolveResult` + `requestedPage`.
+     */
+    override suspend fun resolveBilibiliInputV2(input: String): ResolveInputOutcome = withNativeOrFallback(
+        native = { core ->
+            json.decodeFromString<ResolveInputOutcome>(core.resolveBilibiliInputV2Json(input))
+        },
+        fallbackCall = { fallback.resolveBilibiliInputV2(input) },
+    )
+
     override suspend fun importTracks(
         items: List<TrackImportInput>,
         playlistId: String?,
@@ -540,6 +551,52 @@ class UniffiCoreGateway internal constructor(
         fallbackCall = { fallback.getFavoriteItemsV2(folderId, page) },
     )
 
+    /**
+     * Created favorite folders plus (optionally) subscribed seasons / collected folders via
+     * `get_favorite_folders_v2_json` (`{"folders": [...], "collectedFolders": [...]}`).
+     */
+    override suspend fun getFavoriteFoldersV2(includeCollected: Boolean): FavFoldersBundle = withNativeOrFallback(
+        native = { core ->
+            val dto = json.decodeFromString<FfiFavFoldersBundleDto>(
+                core.getFavoriteFoldersV2Json(includeCollected),
+            )
+            FavFoldersBundle(
+                folders = dto.folders.map { it.toFavFolderItem() },
+                collectedFolders = dto.collectedFolders.map { it.toFavFolderItem() },
+            )
+        },
+        fallbackCall = { fallback.getFavoriteFoldersV2(includeCollected) },
+    )
+
+    /**
+     * Single page or full (`fetchAll`) item list of a created folder, collected folder, or subscribed season
+     * via `get_collection_items_v2_json` (`{"items": [...], "hasMore": bool}`).
+     */
+    override suspend fun getCollectionItemsV2(
+        mediaId: Long,
+        kind: FavFolderKind,
+        upperMid: Long?,
+        page: Int,
+        fetchAll: Boolean,
+    ): FavItemsPage = withNativeOrFallback(
+        native = { core ->
+            val dto = json.decodeFromString<FfiFavItemsPageDto>(
+                core.getCollectionItemsV2Json(
+                    mediaId.toString(),
+                    kind.wireValue,
+                    upperMid?.takeIf { it > 0L },
+                    page.coerceAtLeast(1).toUInt(),
+                    fetchAll,
+                ),
+            )
+            FavItemsPage(
+                items = dto.items.map { it.toDiscoverItem() },
+                hasMore = if (fetchAll) false else dto.hasMore,
+            )
+        },
+        fallbackCall = { fallback.getCollectionItemsV2(mediaId, kind, upperMid, page, fetchAll) },
+    )
+
     override suspend fun addPriorityUp(input: String): PriorityUpMutationResult = withNativeOrFallback(
         native = { core ->
             json.decodeFromString<PriorityUpMutationResult>(core.addPriorityUpJson(input))
@@ -644,6 +701,29 @@ class UniffiCoreGateway internal constructor(
         val id: Long = 0L,
         val title: String = "",
         val count: Long = 0L,
+        val kind: String? = null,
+        val upperName: String? = null,
+        val upperMid: Long? = null,
+        val cover: String? = null,
+        val invalid: Boolean = false,
+    ) {
+        fun toFavFolderItem(): FavFolderItem = FavFolderItem(
+            id = id,
+            mediaId = id,
+            title = title,
+            mediaCount = count.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+            kind = kind?.trim()?.takeIf { it.isNotEmpty() },
+            upperName = upperName?.trim()?.takeIf { it.isNotEmpty() },
+            upperMid = upperMid?.takeIf { it > 0L },
+            cover = cover?.trim()?.takeIf { it.isNotEmpty() },
+            invalid = invalid,
+        )
+    }
+
+    @Serializable
+    private data class FfiFavFoldersBundleDto(
+        val folders: List<FfiFavFolderDto> = emptyList(),
+        val collectedFolders: List<FfiFavFolderDto> = emptyList(),
     )
 
     @Serializable

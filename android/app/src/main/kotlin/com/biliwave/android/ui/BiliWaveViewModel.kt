@@ -17,7 +17,9 @@ import com.biliwave.android.core.CacheStatsData
 import com.biliwave.android.core.CollectionProgress
 import com.biliwave.android.core.DiscoverItem
 import com.biliwave.android.core.DiscoverRecommendMode
+import com.biliwave.android.core.FavCategoryFilter
 import com.biliwave.android.core.FavFolderItem
+import com.biliwave.android.core.FavFolderKind
 import com.biliwave.android.core.LibraryCollectionGrouper
 import com.biliwave.android.core.LibraryCollectionItem
 import com.biliwave.android.core.LibraryDisplayEntry
@@ -29,7 +31,9 @@ import com.biliwave.android.core.PlayMode
 import com.biliwave.android.core.PlaylistItem
 import com.biliwave.android.core.QrLoginState
 import com.biliwave.android.core.QrLoginStatus
+import com.biliwave.android.core.ResolveInputOutcome
 import com.biliwave.android.core.ResolvedBiliCandidate
+import com.biliwave.android.core.ResolvedSeasonData
 import com.biliwave.android.core.SettingsPatch
 import com.biliwave.android.core.SettingsViewData
 import com.biliwave.android.core.ShareUrlExtractor
@@ -213,6 +217,26 @@ object LibraryBatchOps {
     }
 }
 
+/**
+ * State for the "Batch Import Subscribed Collections / Favorite Folders" bottom sheet (Decision A-04).
+ */
+data class BatchSubscribedUiState(
+    val visible: Boolean = false,
+    val categoryFilter: FavCategoryFilter = FavCategoryFilter.COLLECTED,
+    val searchQuery: String = "",
+    val selectedKeys: Set<String> = emptySet(),
+    val groupAsCollection: Boolean = true,
+    val createPlaylist: Boolean = false,
+    val running: Boolean = false,
+    val cancelRequested: Boolean = false,
+    val currentIndex: Int = 0,
+    val totalCount: Int = 0,
+    val currentTitle: String = "",
+    val importedTracksCount: Int = 0,
+    val skippedOrFailedNames: List<String> = emptyList(),
+    val summaryMessage: String? = null,
+)
+
 data class BiliWaveUiState(
     val selectedTab: MainTab = MainTab.LIBRARY,
     val tracks: List<TrackItem> = emptyList(),
@@ -257,21 +281,27 @@ data class BiliWaveUiState(
     val searchHistory: List<String> = emptyList(),
     val favFolders: List<FavFolderItem> = emptyList(),
     val selectedFavFolderId: Long? = null,
+    val selectedFavFolderKey: String? = null,
+    val favCategoryFilter: FavCategoryFilter = FavCategoryFilter.ALL,
     val favItems: List<DiscoverItem> = emptyList(),
     val favPage: Int = 1,
     val isLoadingFav: Boolean = false,
     val isLoadingMoreFav: Boolean = false,
     val favLoadMoreError: String? = null,
     val isImportingFavBatch: Boolean = false,
+    val importingFavCollection: Boolean = false,
     val hasMoreFav: Boolean = false,
     val favError: String? = null,
     val favSelectionMode: Boolean = false,
     val favSelectedKeys: Set<String> = emptySet(),
+    val batchSubscribed: BatchSubscribedUiState = BatchSubscribedUiState(),
     // Import dialog (manual or via ACTION_SEND share intent)
     val showImportDialog: Boolean = false,
     val importAutoPlay: Boolean = false,
     val importInputText: String = "",
     val resolvedCandidates: List<ResolvedBiliCandidate> = emptyList(),
+    val resolveInputOutcome: ResolveInputOutcome? = null,
+    val previewUseSeason: Boolean = false,
     val resolveSessionId: Long = 0L,
     val isResolving: Boolean = false,
     // Lyrics search & custom editor
@@ -374,9 +404,30 @@ internal fun BiliWaveUiState.withTracks(next: List<TrackItem>): BiliWaveUiState 
         copy(tracks = next)
     }
 
+internal fun BiliWaveUiState.selectedFavFolder(): FavFolderItem? {
+    val key = selectedFavFolderKey
+    if (!key.isNullOrBlank()) {
+        favFolders.firstOrNull { it.compositeKey == key }?.let { return it }
+    }
+    val id = selectedFavFolderId ?: return null
+    return favFolders.firstOrNull { it.id == id }
+}
+
+fun BiliWaveUiState.visibleFavFolders(): List<FavFolderItem> =
+    BiliWaveViewModel.filterFavFolders(favFolders, favCategoryFilter)
+
+fun BiliWaveUiState.visibleBatchSubscribedFolders(): List<FavFolderItem> =
+    BiliWaveViewModel.filterFavFolders(
+        folders = favFolders,
+        category = batchSubscribed.categoryFilter,
+        searchQuery = batchSubscribed.searchQuery,
+    )
+
 internal fun BiliWaveUiState.resetAccountContent() = copy(
     favFolders = emptyList(),
     selectedFavFolderId = null,
+    selectedFavFolderKey = null,
+    favCategoryFilter = FavCategoryFilter.ALL,
     favItems = emptyList(),
     favPage = 1,
     hasMoreFav = false,
@@ -388,6 +439,8 @@ internal fun BiliWaveUiState.resetAccountContent() = copy(
     isSubmittingCookie = false,
     isLoadingMoreFav = false,
     isImportingFavBatch = false,
+    importingFavCollection = false,
+    batchSubscribed = BatchSubscribedUiState(),
     showQrDialog = false,
     qrLoginState = null,
     isCreatingQr = false,
@@ -407,6 +460,24 @@ internal fun BiliWaveUiState.appendFavoritePage(
     hasMore: Boolean,
 ): BiliWaveUiState {
     if (folderId != selectedFavFolderId || page != favPage + 1) return this
+    val keys = favItems.mapTo(hashSetOf()) { it.identityKey() }
+    val fresh = items.filter { keys.add(it.identityKey()) }
+    return copy(
+        favItems = favItems + fresh,
+        favPage = page,
+        isLoadingMoreFav = false,
+        hasMoreFav = hasMore && fresh.isNotEmpty(),
+        favLoadMoreError = null,
+    )
+}
+
+internal fun BiliWaveUiState.appendFavoritePageByKey(
+    folderKey: String,
+    items: List<DiscoverItem>,
+    page: Int,
+    hasMore: Boolean,
+): BiliWaveUiState {
+    if (folderKey != selectedFavFolderKey || page != favPage + 1) return this
     val keys = favItems.mapTo(hashSetOf()) { it.identityKey() }
     val fresh = items.filter { keys.add(it.identityKey()) }
     return copy(
@@ -534,10 +605,13 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     private var hasLoadedInitialData = false
     private var authJob: Job? = null
     private var favBatchJob: Job? = null
+    private var favCollectionImportJob: Job? = null
+    private var batchSubscribedJob: Job? = null
     private var backupReadJob: Job? = null
     private val authMutex = Mutex()
     private var cookieJob: Job? = null
     private var accountGeneration = 0L
+    val authGeneration: Long get() = accountGeneration
     private val toastActionByNoticeId = LinkedHashMap<Long, () -> Unit>()
     private var lastObservedProgressTrackId: String? = null
     private var lastObservedProgressPosMs: Long = 0L
@@ -1091,13 +1165,13 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     // --- Share Intent & Bilibili URL Import ---
 
     fun handleIncomingShareText(sharedText: String?) {
-        val extracted = ShareUrlExtractor.extract(sharedText) ?: return
+        val extracted = ShareUrlExtractor.extractInputForResolve(sharedText) ?: return
         if (app.initState.value !is CoreInitState.Ready) {
             pendingShareText = extracted
             return
         }
         openImportDialog(prefill = extracted, selectLibrary = true)
-        resolveImportUrl(extracted)
+        resolveBilibiliInput(extracted)
     }
 
     fun openImportDialog(
@@ -1115,6 +1189,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 importAutoPlay = autoPlay,
                 importInputText = prefill,
                 resolvedCandidates = candidates,
+                resolveInputOutcome = null,
+                previewUseSeason = false,
                 isResolving = false,
                 resolveSessionId = it.resolveSessionId + 1L,
             )
@@ -1125,7 +1201,13 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         resolveJob?.cancel()
         resolveRequestId.incrementAndGet()
         _uiState.update {
-            it.copy(showImportDialog = false, resolvedCandidates = emptyList(), isResolving = false)
+            it.copy(
+                showImportDialog = false,
+                resolvedCandidates = emptyList(),
+                resolveInputOutcome = null,
+                previewUseSeason = false,
+                isResolving = false,
+            )
         }
     }
 
@@ -1133,23 +1215,29 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(importInputText = text) }
     }
 
-    fun resolveImportUrl(rawInput: String = _uiState.value.importInputText) {
+    /**
+     * Resolves single video (with optional `ugc_season`), multi-P video, direct collection/favlist/series URL,
+     * or multi-line batch input via `gateway.resolveBilibiliInputV2` (Decision A-02).
+     */
+    fun resolveBilibiliInput(rawInput: String = _uiState.value.importInputText) {
         val query = rawInput.trim()
         if (query.isEmpty()) {
-            postError("请粘贴 B 站视频链接或 BV 号")
+            postError("请粘贴 B 站视频链接、合集链接或 BV 号")
             return
         }
         resolveJob?.cancel()
         val reqId = resolveRequestId.incrementAndGet()
         resolveJob = viewModelScope.launch {
             _uiState.update { it.copy(isResolving = true) }
-            runCatchingNonCancellation { gateway.resolveBilibiliUrl(query) }
-                .onSuccess { list ->
+            runCatchingNonCancellation { gateway.resolveBilibiliInputV2(query) }
+                .onSuccess { outcome ->
                     if (resolveRequestId.get() != reqId) return@launch
                     _uiState.update {
                         it.copy(
                             isResolving = false,
-                            resolvedCandidates = list,
+                            resolveInputOutcome = outcome,
+                            previewUseSeason = false,
+                            resolvedCandidates = outcome.items,
                             resolveSessionId = it.resolveSessionId + 1L,
                         )
                     }
@@ -1162,33 +1250,41 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /** Backward-compatible entry point delegating to [resolveBilibiliInput]. */
+    fun resolveImportUrl(rawInput: String = _uiState.value.importInputText) {
+        resolveBilibiliInput(rawInput)
+    }
+
+    /**
+     * Toggles `ImportMusicBottomSheet` between single-video preview and its parent `ugc_season`
+     * collection preview (Decision A-02: defaults to `false`, user-initiated switch only).
+     */
+    fun toggleResolvePreviewSeason(useSeason: Boolean? = null) {
+        _uiState.update { stateAfterToggleResolvePreviewSeason(it, useSeason) }
+    }
+
     fun importResolvedCandidates(
         selectedCandidates: List<ResolvedBiliCandidate> = _uiState.value.resolvedCandidates,
         newPlaylistName: String? = null,
         customAlbumTitle: String? = null,
         autoPlay: Boolean = _uiState.value.importAutoPlay,
+        customCollectionTitle: String? = null,
     ) {
         if (selectedCandidates.isEmpty()) {
             postError("请至少勾选 1 首曲目")
             return
         }
+        val snapshotOutcome = _uiState.value.resolveInputOutcome
+        val snapshotUseSeason = _uiState.value.previewUseSeason
         viewModelScope.launch {
             runCatching {
-                val cleanAlbum = customAlbumTitle?.trim()?.takeIf { it.isNotEmpty() }
-                val inputs = selectedCandidates.map { c ->
-                    TrackImportInput(
-                        source = "bilibili",
-                        bvid = c.bvid,
-                        cid = c.cid,
-                        page = c.page,
-                        title = c.title,
-                        artist = c.artist,
-                        album = cleanAlbum ?: c.album,
-                        cover = c.cover,
-                        duration = c.duration,
-                        sourceUrl = c.sourceUrl,
-                    )
-                }
+                val inputs = buildResolvedTrackImportInputs(
+                    selectedCandidates = selectedCandidates,
+                    outcome = snapshotOutcome,
+                    previewUseSeason = snapshotUseSeason,
+                    customAlbumTitle = customAlbumTitle,
+                    customCollectionTitle = customCollectionTitle,
+                )
                 val cleanPlaylistName = newPlaylistName?.trim()?.takeIf { it.isNotEmpty() }
                 val added = libraryMutations.importTracks(inputs, newPlaylistName = cleanPlaylistName)
                 val importedLookup = DiscoverLibraryLookup(added)
@@ -1204,6 +1300,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         showImportDialog = false,
                         importInputText = "",
                         resolvedCandidates = emptyList(),
+                        resolveInputOutcome = null,
+                        previewUseSeason = false,
                     )
                 }
                 if (autoPlay && added.isNotEmpty() && playbackController.state.value.currentTrack == null) {
@@ -1234,8 +1332,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                 }
+                val groupedAsCollection = inputs.size > 1 && (
+                    inputs.firstOrNull()?.collectionId != null ||
+                        inputs.map { it.bvid }.distinct().size == 1
+                    )
                 val plSuffix = cleanPlaylistName?.let { "并创建歌单「$it」" }.orEmpty()
-                val colSuffix = if (added.size > 1 && cleanPlaylistName == null) "，已归入曲库合集" else ""
+                val colSuffix = if (groupedAsCollection && cleanPlaylistName == null) "，已归入曲库合集" else ""
                 postSuccess("已导入 ${added.size} 首曲目$plSuffix$colSuffix")
             }.onFailure { err ->
                 postError("导入失败：${err.message ?: "未知错误"}")
@@ -3103,27 +3205,53 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         if (!_uiState.value.settings.hasCookie) return
         favJob?.cancel()
         val reqId = favRequestId.incrementAndGet()
+        val generation = accountGeneration
         favJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingFav = true, isLoadingMoreFav = false, favLoadMoreError = null, favError = null) }
-            runCatchingNonCancellation { gateway.getFavoriteFolders() }
-                .onSuccess { folders ->
-                    if (favRequestId.get() != reqId) return@launch
-                    val targetFolderId = _uiState.value.selectedFavFolderId
-                        ?.takeIf { id -> folders.any { it.id == id } }
-                        ?: folders.firstOrNull()?.id
+            runCatchingNonCancellation { gateway.getFavoriteFoldersV2(includeCollected = true) }
+                .onSuccess { bundle ->
+                    if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
+                    val folders = bundle.merged()
+                    val currentState = _uiState.value
+                    val nextCategory = if (
+                        currentState.favCategoryFilter == FavCategoryFilter.COLLECTED &&
+                        folders.none { it.isCollected }
+                    ) {
+                        FavCategoryFilter.ALL
+                    } else {
+                        currentState.favCategoryFilter
+                    }
+                    val visible = filterFavFolders(folders, nextCategory)
+                    val targetFolder = currentState.selectedFavFolderKey
+                        ?.let { key -> visible.firstOrNull { it.compositeKey == key } }
+                        ?: currentState.selectedFavFolderId
+                            ?.let { id -> visible.firstOrNull { it.id == id } }
+                        ?: visible.firstOrNull { !it.invalid }
+                        ?: folders.firstOrNull { !it.invalid }
+                        ?: visible.firstOrNull()
+                        ?: folders.firstOrNull()
                     var itemsErr: String? = null
-                    val favPageResult = targetFolderId?.let {
-                        runCatchingNonCancellation { gateway.getFavoriteItemsV2(it, page = 1) }
-                            .onFailure { e -> itemsErr = e.message ?: "加载收藏夹内容失败" }
+                    val favPageResult = targetFolder?.takeUnless { it.invalid }?.let { folder ->
+                        runCatchingNonCancellation {
+                            gateway.getCollectionItemsV2(
+                                mediaId = folder.effectiveMediaId,
+                                kind = folder.resolvedKind,
+                                upperMid = folder.upperMid,
+                                page = 1,
+                                fetchAll = false,
+                            )
+                        }.onFailure { e -> itemsErr = e.message ?: "加载收藏夹内容失败" }
                             .getOrNull()
                     }
-                    if (favRequestId.get() != reqId) return@launch
+                    if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
                     val favItems = favPageResult?.items.orEmpty()
                     val hasMore = favPageResult?.hasMore == true && favItems.isNotEmpty()
                     _uiState.update {
                         it.copy(
                             favFolders = folders,
-                            selectedFavFolderId = targetFolderId,
+                            favCategoryFilter = nextCategory,
+                            selectedFavFolderId = targetFolder?.id,
+                            selectedFavFolderKey = targetFolder?.compositeKey,
                             favItems = favItems,
                             favPage = 1,
                             isLoadingFav = false,
@@ -3135,7 +3263,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 .onFailure { err ->
-                    if (favRequestId.get() != reqId) return@launch
+                    if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
                     val detail = err.message ?: "网络连接失败，请稍后重试"
                     _uiState.update { it.copy(isLoadingFav = false, favError = if (silent && !it.settings.hasCookie) null else detail) }
                     if (!silent) postError("加载收藏夹失败：$detail")
@@ -3143,14 +3271,84 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setFavCategoryFilter(filter: FavCategoryFilter) {
+        val st = _uiState.value
+        if (st.importingFavCollection) return
+        if (st.favCategoryFilter == filter) return
+        val visible = filterFavFolders(st.favFolders, filter)
+        val currentSelected = st.selectedFavFolder()
+        val keepsSelection = currentSelected != null &&
+            visible.any { it.compositeKey == currentSelected.compositeKey }
+        if (keepsSelection) {
+            _uiState.update { it.copy(favCategoryFilter = filter) }
+            return
+        }
+        val nextFolder = visible.firstOrNull { !it.invalid } ?: visible.firstOrNull()
+        _uiState.update {
+            it.copy(
+                favCategoryFilter = filter,
+                favSelectionMode = false,
+                favSelectedKeys = emptySet(),
+            )
+        }
+        if (nextFolder == null) {
+            favJob?.cancel()
+            favRequestId.incrementAndGet()
+            _uiState.update {
+                it.copy(
+                    selectedFavFolderId = null,
+                    selectedFavFolderKey = null,
+                    favItems = emptyList(),
+                    favPage = 1,
+                    hasMoreFav = false,
+                    isLoadingFav = false,
+                    isLoadingMoreFav = false,
+                    favError = null,
+                    favLoadMoreError = null,
+                )
+            }
+        } else {
+            selectFavFolder(nextFolder)
+        }
+    }
+
+    /** Backward-compatible selection by numeric folder ID; prefers [selectFavFolder(FavFolderItem)] or [selectFavFolderByKey]. */
     fun selectFavFolder(folderId: Long) {
+        val matched = _uiState.value.favFolders.firstOrNull { it.id == folderId }
+        if (matched != null) {
+            selectFavFolder(matched)
+        } else {
+            selectFavFolder(
+                FavFolderItem(
+                    id = folderId,
+                    mediaId = folderId,
+                    title = "",
+                    kind = FavFolderKind.CREATED.wireValue,
+                ),
+            )
+        }
+    }
+
+    fun selectFavFolderByKey(compositeKey: String) {
+        val folder = _uiState.value.favFolders.firstOrNull { it.compositeKey == compositeKey } ?: return
+        selectFavFolder(folder)
+    }
+
+    fun selectFavFolder(folder: FavFolderItem) {
         if (!_uiState.value.settings.hasCookie) return
+        if (_uiState.value.importingFavCollection) return
+        if (folder.invalid) {
+            postMessage("该合集已失效，无法查看内容", NoticeTone.INFO)
+            return
+        }
         favJob?.cancel()
         val reqId = favRequestId.incrementAndGet()
+        val generation = accountGeneration
         favJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
-                    selectedFavFolderId = folderId,
+                    selectedFavFolderId = folder.id,
+                    selectedFavFolderKey = folder.compositeKey,
                     isLoadingFav = true,
                     isLoadingMoreFav = false,
                     favLoadMoreError = null,
@@ -3162,54 +3360,73 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     favSelectedKeys = emptySet(),
                 )
             }
-            runCatchingNonCancellation { gateway.getFavoriteItemsV2(folderId, page = 1) }
-                .onSuccess { pageResult ->
-                    if (favRequestId.get() != reqId) return@launch
-                    _uiState.update {
-                        it.copy(
-                            favItems = pageResult.items,
-                            favPage = 1,
-                            isLoadingFav = false,
-                            hasMoreFav = pageResult.hasMore && pageResult.items.isNotEmpty(),
-                            favError = null,
-                        )
-                    }
+            runCatchingNonCancellation {
+                gateway.getCollectionItemsV2(
+                    mediaId = folder.effectiveMediaId,
+                    kind = folder.resolvedKind,
+                    upperMid = folder.upperMid,
+                    page = 1,
+                    fetchAll = false,
+                )
+            }.onSuccess { pageResult ->
+                if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
+                _uiState.update {
+                    it.copy(
+                        favItems = pageResult.items,
+                        favPage = 1,
+                        isLoadingFav = false,
+                        hasMoreFav = pageResult.hasMore && pageResult.items.isNotEmpty(),
+                        favError = null,
+                    )
                 }
-                .onFailure { err ->
-                    if (favRequestId.get() != reqId) return@launch
-                    val detail = err.message ?: "加载收藏夹内容失败"
-                    _uiState.update { it.copy(isLoadingFav = false, favItems = emptyList(), hasMoreFav = false, favError = detail) }
-                    postError("加载收藏夹内容失败：$detail")
-                }
+            }.onFailure { err ->
+                if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
+                val detail = err.message ?: "加载收藏夹内容失败"
+                _uiState.update { it.copy(isLoadingFav = false, favItems = emptyList(), hasMoreFav = false, favError = detail) }
+                postError("加载收藏夹内容失败：$detail")
+            }
         }
     }
 
     fun loadMoreFavItems() {
         val st = _uiState.value
-        val folderId = st.selectedFavFolderId ?: return
-        if (st.isLoadingFav || st.isLoadingMoreFav || !st.hasMoreFav) return
+        val folder = st.selectedFavFolder() ?: return
+        if (folder.invalid || st.isLoadingFav || st.isLoadingMoreFav || !st.hasMoreFav) return
         val nextPage = st.favPage + 1
         favJob?.cancel()
         val reqId = favRequestId.incrementAndGet()
+        val generation = accountGeneration
         favJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMoreFav = true, favLoadMoreError = null) }
-            runCatchingNonCancellation { gateway.getFavoriteItemsV2(folderId, page = nextPage) }
-                .onSuccess { pageResult ->
-                    if (favRequestId.get() != reqId) return@launch
-                    _uiState.update { current ->
-                        current.appendFavoritePage(folderId, pageResult.items, nextPage, pageResult.hasMore)
-                    }
+            runCatchingNonCancellation {
+                gateway.getCollectionItemsV2(
+                    mediaId = folder.effectiveMediaId,
+                    kind = folder.resolvedKind,
+                    upperMid = folder.upperMid,
+                    page = nextPage,
+                    fetchAll = false,
+                )
+            }.onSuccess { pageResult ->
+                if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
+                _uiState.update { current ->
+                    current.appendFavoritePageByKey(
+                        folderKey = folder.compositeKey,
+                        items = pageResult.items,
+                        page = nextPage,
+                        hasMore = pageResult.hasMore,
+                    )
                 }
-                .onFailure { err ->
-                    if (favRequestId.get() != reqId) return@launch
-                    val detail = err.message ?: "加载更多收藏失败"
-                    _uiState.update { it.copy(isLoadingMoreFav = false, favLoadMoreError = detail) }
-                    postError("加载更多收藏失败：$detail")
-                }
+            }.onFailure { err ->
+                if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
+                val detail = err.message ?: "加载更多收藏失败"
+                _uiState.update { it.copy(isLoadingMoreFav = false, favLoadMoreError = detail) }
+                postError("加载更多收藏失败：$detail")
+            }
         }
     }
 
     fun setFavSelectionMode(enabled: Boolean) {
+        if (enabled && _uiState.value.importingFavCollection) return
         _uiState.update {
             it.copy(
                 favSelectionMode = enabled,
@@ -3248,7 +3465,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun importSelectedFavItems(autoCreateSameNamePlaylist: Boolean = false) {
         val st = _uiState.value
-        if (st.isImportingFavBatch) return
+        if (st.isImportingFavBatch || st.importingFavCollection) return
         val lookup = DiscoverLibraryLookup(st.tracks)
         val selected = st.favItems.filter { it.identityKey() in st.favSelectedKeys && lookup[it] == null }
             .distinctBy { it.identityKey() }
@@ -3256,27 +3473,343 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             postError("请至少勾选 1 首曲目")
             return
         }
-        val folderName = st.favFolders
-            .firstOrNull { it.id == st.selectedFavFolderId }
-            ?.title
-            ?.trim()
-            .orEmpty()
-            .ifBlank { "收藏夹" }
+        val selectedFolder = st.selectedFavFolder()
+        val folderKey = selectedFolder?.compositeKey
+        val folderName = selectedFolder?.title?.trim().orEmpty().ifBlank { "收藏夹" }
         val playlistName = if (autoCreateSameNamePlaylist) folderName else null
+        val generation = accountGeneration
         _uiState.update { it.copy(isImportingFavBatch = true) }
         favBatchJob = viewModelScope.launch {
-            runCatchingNonCancellation {
-                val imported = importDiscoverItems(selected, newPlaylistName = playlistName)
-                _uiState.update {
-                    if (it.selectedFavFolderId != st.selectedFavFolderId) it else it.copy(favSelectionMode = false, favSelectedKeys = emptySet())
+            try {
+                runCatchingNonCancellation {
+                    val positions = st.favItems
+                        .mapIndexed { i, item -> item.identityKey() to i + 1 }
+                        .toMap()
+                    val inputs = buildSelectedFavImportInputs(selectedFolder, selected, positions)
+                    val previewRefs = selected.map { Triple(previewTrackId(it.bvid, it.cid), it.bvid, it.cid) }
+                    val imported = importTracksAndPromote(
+                        inputs = inputs,
+                        previewRefs = previewRefs,
+                        newPlaylistName = playlistName,
+                    )
+                    if (generation != accountGeneration) return@launch
+                    _uiState.update {
+                        if (it.selectedFavFolderKey != folderKey) it
+                        else it.copy(favSelectionMode = false, favSelectedKeys = emptySet())
+                    }
+                    val suffix = playlistName?.let { " 并创建歌单「$it」" }.orEmpty()
+                    postSuccess("已导入 ${imported.size} 首收藏夹曲目$suffix")
+                }.onFailure { err ->
+                    if (generation == accountGeneration) {
+                        postError("批量导入失败：${err.message ?: "未知错误"}")
+                    }
                 }
-                val suffix = playlistName?.let { " 并创建歌单「$it」" }.orEmpty()
-                postSuccess("已导入 ${imported.size} 首收藏夹曲目$suffix")
-            }.onFailure { err ->
-                postError("批量导入失败：${err.message ?: "未知错误"}")
+            } finally {
+                if (generation == accountGeneration) {
+                    _uiState.update { it.copy(isImportingFavBatch = false) }
+                }
             }
-            _uiState.update { it.copy(isImportingFavBatch = false) }
         }
+    }
+
+    /**
+     * Fetches all pages of the currently selected favorite folder or subscribed season and imports
+     * them as a single Library collection (`collectionId` + `collectionTitle`).
+     */
+    fun importCurrentFavFolderAll(createSameNamePlaylist: Boolean = false) {
+        val st = _uiState.value
+        if (!st.settings.hasCookie) {
+            postError("请先登录 B 站账号")
+            return
+        }
+        if (st.importingFavCollection || st.isImportingFavBatch) return
+        val folder = st.selectedFavFolder()
+        if (folder == null || folder.invalid) {
+            postError("当前合集或收藏夹不可导入")
+            return
+        }
+        val generation = accountGeneration
+        _uiState.update {
+            it.copy(
+                importingFavCollection = true,
+                favSelectionMode = false,
+                favSelectedKeys = emptySet(),
+            )
+        }
+        favCollectionImportJob?.cancel()
+        favCollectionImportJob = viewModelScope.launch {
+            try {
+                val result = runCurrentFavFolderFullImport(
+                    gateway = gateway,
+                    libraryMutations = libraryMutations,
+                    folder = folder,
+                    createSameNamePlaylist = createSameNamePlaylist,
+                    isAuthValid = { generation == accountGeneration && _uiState.value.settings.hasCookie },
+                )
+                if (generation != accountGeneration) return@launch
+                result.onSuccess { outcome ->
+                    if (outcome.abortedForAuth) return@onSuccess
+                    runCatchingNonCancellation {
+                        val snapshot = libraryMutations.cachedSnapshot() ?: libraryMutations.reload()
+                        promoteQueuedPreviewsFrom(outcome.importedTracks, snapshot.tracks)
+                        playbackController.syncLibraryTracks(snapshot.tracks)
+                        _uiState.update {
+                            it.withTracks(snapshot.tracks).copy(
+                                playlists = snapshot.playlists,
+                                settings = snapshot.settings,
+                            )
+                        }
+                    }.onFailure { err ->
+                        postError("刷新曲库失败：${err.message ?: "未知错误"}")
+                    }
+                    if (outcome.importedTracks.isEmpty()) {
+                        postMessage("「${folder.title}」暂无可导入曲目", NoticeTone.INFO)
+                    } else {
+                        val plSuffix = if (createSameNamePlaylist) "并创建同名歌单" else ""
+                        postSuccess("已整套导入「${folder.title}」（共 ${outcome.importedTracks.size} 首）$plSuffix")
+                    }
+                }.onFailure { err ->
+                    postError("整套导入失败：${err.message ?: "未知错误"}")
+                }
+            } finally {
+                if (generation == accountGeneration) {
+                    _uiState.update { it.copy(importingFavCollection = false) }
+                }
+            }
+        }
+    }
+
+    // --- Batch Subscribed Collections / Favorite Folders Sheet (Decision A-04) ---
+
+    fun openBatchSubscribedSheet() {
+        val st = _uiState.value
+        if (!st.settings.hasCookie) {
+            postError("请先登录 B 站账号")
+            return
+        }
+        val defaultCategory = if (st.favFolders.any { it.isCollected }) {
+            FavCategoryFilter.COLLECTED
+        } else {
+            FavCategoryFilter.ALL
+        }
+        _uiState.update {
+            it.copy(
+                batchSubscribed = BatchSubscribedUiState(
+                    visible = true,
+                    categoryFilter = defaultCategory,
+                ),
+            )
+        }
+        if (st.favFolders.isEmpty()) {
+            refreshBatchSubscribedFolders()
+        }
+    }
+
+    fun closeBatchSubscribedSheet() {
+        _uiState.update { stateAfterCloseBatchSubscribed(it) }
+    }
+
+    fun setBatchSubscribedCategoryFilter(filter: FavCategoryFilter) {
+        _uiState.update { st ->
+            if (st.batchSubscribed.running) st
+            else st.copy(batchSubscribed = st.batchSubscribed.copy(categoryFilter = filter))
+        }
+    }
+
+    fun setBatchSubscribedSearchQuery(query: String) {
+        _uiState.update { st ->
+            if (st.batchSubscribed.running) st
+            else st.copy(batchSubscribed = st.batchSubscribed.copy(searchQuery = query))
+        }
+    }
+
+    fun toggleBatchSubscribedSelection(compositeKey: String) {
+        _uiState.update { st ->
+            if (st.batchSubscribed.running) return@update st
+            val folder = st.favFolders.firstOrNull { it.compositeKey == compositeKey } ?: return@update st
+            if (folder.invalid || folder.mediaCount <= 0) return@update st
+            val next = if (compositeKey in st.batchSubscribed.selectedKeys) {
+                st.batchSubscribed.selectedKeys - compositeKey
+            } else {
+                st.batchSubscribed.selectedKeys + compositeKey
+            }
+            st.copy(batchSubscribed = st.batchSubscribed.copy(selectedKeys = next, summaryMessage = null))
+        }
+    }
+
+    fun selectAllVisibleBatchSubscribed() {
+        _uiState.update { st ->
+            if (st.batchSubscribed.running) return@update st
+            val selectable = st.visibleBatchSubscribedFolders()
+                .filter { !it.invalid && it.mediaCount > 0 }
+                .map { it.compositeKey }
+                .toSet()
+            st.copy(
+                batchSubscribed = st.batchSubscribed.copy(
+                    selectedKeys = st.batchSubscribed.selectedKeys + selectable,
+                    summaryMessage = null,
+                ),
+            )
+        }
+    }
+
+    fun clearBatchSubscribedSelection() {
+        _uiState.update { st ->
+            if (st.batchSubscribed.running) st
+            else st.copy(batchSubscribed = st.batchSubscribed.copy(selectedKeys = emptySet(), summaryMessage = null))
+        }
+    }
+
+    fun refreshBatchSubscribedFolders() {
+        val st = _uiState.value
+        if (st.batchSubscribed.running || !st.settings.hasCookie) return
+        val generation = accountGeneration
+        viewModelScope.launch {
+            runCatchingNonCancellation { gateway.getFavoriteFoldersV2(includeCollected = true) }
+                .onSuccess { bundle ->
+                    if (generation != accountGeneration) return@launch
+                    val merged = bundle.merged()
+                    val validKeys = merged
+                        .filter { !it.invalid && it.mediaCount > 0 }
+                        .map { it.compositeKey }
+                        .toSet()
+                    _uiState.update { current ->
+                        val bs = current.batchSubscribed
+                        val nextCategory = if (
+                            bs.categoryFilter == FavCategoryFilter.COLLECTED &&
+                            merged.none { it.isCollected }
+                        ) {
+                            FavCategoryFilter.ALL
+                        } else {
+                            bs.categoryFilter
+                        }
+                        current.copy(
+                            favFolders = merged,
+                            batchSubscribed = bs.copy(
+                                categoryFilter = nextCategory,
+                                selectedKeys = bs.selectedKeys.intersect(validKeys),
+                            ),
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (generation == accountGeneration) {
+                        postError("刷新合集目录失败：${err.message ?: "未知错误"}")
+                    }
+                }
+        }
+    }
+
+    fun setBatchSubscribedGroupAsCollection(enabled: Boolean) {
+        _uiState.update { st ->
+            if (st.batchSubscribed.running) st
+            else st.copy(batchSubscribed = st.batchSubscribed.copy(groupAsCollection = enabled))
+        }
+    }
+
+    fun setBatchSubscribedCreatePlaylist(enabled: Boolean) {
+        _uiState.update { st ->
+            if (st.batchSubscribed.running) st
+            else st.copy(batchSubscribed = st.batchSubscribed.copy(createPlaylist = enabled))
+        }
+    }
+
+    fun requestCancelRemainingBatchSubscribed() {
+        _uiState.update { st ->
+            if (!st.batchSubscribed.running) st
+            else st.copy(batchSubscribed = st.batchSubscribed.copy(cancelRequested = true))
+        }
+    }
+
+    fun startBatchSubscribedImport() {
+        val st = _uiState.value
+        if (!st.settings.hasCookie) {
+            postError("请先登录 B 站账号")
+            return
+        }
+        val bs = st.batchSubscribed
+        if (bs.running) return
+        val targets = st.favFolders.filter {
+            it.compositeKey in bs.selectedKeys && !it.invalid && it.mediaCount > 0
+        }
+        if (targets.isEmpty()) {
+            postError("请至少勾选 1 个有效的合集或收藏夹")
+            return
+        }
+        val generation = accountGeneration
+        batchSubscribedJob?.cancel()
+        batchSubscribedJob = viewModelScope.launch {
+            val outcome = runCatchingNonCancellation {
+                runBatchSubscribedImport(
+                gateway = gateway,
+                libraryMutations = libraryMutations,
+                targets = targets,
+                groupAsCollection = bs.groupAsCollection,
+                createPlaylist = bs.createPlaylist,
+                isAuthValid = { generation == accountGeneration && _uiState.value.settings.hasCookie },
+                isCancelRequested = { _uiState.value.batchSubscribed.cancelRequested },
+                onStateUpdate = { transform ->
+                    if (generation == accountGeneration) {
+                        _uiState.update { current ->
+                            current.copy(batchSubscribed = transform(current.batchSubscribed))
+                        }
+                    }
+                },
+                onBatchCommitted = { imported, snapshot ->
+                    if (generation == accountGeneration) {
+                        promoteQueuedPreviewsFrom(imported, snapshot.tracks)
+                        playbackController.syncLibraryTracks(snapshot.tracks)
+                        _uiState.update { current ->
+                            current.withTracks(snapshot.tracks).copy(
+                                playlists = snapshot.playlists,
+                                settings = snapshot.settings,
+                            )
+                        }
+                    }
+                },
+                )
+            }.getOrElse { err ->
+                if (generation == accountGeneration) {
+                    _uiState.update { current ->
+                        current.copy(
+                            batchSubscribed = current.batchSubscribed.copy(
+                                running = false,
+                                cancelRequested = false,
+                                currentTitle = "",
+                                summaryMessage = "批量导入异常中止：${err.message ?: "未知错误"}",
+                            ),
+                        )
+                    }
+                    postError("批量导入失败：${err.message ?: "未知错误"}")
+                }
+                return@launch
+            }
+            if (generation != accountGeneration || outcome.abortedForAuth) return@launch
+            if (outcome.importedTracksCount > 0) {
+                postSuccess(outcome.summaryMessage)
+            } else {
+                postMessage(outcome.summaryMessage, NoticeTone.INFO)
+            }
+        }
+    }
+
+    private fun promoteQueuedPreviewsFrom(
+        imported: List<TrackItem>,
+        allLibraryTracks: List<TrackItem>,
+    ) {
+        if (imported.isEmpty()) return
+        val candidates = (imported + allLibraryTracks).filterNot { it.isPreview }
+        playbackController.state.value.queue.items
+            .filter { it.isPreview }
+            .forEach { preview ->
+                val real = candidates.firstOrNull {
+                    it.bvid == preview.bvid &&
+                        (preview.cid == 0L || it.cid == 0L || it.cid == preview.cid)
+                }
+                if (real != null) {
+                    playbackController.promotePreviewTrack(preview.id, real)
+                }
+            }
     }
 
     fun addPriorityUp(input: String) {
@@ -3431,6 +3964,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         favRequestId.incrementAndGet()
         favJob?.cancel()
         favBatchJob?.cancel()
+        favCollectionImportJob?.cancel()
+        batchSubscribedJob?.cancel()
         discoverRequestId.incrementAndGet()
         discoverJob?.cancel()
         closeQrDialog()
@@ -4403,8 +4938,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 if (upName != null) "发现 · ${mode.labelZh} · $upName" else "发现 · ${mode.labelZh}"
             }
             DiscoverSubTab.FAVORITES -> {
-                val folderTitle = state.favFolders
-                    .firstOrNull { it.id == state.selectedFavFolderId }
+                val folderTitle = state.selectedFavFolder()
                     ?.title
                     ?.takeIf { it.isNotBlank() }
                 "收藏夹：${folderTitle ?: "收藏夹"}"
@@ -4492,6 +5026,430 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             val base = history.map { it.trim() }.filter { it.isNotEmpty() }
             val merged = if (clean.isEmpty()) base else listOf(clean) + base
             return merged.distinct().take(maxHistory.coerceAtLeast(0))
+        }
+
+        /** Filters favorite folders / subscribed collections by category and optional search query. */
+        fun filterFavFolders(
+            folders: List<FavFolderItem>,
+            category: FavCategoryFilter,
+            searchQuery: String = "",
+        ): List<FavFolderItem> {
+            val q = searchQuery.trim()
+            return folders.filter { folder ->
+                val matchesCategory = when (category) {
+                    FavCategoryFilter.ALL -> true
+                    FavCategoryFilter.COLLECTED -> folder.isCollected
+                    FavCategoryFilter.CREATED -> !folder.isCollected
+                }
+                val matchesQuery = q.isEmpty() ||
+                    folder.title.contains(q, ignoreCase = true) ||
+                    (folder.upperName?.contains(q, ignoreCase = true) == true)
+                matchesCategory && matchesQuery
+            }
+        }
+
+        /**
+         * Builds [TrackImportInput] entries for a full favorite folder / subscribed season import.
+         * Attaches canonical `collectionId` (`bili_season_<id>` / `bili_fav_<id>`) & `collectionTitle`
+         * when [groupAsCollection] is true.
+         */
+        fun buildFolderCollectionImportInputs(
+            folder: FavFolderItem,
+            items: List<DiscoverItem>,
+            groupAsCollection: Boolean = true,
+        ): List<TrackImportInput> {
+            val colId = if (groupAsCollection) folder.collectionId else null
+            val colTitle = if (groupAsCollection) folder.title.trim().takeIf { it.isNotEmpty() } else null
+            return items.mapIndexed { idx, item ->
+                item.toImportInput().copy(
+                    // Only cross-BV collections use the in-collection ordinal as `page`; standalone
+                    // imports keep `page = 1` so FFI cid backfill never picks P<idx> of a multi-P video.
+                    page = if (colId != null) idx + 1 else 1,
+                    album = colTitle ?: "",
+                    collectionId = colId,
+                    collectionTitle = colTitle,
+                )
+            }
+        }
+
+        /**
+         * Builds [TrackImportInput] entries for multi-selected items inside Discover Favorites.
+         * Items selected from a subscribed season folder preserve `collectionId = bili_season_<id>`
+         * and `collectionTitle` so they group cleanly in the Library.
+         */
+        fun buildSelectedFavImportInputs(
+            folder: FavFolderItem?,
+            items: List<DiscoverItem>,
+            positionInCollection: Map<String, Int> = emptyMap(),
+        ): List<TrackImportInput> {
+            val attachSeason = folder != null && folder.resolvedKind == FavFolderKind.SEASON
+            val colId = if (attachSeason) "bili_season_${folder.id}" else null
+            val colTitle = if (attachSeason) folder.title.trim().takeIf { it.isNotEmpty() } else null
+            return items.mapIndexed { idx, item ->
+                item.toImportInput().copy(
+                    // Season picks keep their real 1-based position in the collection so 「第 N 首」
+                    // stays correct and never collides with earlier imports into the same collection.
+                    page = if (attachSeason) {
+                        positionInCollection[item.identityKey()]?.takeIf { it > 0 } ?: (idx + 1)
+                    } else {
+                        1
+                    },
+                    album = colTitle ?: "",
+                    collectionId = colId,
+                    collectionTitle = colTitle,
+                )
+            }
+        }
+
+        /**
+         * Pure state transition toggling `ImportMusicBottomSheet` between single-video preview and
+         * its parent `ugc_season` collection preview (Decision A-02).
+         */
+        fun stateAfterToggleResolvePreviewSeason(
+            current: BiliWaveUiState,
+            useSeason: Boolean? = null,
+        ): BiliWaveUiState {
+            val outcome = current.resolveInputOutcome ?: return current
+            val season = outcome.season ?: return current
+            val next = useSeason ?: !current.previewUseSeason
+            val candidates = if (next) season.items else outcome.items
+            return current.copy(
+                previewUseSeason = next,
+                resolvedCandidates = candidates,
+                resolveSessionId = current.resolveSessionId + 1L,
+            )
+        }
+
+        /**
+         * Pure state transition closing the batch subscribed collections sheet.
+         * Blocked while `running == true` (Decision A-04).
+         */
+        fun stateAfterCloseBatchSubscribed(current: BiliWaveUiState): BiliWaveUiState {
+            if (current.batchSubscribed.running) return current
+            return current.copy(batchSubscribed = BatchSubscribedUiState(visible = false))
+        }
+
+        /**
+         * Converts resolved candidates into [TrackImportInput] entries across all 4 preview modes:
+         * 1. Active `ugc_season` preview (`previewUseSeason == true`) -> `bili_season_<id>` collection.
+         * 2. Direct cross-BV collection (`season` / `fav` / `series`) -> preserves collectionId/title.
+         * 3. Multi-line `batch` input -> optional `bili_batch_<timestamp>` grouping only when title provided.
+         * 4. Single video / same-BV multi-P -> preserves `page` and optional custom album title.
+         */
+        fun buildResolvedTrackImportInputs(
+            selectedCandidates: List<ResolvedBiliCandidate>,
+            outcome: ResolveInputOutcome?,
+            previewUseSeason: Boolean,
+            customAlbumTitle: String? = null,
+            customCollectionTitle: String? = null,
+            nowEpochMs: Long = System.currentTimeMillis(),
+        ): List<TrackImportInput> {
+            val cleanCustomTitle = (customCollectionTitle ?: customAlbumTitle)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+
+            if (previewUseSeason && outcome?.season != null) {
+                val season = outcome.season
+                val colId = season.collectionId.ifBlank { "bili_season_${season.seasonId}" }
+                val colTitle = cleanCustomTitle ?: season.title.trim().takeIf { it.isNotEmpty() }
+                return selectedCandidates.mapIndexed { idx, c ->
+                    TrackImportInput(
+                        source = "bilibili",
+                        bvid = c.bvid,
+                        cid = c.cid,
+                        page = idx + 1,
+                        title = c.title,
+                        artist = c.artist,
+                        album = colTitle ?: c.album,
+                        cover = c.cover,
+                        duration = c.duration,
+                        sourceUrl = c.sourceUrl,
+                        collectionId = c.collectionId?.takeIf { it.isNotBlank() } ?: colId,
+                        collectionTitle = colTitle ?: c.collectionTitle,
+                    )
+                }
+            }
+
+            if (outcome?.isCrossBvidCollection == true) {
+                val colId = outcome.collectionId?.takeIf { it.isNotBlank() }
+                    ?: selectedCandidates.firstNotNullOfOrNull { it.collectionId?.takeIf { id -> id.isNotBlank() } }
+                val colTitle = cleanCustomTitle
+                    ?: outcome.title.trim().takeIf { it.isNotEmpty() }
+                    ?: selectedCandidates.firstNotNullOfOrNull { it.collectionTitle?.takeIf { t -> t.isNotBlank() } }
+                return selectedCandidates.mapIndexed { idx, c ->
+                    TrackImportInput(
+                        source = "bilibili",
+                        bvid = c.bvid,
+                        cid = c.cid,
+                        page = idx + 1,
+                        title = c.title,
+                        artist = c.artist,
+                        album = colTitle ?: c.album,
+                        cover = c.cover,
+                        duration = c.duration,
+                        sourceUrl = c.sourceUrl,
+                        collectionId = c.collectionId?.takeIf { it.isNotBlank() } ?: colId,
+                        collectionTitle = colTitle ?: c.collectionTitle,
+                    )
+                }
+            }
+
+            if (outcome?.isBatchInput == true) {
+                val batchCollectionId = if (cleanCustomTitle != null) "bili_batch_$nowEpochMs" else null
+                return selectedCandidates.mapIndexed { idx, c ->
+                    TrackImportInput(
+                        source = "bilibili",
+                        bvid = c.bvid,
+                        cid = c.cid,
+                        page = if (batchCollectionId != null) idx + 1 else c.page.coerceAtLeast(1),
+                        title = c.title,
+                        artist = c.artist,
+                        album = cleanCustomTitle ?: c.album,
+                        cover = c.cover,
+                        duration = c.duration,
+                        sourceUrl = c.sourceUrl,
+                        collectionId = batchCollectionId,
+                        collectionTitle = cleanCustomTitle,
+                    )
+                }
+            }
+
+            return selectedCandidates.map { c ->
+                TrackImportInput(
+                    source = "bilibili",
+                    bvid = c.bvid,
+                    cid = c.cid,
+                    page = c.page.coerceAtLeast(1),
+                    title = c.title,
+                    artist = c.artist,
+                    album = cleanCustomTitle ?: c.album,
+                    cover = c.cover,
+                    duration = c.duration,
+                    sourceUrl = c.sourceUrl,
+                    collectionId = c.collectionId?.trim()?.takeIf { it.isNotEmpty() },
+                    collectionTitle = (cleanCustomTitle ?: c.collectionTitle)?.takeIf {
+                        !c.collectionId.isNullOrBlank()
+                    },
+                )
+            }
+        }
+
+        internal data class FullFolderImportOutcome(
+            val importedTracks: List<TrackItem> = emptyList(),
+            val abortedForAuth: Boolean = false,
+        )
+
+        internal suspend fun runCurrentFavFolderFullImport(
+            gateway: BiliWaveCoreGateway,
+            libraryMutations: LibraryMutationQueue,
+            folder: FavFolderItem,
+            createSameNamePlaylist: Boolean,
+            isAuthValid: () -> Boolean,
+        ): Result<FullFolderImportOutcome> = runCatchingNonCancellation {
+            if (!isAuthValid()) return@runCatchingNonCancellation FullFolderImportOutcome(abortedForAuth = true)
+            val page = gateway.getCollectionItemsV2(
+                mediaId = folder.effectiveMediaId,
+                kind = folder.resolvedKind,
+                upperMid = folder.upperMid,
+                page = 1,
+                fetchAll = true,
+            )
+            if (!isAuthValid()) return@runCatchingNonCancellation FullFolderImportOutcome(abortedForAuth = true)
+            if (page.items.isEmpty()) {
+                return@runCatchingNonCancellation FullFolderImportOutcome(importedTracks = emptyList())
+            }
+            val inputs = buildFolderCollectionImportInputs(folder, page.items, groupAsCollection = true)
+            val playlistName = if (createSameNamePlaylist) {
+                folder.title.trim().takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val imported = libraryMutations.importTracks(inputs, newPlaylistName = playlistName)
+            FullFolderImportOutcome(importedTracks = imported)
+        }
+
+        internal data class BatchSubscribedImportOutcome(
+            val importedTracksCount: Int,
+            val succeededCollections: Int,
+            val skippedOrFailedNames: List<String>,
+            val cancelled: Boolean,
+            val abortedForAuth: Boolean,
+            val summaryMessage: String,
+        )
+
+        /**
+         * Sequential per-collection batch import engine enforcing Decision A-04:
+         * - Fetches each selected folder with `fetchAll = true` and commits via [LibraryMutationQueue].
+         * - Skips empty/failed folders without aborting subsequent ones and records their names.
+         * - Honors [isCancelRequested] cleanly between collections.
+         * - Immediately aborts without writing if [isAuthValid] becomes false (logout/account switch).
+         */
+        internal suspend fun runBatchSubscribedImport(
+            gateway: BiliWaveCoreGateway,
+            libraryMutations: LibraryMutationQueue,
+            targets: List<FavFolderItem>,
+            groupAsCollection: Boolean,
+            createPlaylist: Boolean,
+            isAuthValid: () -> Boolean,
+            isCancelRequested: () -> Boolean,
+            onStateUpdate: ((BatchSubscribedUiState) -> BatchSubscribedUiState) -> Unit,
+            onBatchCommitted: suspend (List<TrackItem>, LibrarySnapshot) -> Unit = { _, _ -> },
+        ): BatchSubscribedImportOutcome {
+            val total = targets.size
+            var importedTracksCount = 0
+            var succeededCollections = 0
+            val skippedOrFailed = mutableListOf<String>()
+            var cancelled = false
+            var abortedForAuth = false
+
+            onStateUpdate {
+                it.copy(
+                    running = true,
+                    cancelRequested = false,
+                    currentIndex = 0,
+                    totalCount = total,
+                    currentTitle = "",
+                    importedTracksCount = 0,
+                    skippedOrFailedNames = emptyList(),
+                    summaryMessage = null,
+                )
+            }
+
+            try {
+                for ((idx, folder) in targets.withIndex()) {
+                    if (!isAuthValid()) {
+                        abortedForAuth = true
+                        break
+                    }
+                    if (isCancelRequested()) {
+                        cancelled = true
+                        break
+                    }
+                    onStateUpdate {
+                        it.copy(
+                            currentIndex = idx + 1,
+                            currentTitle = folder.title,
+                        )
+                    }
+                    if (folder.invalid) {
+                        skippedOrFailed += folder.title
+                        onStateUpdate { it.copy(skippedOrFailedNames = skippedOrFailed.toList()) }
+                        continue
+                    }
+
+                    val fetched = runCatchingNonCancellation {
+                        gateway.getCollectionItemsV2(
+                            mediaId = folder.effectiveMediaId,
+                            kind = folder.resolvedKind,
+                            upperMid = folder.upperMid,
+                            page = 1,
+                            fetchAll = true,
+                        )
+                    }.getOrNull()
+
+                    if (!isAuthValid()) {
+                        abortedForAuth = true
+                        break
+                    }
+
+                    val items = fetched?.items.orEmpty()
+                    if (items.isEmpty()) {
+                        skippedOrFailed += folder.title
+                        onStateUpdate { it.copy(skippedOrFailedNames = skippedOrFailed.toList()) }
+                        continue
+                    }
+
+                    val inputs = buildFolderCollectionImportInputs(
+                        folder = folder,
+                        items = items,
+                        groupAsCollection = groupAsCollection,
+                    )
+                    val playlistName = if (createPlaylist) {
+                        folder.title.trim().takeIf { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+
+                    val imported = runCatchingNonCancellation {
+                        libraryMutations.importTracks(inputs, newPlaylistName = playlistName)
+                    }.getOrNull()
+
+                    if (!isAuthValid()) {
+                        abortedForAuth = true
+                        break
+                    }
+
+                    if (imported == null) {
+                        skippedOrFailed += folder.title
+                        onStateUpdate { it.copy(skippedOrFailedNames = skippedOrFailed.toList()) }
+                        continue
+                    }
+
+                    succeededCollections++
+                    importedTracksCount += imported.size
+                    runCatchingNonCancellation {
+                        val snapshot = libraryMutations.cachedSnapshot() ?: libraryMutations.reload()
+                        onBatchCommitted(imported, snapshot)
+                    }
+                    onStateUpdate {
+                        it.copy(
+                            importedTracksCount = importedTracksCount,
+                            selectedKeys = it.selectedKeys - folder.compositeKey,
+                        )
+                    }
+                }
+            } finally {
+                if (!abortedForAuth && !isAuthValid()) {
+                    abortedForAuth = true
+                }
+                val summary = when {
+                    abortedForAuth -> "账号状态已变更，批量导入已中止"
+                    cancelled -> buildString {
+                        append("已取消剩余导入：成功 $succeededCollections 个合集（共 $importedTracksCount 首）")
+                        if (skippedOrFailed.isNotEmpty()) {
+                            append("，跳过/失败 ${skippedOrFailed.size} 个")
+                        }
+                    }
+                    skippedOrFailed.isNotEmpty() ->
+                        "已导入 $succeededCollections 个合集（共 $importedTracksCount 首），跳过/失败 ${skippedOrFailed.size} 个：${skippedOrFailed.joinToString("、")}"
+                    else ->
+                        "已批量导入 $succeededCollections 个合集（共 $importedTracksCount 首）"
+                }
+                if (!abortedForAuth) {
+                    onStateUpdate {
+                        it.copy(
+                            running = false,
+                            cancelRequested = false,
+                            currentTitle = "",
+                            importedTracksCount = importedTracksCount,
+                            skippedOrFailedNames = skippedOrFailed.toList(),
+                            summaryMessage = summary,
+                        )
+                    }
+                }
+            }
+
+            val finalSummary = when {
+                abortedForAuth -> "账号状态已变更，批量导入已中止"
+                cancelled -> buildString {
+                    append("已取消剩余导入：成功 $succeededCollections 个合集（共 $importedTracksCount 首）")
+                    if (skippedOrFailed.isNotEmpty()) {
+                        append("，跳过/失败 ${skippedOrFailed.size} 个")
+                    }
+                }
+                skippedOrFailed.isNotEmpty() ->
+                    "已导入 $succeededCollections 个合集（共 $importedTracksCount 首），跳过/失败 ${skippedOrFailed.size} 个：${skippedOrFailed.joinToString("、")}"
+                else ->
+                    "已批量导入 $succeededCollections 个合集（共 $importedTracksCount 首）"
+            }
+            return BatchSubscribedImportOutcome(
+                importedTracksCount = importedTracksCount,
+                succeededCollections = succeededCollections,
+                skippedOrFailedNames = skippedOrFailed.toList(),
+                cancelled = cancelled,
+                abortedForAuth = abortedForAuth,
+                summaryMessage = finalSummary,
+            )
         }
     }
 }

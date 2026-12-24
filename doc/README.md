@@ -7,7 +7,7 @@
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
 - [GLOSSARY.md](../GLOSSARY.md) — Windows / macOS / Android 跨端共享领域术语表（含三列表与 4 态播放模式定义）
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.0.0` → `[Unreleased]`）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.2.0` → `[Unreleased]`）
 
 ## 架构决策（ADR）与交付记录
 
@@ -23,9 +23,11 @@
 
 ### 进行中
 
-- [2026-12-24-collaborator-merge-and-macos-release-plan.md](plan/2026-12-24-collaborator-merge-and-macos-release-plan.md) — BiliWave v3.1.0 合作者成果合并吸收与 macOS 正式版发布计划（代码与自动化流水线 Batch M1–M5 及 M6 文档/ADR 同步已全部落地并完成 Windows 侧全量离线验收；待 macOS CI / 实机跑通后归档发版）
+- [2026-12-24-collaborator-merge-and-macos-release-plan.md](plan/2026-12-24-collaborator-merge-and-macos-release-plan.md) — BiliWave v3.1.0 合作者成果合并吸收与 macOS 正式版发布计划（Batch M1–M6 已随 `v3.1.0` 落地发布；待 macOS 真机/CI 产出 `.dmg` 并验收后归档）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
+
+- [2026-12-24-android-subscribed-collections-and-batch-import-plan.md](plan/2026-12-24-android-subscribed-collections-and-batch-import-plan.md) — BiliWave v3.2.0 计划：Android 追更合集/批量导入移植与 v1 残留彻底清理（已完成 `v3.2.0`：`A-01` 选极简 2 键版 A1、`A-02`–`A-04` 全选 A，Batch S1–S6 全量落地、Android 270 项 JVM 单测 + 0 Lint + R8 构建 + AVD 双主题实拍验收通过，彻底退役 `server.py`/`legacy/`/`tests/contract/` 实现零 Python 依赖）
 
 - [2026-12-23-android-v3-ux-aesthetics-fluidity-master-plan.md](plan/2026-12-23-android-v3-ux-aesthetics-fluidity-master-plan.md) — BiliWave Android 3.0 全面体验重塑总架构与实施计划（`D-01–D-06` 全选 A，Batch V1–V6 全量实施、235 项 JVM 单测全绿、模拟器多级界面前后对照与 `bench_android_jank.ps1` 压测验收通过，随 `v3.0.0` 发布）
 

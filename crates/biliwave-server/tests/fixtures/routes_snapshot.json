@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source": "server.py::create_app",
+  "source": "biliwave-server::router",
   "routes": [
     {"method": "GET", "path": "/"},
     {"method": "GET", "path": "/api/health"},

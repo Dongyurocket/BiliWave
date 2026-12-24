@@ -17,6 +17,17 @@ interface BiliWaveCoreGateway {
     // Library & Tracks
     suspend fun loadLibrary(): LibrarySnapshot
     suspend fun resolveBilibiliUrl(input: String): List<ResolvedBiliCandidate>
+    suspend fun resolveBilibiliInputV2(input: String): ResolveInputOutcome {
+        val items = resolveBilibiliUrl(input)
+        val first = items.firstOrNull()
+        return ResolveInputOutcome(
+            title = first?.album?.takeIf { it.isNotBlank() } ?: first?.title.orEmpty(),
+            artist = first?.artist.orEmpty(),
+            cover = first?.cover.orEmpty(),
+            isMultiPart = items.size > 1,
+            items = items,
+        )
+    }
     suspend fun importTracks(
         items: List<TrackImportInput>,
         playlistId: String? = null,
@@ -92,10 +103,22 @@ interface BiliWaveCoreGateway {
         order: String = SearchSortOrder.TOTALRANK.wireValue,
     ): List<DiscoverItem>
     suspend fun getFavoriteFolders(): List<FavFolderItem>
+    suspend fun getFavoriteFoldersV2(includeCollected: Boolean = true): FavFoldersBundle {
+        return FavFoldersBundle(folders = getFavoriteFolders(), collectedFolders = emptyList())
+    }
     suspend fun getFavoriteItems(folderId: Long, page: Int = 1): List<DiscoverItem>
     suspend fun getFavoriteItemsV2(folderId: Long, page: Int = 1): FavItemsPage {
         val items = getFavoriteItems(folderId, page)
         return FavItemsPage(items = items, hasMore = items.size >= 20)
+    }
+    suspend fun getCollectionItemsV2(
+        mediaId: Long,
+        kind: FavFolderKind = FavFolderKind.CREATED,
+        upperMid: Long? = null,
+        page: Int = 1,
+        fetchAll: Boolean = false,
+    ): FavItemsPage {
+        return getFavoriteItemsV2(mediaId, page)
     }
     suspend fun addPriorityUp(input: String): PriorityUpMutationResult
     suspend fun deletePriorityUp(mid: Long): List<PriorityUpItem>

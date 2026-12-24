@@ -1,6 +1,6 @@
 # AGENTS.md
 
-BiliWave 桌面端与 Android 端跨平台仓库。动手改代码前，先读现行规范：[GLOSSARY.md](GLOSSARY.md) 与 [ADR-001](doc/adr/ADR-001-route-b-shared-rust-core.md)、[ADR-002](doc/adr/ADR-002-api-and-library-contract-compatibility.md)、[ADR-003](doc/adr/ADR-003-local-security-and-credential-seam.md)、[ADR-004](doc/adr/ADR-004-data-dirs-and-packaging-policy.md)；专题规划与已完成历史方案按需从 [doc/README.md](doc/README.md) 索引查阅，无需每次通读。
+BiliWave 桌面端与 Android 端跨平台仓库（纯 Rust + Kotlin + Web，零 Python 依赖）。动手改代码前，先读现行规范：[GLOSSARY.md](GLOSSARY.md) 与 [ADR-001](doc/adr/ADR-001-route-b-shared-rust-core.md)、[ADR-002](doc/adr/ADR-002-api-and-library-contract-compatibility.md)、[ADR-003](doc/adr/ADR-003-local-security-and-credential-seam.md)、[ADR-004](doc/adr/ADR-004-data-dirs-and-packaging-policy.md)；专题规划与已完成历史方案按需从 [doc/README.md](doc/README.md) 索引查阅，无需每次通读。
 
 ## 架构定位（路线 B）
 
@@ -13,13 +13,13 @@ BiliWave 桌面端与 Android 端跨平台仓库。动手改代码前，先读�
 
 ## 关键边界
 
-- **只读基线**：根目录 `server.py` 是 38 路由契约只读对照源，严禁修改；v1 遗留脚本归档在 `legacy/`。
+- **契约基线**：38 条路由契约与 `library.json` v1 默认结构由 `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 冻结，并由 `cargo test --workspace` 持续守护；契约变更须有明确 ADR 与快照更新。
 - **核心平台无关**：`biliwave-core` 不引入 Tauri、Android 或 Windows GUI 依赖；HTTP 强制 `rustls-tls`，禁用系统 OpenSSL。
 - **曲库契约**：`library.json` 保持 v1 Schema 兼容（`version: 1`、`tracks`、`playlists`、`settings`），写入采用唯一临时文件原子替换、损坏保留 `.corrupt.*` 备份并按脏标记刷盘。
 - **三列表与播放模式口径**：全端统一「曲库 / 歌单 / 播放队列」（禁用歧义词「播放列表」）；4 态播放模式为 `list_loop`（兼容旧 `sequence`）、`shuffle`、`single`、`order_once`，歌单可选默认模式存于 `Playlist.extra.defaultPlayMode`。
 - **更新模块边界**：更新检查统一在 `biliwave-core::update`，桌面端（Windows / macOS）仅通过 Tauri Commands 暴露，严禁向 `biliwave-server` 新增 HTTP 路由。
 - **FFI `.so` 重编红线**：凡改动 `crates/biliwave-ffi`，必须同步重编 `android/app/src/main/jniLibs/` 下 `arm64-v8a` 与 `x86_64` 的 `libbiliwave_ffi.so`。
-- **测试隔离**：`tests/contract/` 支持 `--target=python` 与 `--target=rust` 双跑；所有测试将数据目录重定向到 `tmp_path`，使用离线桩，不读写仓库 `data/`、不访问公网。
+- **测试隔离**：`crates/biliwave-server/tests/` 的契约与安全测试使用临时数据目录与离线桩，不读写仓库 `data/`、不访问公网。
 - **凭据脱敏**：`SESSDATA`、`bili_jct`、`DedeUserID`、`SessionToken` 只使用占位值进入日志、测试、文档与导出文件；严禁将正式 Keystore 密钥文件提交到仓库。
 - 本地多 Workspace 开发可配置共享 `CARGO_TARGET_DIR` 环境变量减少重复构建产物。
 
@@ -36,19 +36,15 @@ cargo test --workspace
 # 3. 桌面端 Tauri 壳（Windows / macOS，独立 Workspace）
 cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-# 4. Python vs Rust 双跑契约回归测试
-pytest -q tests/contract --target=python
-pytest -q tests/contract --target=rust
-
-# 5. Android JVM 单元测试与 Lint
+# 4. Android JVM 单元测试与 Lint
 cd android; .\gradlew.bat :app:testDebugUnitTest :app:lintDebug
 
-# 6. Windows 无 Python 干净环境打包验收（需先构建 dist/ 产物）
+# 5. Windows 无 Python 干净环境打包验收（需先构建 dist/ 产物）
 .\scripts\verify_windows.ps1
 ```
 
 ```bash
-# 7. macOS 桌面端打包与校验（需在 macOS 宿主机或 CI macos-latest 运行，使用 desktop/src-tauri/tauri.macos.conf.json）
+# 6. macOS 桌面端打包与校验（需在 macOS 宿主机或 CI macos-latest 运行，使用 desktop/src-tauri/tauri.macos.conf.json）
 ./scripts/build_macos.sh --target aarch64-apple-darwin   # 或 x86_64-apple-darwin
 bash -n scripts/build_macos.sh
 ```
@@ -58,4 +54,4 @@ bash -n scripts/build_macos.sh
 - 术语以 [GLOSSARY.md](GLOSSARY.md) 为准；架构、契约或打包策略变更先更新 `doc/plan/` 并补 ADR。
 - 不执行 `git commit`、`git push`、`git checkout` 等写操作或切换分支，改动交由维护者审查后提交。
 - 按领域小批次推进，每批通过行为级验收门禁后再进入下一批。
-- `tests/contract/routes_snapshot.json` 冻结 `server.py` 的 38 条路由与 `library.json` v1 默认结构；契约变更须有明确 ADR 与快照更新。
+- `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 冻结 38 条路由与 `library.json` v1 默认结构；契约变更须有明确 ADR 与快照更新。

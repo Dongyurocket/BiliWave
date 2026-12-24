@@ -54,23 +54,179 @@ class LocalDemoCoreGateway(
         }
     }
 
-    override suspend fun resolveBilibiliUrl(input: String): List<ResolvedBiliCandidate> = mutex.withLock {
-        val extracted = ShareUrlExtractor.extract(input) ?: input.trim()
-        require(extracted.isNotBlank()) { "请输入有效的 B 站视频链接或 BV 号" }
+    override suspend fun resolveBilibiliUrl(input: String): List<ResolvedBiliCandidate> =
+        resolveBilibiliInputV2(input).items
+
+    override suspend fun resolveBilibiliInputV2(input: String): ResolveInputOutcome = mutex.withLock {
+        val trimmed = input.trim()
+        require(trimmed.isNotBlank()) { "请输入有效的 B 站视频链接、合集链接或 BV 号" }
+
+        // 1. Direct collection / favlist / series URL
+        if (ShareUrlExtractor.isCollectionUrl(trimmed)) {
+            val lower = trimmed.lowercase()
+            val collectionKind = when {
+                lower.contains("/seriesdetail") || lower.contains("type=series") || lower.contains("space_series") -> "series"
+                lower.contains("/favlist") && !lower.contains("ctype=21") -> "fav"
+                lower.contains("/ml") -> "fav"
+                else -> "season"
+            }
+            val numericId = Regex("""(?:(?:fid|sid|season_id|series_id|business_id)=|ml|lists/)(\d+)""", RegexOption.IGNORE_CASE)
+                .find(trimmed)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.toLongOrNull()
+                ?: 8801L
+            val prefix = when (collectionKind) {
+                "fav" -> "bili_fav"
+                "series" -> "bili_series"
+                else -> "bili_season"
+            }
+            val collectionId = "${prefix}_$numericId"
+            val collectionTitle = when (collectionKind) {
+                "fav" -> "演示收藏夹 #$numericId"
+                "series" -> "演示视频系列 #$numericId"
+                else -> "演示 B 站合集 #$numericId"
+            }
+            val items = listOf(
+                ResolvedBiliCandidate(
+                    bvid = "BV1CL${stableHex("${collectionId}_1", 6)}",
+                    cid = 410_001L + (numericId % 1000L),
+                    page = 1,
+                    title = "$collectionTitle · 第 1 首",
+                    artist = "VV音乐局",
+                    duration = 242L,
+                    sourceUrl = "https://www.bilibili.com/video/BV1CL${stableHex("${collectionId}_1", 6)}",
+                    album = collectionTitle,
+                    collectionId = collectionId,
+                    collectionTitle = collectionTitle,
+                ),
+                ResolvedBiliCandidate(
+                    bvid = "BV1CL${stableHex("${collectionId}_2", 6)}",
+                    cid = 410_002L + (numericId % 1000L),
+                    page = 2,
+                    title = "$collectionTitle · 第 2 首",
+                    artist = "VV音乐局",
+                    duration = 258L,
+                    sourceUrl = "https://www.bilibili.com/video/BV1CL${stableHex("${collectionId}_2", 6)}",
+                    album = collectionTitle,
+                    collectionId = collectionId,
+                    collectionTitle = collectionTitle,
+                ),
+                ResolvedBiliCandidate(
+                    bvid = "BV1CL${stableHex("${collectionId}_3", 6)}",
+                    cid = 410_003L + (numericId % 1000L),
+                    page = 3,
+                    title = "$collectionTitle · 第 3 首",
+                    artist = "VV音乐局",
+                    duration = 275L,
+                    sourceUrl = "https://www.bilibili.com/video/BV1CL${stableHex("${collectionId}_3", 6)}",
+                    album = collectionTitle,
+                    collectionId = collectionId,
+                    collectionTitle = collectionTitle,
+                ),
+            )
+            return@withLock ResolveInputOutcome(
+                title = collectionTitle,
+                artist = "VV音乐局",
+                isMultiPart = items.size > 1,
+                collectionId = collectionId,
+                collectionKind = collectionKind,
+                items = items,
+            )
+        }
+
+        // 2. Multi-line / multi-token batch video input
+        val batchTokens = ShareUrlExtractor.extractBatchTokens(trimmed)
+        if (batchTokens.size >= 2) {
+            val items = batchTokens.mapIndexed { idx, token ->
+                val bvid = ShareUrlExtractor.extractBvid(token) ?: "BV1BT${stableHex("${idx}_$token", 6)}"
+                val page = ShareUrlExtractor.extractPageParam(token) ?: (idx + 1)
+                val cid = (bvid.hashCode().toLong() and 0x7FFF_FFFFL) + 100_000L + idx
+                ResolvedBiliCandidate(
+                    bvid = bvid,
+                    cid = cid,
+                    page = page,
+                    title = "批量音频 ${idx + 1} · $bvid",
+                    artist = "BiliWave 批量解析",
+                    duration = 215L + idx * 12L,
+                    sourceUrl = "https://www.bilibili.com/video/$bvid",
+                )
+            }
+            return@withLock ResolveInputOutcome(
+                title = "批量导入（共 ${items.size} 首曲目）",
+                artist = "多来源批量",
+                isMultiPart = items.size > 1,
+                collectionKind = "batch",
+                items = items,
+            )
+        }
+
+        // 3. Single video (attaches demo ugc_season metadata for Decision A-02 testing)
+        val extracted = ShareUrlExtractor.extract(trimmed) ?: trimmed
         val bvid = ShareUrlExtractor.extractBvid(extracted) ?: "BV1BW${stableHex(extracted, 6)}"
+        val requestedPage = ShareUrlExtractor.extractPageParam(extracted)
         val cid = (bvid.hashCode().toLong() and 0x7FFF_FFFFL) + 100_000L
-        listOf(
-            ResolvedBiliCandidate(
-                bvid = bvid,
-                cid = cid,
+        val singleItem = ResolvedBiliCandidate(
+            bvid = bvid,
+            cid = cid,
+            page = requestedPage ?: 1,
+            title = "B 站音频 · $bvid",
+            artist = "BiliWave 解析预览",
+            cover = "",
+            duration = 238L,
+            sourceUrl = "https://www.bilibili.com/video/$bvid",
+            album = "B 站音频 · $bvid",
+        )
+        val seasonId = 5001L
+        val seasonCollectionId = "bili_season_$seasonId"
+        val seasonTitle = "录音棚精选合集 · $bvid"
+        val seasonItems = listOf(
+            singleItem.copy(
                 page = 1,
-                title = "B 站音频 · $bvid",
-                artist = "BiliWave 解析预览",
-                cover = "",
-                duration = 238L,
-                sourceUrl = "https://www.bilibili.com/video/$bvid",
-                album = "B 站音频 · $bvid",
+                album = seasonTitle,
+                collectionId = seasonCollectionId,
+                collectionTitle = seasonTitle,
             ),
+            ResolvedBiliCandidate(
+                bvid = "BV1SN${stableHex("${bvid}_2", 6)}",
+                cid = cid + 1L,
+                page = 2,
+                title = "合集曲目 2 · 星海漫游",
+                artist = "BiliWave 解析预览",
+                duration = 251L,
+                sourceUrl = "https://www.bilibili.com/video/BV1SN${stableHex("${bvid}_2", 6)}",
+                album = seasonTitle,
+                collectionId = seasonCollectionId,
+                collectionTitle = seasonTitle,
+            ),
+            ResolvedBiliCandidate(
+                bvid = "BV1SN${stableHex("${bvid}_3", 6)}",
+                cid = cid + 2L,
+                page = 3,
+                title = "合集曲目 3 · 拂晓之歌",
+                artist = "BiliWave 解析预览",
+                duration = 264L,
+                sourceUrl = "https://www.bilibili.com/video/BV1SN${stableHex("${bvid}_3", 6)}",
+                album = seasonTitle,
+                collectionId = seasonCollectionId,
+                collectionTitle = seasonTitle,
+            ),
+        )
+        ResolveInputOutcome(
+            title = singleItem.title,
+            artist = singleItem.artist,
+            cover = singleItem.cover,
+            isMultiPart = false,
+            requestedPage = requestedPage,
+            season = ResolvedSeasonData(
+                seasonId = seasonId,
+                collectionId = seasonCollectionId,
+                title = seasonTitle,
+                artist = singleItem.artist,
+                cover = singleItem.cover,
+                items = seasonItems,
+            ),
+            items = listOf(singleItem),
         )
     }
 
@@ -100,7 +256,25 @@ class LocalDemoCoreGateway(
                     null
                 }
                 if (existing != null) {
-                    addedOrReused += existing
+                    val incomingColId = item.collectionId?.trim()?.takeIf { it.isNotEmpty() }
+                    val incomingColTitle = item.collectionTitle?.trim()?.takeIf { it.isNotEmpty() }
+                    if (existing.collectionId.isNullOrBlank() && incomingColId != null) {
+                        val reattached = existing.copy(
+                            collectionId = incomingColId,
+                            collectionTitle = incomingColTitle ?: existing.collectionTitle,
+                            album = existing.album.ifBlank { incomingColTitle.orEmpty() },
+                        )
+                        val existingIdx = mutableTracks.indexOfFirst { it.id == existing.id }
+                        if (existingIdx >= 0) {
+                            mutableTracks[existingIdx] = reattached
+                        } else {
+                            val newIdx = newlyCreated.indexOfFirst { it.id == existing.id }
+                            if (newIdx >= 0) newlyCreated[newIdx] = reattached
+                        }
+                        addedOrReused += reattached
+                    } else {
+                        addedOrReused += existing
+                    }
                 } else {
                     val created = TrackItem(
                         id = "tr_${randomHex(10)}",
@@ -610,9 +784,13 @@ class LocalDemoCoreGateway(
     }
 
     override suspend fun getFavoriteFolders(): List<FavFolderItem> = mutex.withLock {
-        listOf(
-            FavFolderItem(id = 1001L, mediaId = 1001L, title = "深夜循环 · 无损精选", mediaCount = 12),
-            FavFolderItem(id = 1002L, mediaId = 1002L, title = "ACG / 日系现场合集", mediaCount = 8),
+        demoCreatedFavFolders()
+    }
+
+    override suspend fun getFavoriteFoldersV2(includeCollected: Boolean): FavFoldersBundle = mutex.withLock {
+        FavFoldersBundle(
+            folders = demoCreatedFavFolders(),
+            collectedFolders = if (includeCollected) demoCollectedFavFolders() else emptyList(),
         )
     }
 
@@ -625,6 +803,33 @@ class LocalDemoCoreGateway(
 
     override suspend fun getFavoriteItemsV2(folderId: Long, page: Int): FavItemsPage =
         FavItemsPage(items = getFavoriteItems(folderId, page), hasMore = false)
+
+    override suspend fun getCollectionItemsV2(
+        mediaId: Long,
+        kind: FavFolderKind,
+        upperMid: Long?,
+        page: Int,
+        fetchAll: Boolean,
+    ): FavItemsPage = mutex.withLock {
+        val safePage = page.coerceAtLeast(1)
+        val allItems = demoItemsForCollection(mediaId, kind)
+        if (allItems.isEmpty()) {
+            return@withLock FavItemsPage(items = emptyList(), hasMore = false)
+        }
+        if (fetchAll) {
+            return@withLock FavItemsPage(items = allItems, hasMore = false)
+        }
+        val pageSize = 2
+        val fromIdx = (safePage - 1) * pageSize
+        if (fromIdx >= allItems.size) {
+            return@withLock FavItemsPage(items = emptyList(), hasMore = false)
+        }
+        val toIdx = (fromIdx + pageSize).coerceAtMost(allItems.size)
+        FavItemsPage(
+            items = allItems.subList(fromIdx, toIdx),
+            hasMore = toIdx < allItems.size,
+        )
+    }
 
     override suspend fun addPriorityUp(input: String): PriorityUpMutationResult = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -892,6 +1097,123 @@ class LocalDemoCoreGateway(
                 addedAt = 1_766_000_100L,
             ),
         )
+
+        private fun demoCreatedFavFolders(): List<FavFolderItem> = listOf(
+            FavFolderItem(
+                id = 1001L,
+                mediaId = 1001L,
+                title = "深夜循环 · 无损精选",
+                mediaCount = 4,
+                kind = FavFolderKind.CREATED.wireValue,
+            ),
+            FavFolderItem(
+                id = 1002L,
+                mediaId = 1002L,
+                title = "ACG / 日系现场合集",
+                mediaCount = 2,
+                kind = FavFolderKind.CREATED.wireValue,
+            ),
+        )
+
+        private fun demoCollectedFavFolders(): List<FavFolderItem> = listOf(
+            // Intentionally shares numeric id=1001L with created folder 1001L to exercise compositeKey.
+            FavFolderItem(
+                id = 1001L,
+                mediaId = 1001L,
+                title = "百万录音棚 · 追更合集",
+                mediaCount = 3,
+                kind = FavFolderKind.SEASON.wireValue,
+                upperName = "JLRS-jayfm",
+                upperMid = 3_493_082_817_366_845L,
+            ),
+            FavFolderItem(
+                id = 2002L,
+                mediaId = 2002L,
+                title = "日系器乐精选夹（订阅）",
+                mediaCount = 2,
+                kind = FavFolderKind.COLLECTED_FOLDER.wireValue,
+                upperName = "星夜乐团",
+                upperMid = 88_002L,
+            ),
+            FavFolderItem(
+                id = 2099L,
+                mediaId = 2099L,
+                title = "已失效的旧合集",
+                mediaCount = 0,
+                kind = FavFolderKind.SEASON.wireValue,
+                upperName = "已注销UP",
+                upperMid = 99_999L,
+                invalid = true,
+            ),
+        )
+
+        private fun demoItemsForCollection(mediaId: Long, kind: FavFolderKind): List<DiscoverItem> = when (kind) {
+            FavFolderKind.SEASON -> when (mediaId) {
+                1001L -> listOf(
+                    DiscoverItem(
+                        bvid = "BV1SN1001001",
+                        cid = 501_001L,
+                        title = "七里香 · 百万录音棚 Hi-Res",
+                        artist = "JLRS-jayfm",
+                        duration = 295L,
+                        playCount = 521_000L,
+                        tag = "合集",
+                        sourceUrl = "https://www.bilibili.com/video/BV1SN1001001",
+                    ),
+                    DiscoverItem(
+                        bvid = "BV1SN1001002",
+                        cid = 501_002L,
+                        title = "夜曲 · 百万录音棚重制母带",
+                        artist = "JLRS-jayfm",
+                        duration = 228L,
+                        playCount = 489_000L,
+                        tag = "合集",
+                        sourceUrl = "https://www.bilibili.com/video/BV1SN1001002",
+                    ),
+                    DiscoverItem(
+                        bvid = "BV1SN1001003",
+                        cid = 501_003L,
+                        title = "一路向北 · 棚录无损现场",
+                        artist = "JLRS-jayfm",
+                        duration = 294L,
+                        playCount = 410_000L,
+                        tag = "合集",
+                        sourceUrl = "https://www.bilibili.com/video/BV1SN1001003",
+                    ),
+                )
+                else -> emptyList()
+            }
+            FavFolderKind.COLLECTED_FOLDER -> when (mediaId) {
+                2002L -> listOf(
+                    DiscoverItem(
+                        bvid = "BV1CF2002001",
+                        cid = 601_001L,
+                        title = "Summer · 久石让交响弦乐版",
+                        artist = "星夜乐团",
+                        duration = 212L,
+                        playCount = 264_000L,
+                        tag = "订阅",
+                        sourceUrl = "https://www.bilibili.com/video/BV1CF2002001",
+                    ),
+                    DiscoverItem(
+                        bvid = "BV1CF2002002",
+                        cid = 601_002L,
+                        title = "Merry Christmas Mr. Lawrence · 钢琴独奏",
+                        artist = "星夜乐团",
+                        duration = 278L,
+                        playCount = 318_000L,
+                        tag = "订阅",
+                        sourceUrl = "https://www.bilibili.com/video/BV1CF2002002",
+                    ),
+                )
+                else -> emptyList()
+            }
+            FavFolderKind.CREATED -> when (mediaId) {
+                1001L -> defaultDiscoverFeed()
+                1002L -> defaultDiscoverFeed().filterIndexed { idx, _ -> idx % 2 == 1 }
+                else -> emptyList()
+            }
+        }
 
         private fun defaultDiscoverFeed(): List<DiscoverItem> = listOf(
             DiscoverItem(

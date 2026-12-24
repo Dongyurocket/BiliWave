@@ -2054,9 +2054,10 @@ mod tests {
 
         let raw_text = fs::read_to_string(&library_file).unwrap();
         let disk: Value = serde_json::from_str(&raw_text).unwrap();
-        let snapshot: Value =
-            serde_json::from_str(include_str!("../../../tests/contract/routes_snapshot.json"))
-                .unwrap();
+        let snapshot: Value = serde_json::from_str(include_str!(
+            "../../../crates/biliwave-server/tests/fixtures/routes_snapshot.json"
+        ))
+        .unwrap();
         let spec = &snapshot["library_v1"];
 
         // 顶层字段数量与集合（比较排序后的集合）。

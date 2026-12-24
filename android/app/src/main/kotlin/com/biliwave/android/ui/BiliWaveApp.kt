@@ -85,6 +85,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.biliwave.android.CoreInitState
 import com.biliwave.android.core.UpdateCheckInfo
 import com.biliwave.android.playback.QueueSourceType
+import com.biliwave.android.ui.components.BatchSubscribedCollectionsSheet
 import com.biliwave.android.ui.components.BiliWaveModalSheet
 import com.biliwave.android.ui.components.BiliWavePrimaryButton
 import com.biliwave.android.ui.components.BiliWaveToastBanner
@@ -477,7 +478,11 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                                 onRefreshDiscover = { viewModel.refreshDiscover(silent = false) },
                                                 onNextDiscoverBatch = viewModel::nextDiscoverBatch,
                                                 onLoadMoreDiscover = viewModel::loadMoreDiscover,
-                                                onSelectFavFolder = viewModel::selectFavFolder,
+                                                onSelectFavFolder = { id -> viewModel.selectFavFolder(id) },
+                                                onSelectFavFolderItem = { folder -> viewModel.selectFavFolder(folder) },
+                                                onSelectFavCategory = viewModel::setFavCategoryFilter,
+                                                onOpenBatchSubscribed = viewModel::openBatchSubscribedSheet,
+                                                onImportCurrentFavFolderAll = { viewModel.importCurrentFavFolderAll() },
                                                 onRefreshFavorites = { viewModel.refreshFavorites(silent = false) },
                                                 onLoadMoreFavItems = viewModel::loadMoreFavItems,
                                                 onGoToSettingsLogin = { viewModel.selectTab(MainTab.SETTINGS) },
@@ -734,8 +739,37 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                         },
                         onQuickResolveUrl = { url ->
                             viewModel.updateImportInput(url)
-                            viewModel.resolveImportUrl(url)
+                            viewModel.resolveBilibiliInput(url)
                         },
+                        onOpenBatchSubscribed = {
+                            viewModel.closeImportDialog()
+                            viewModel.openBatchSubscribedSheet()
+                        },
+                        onToggleSeason = { useSeason ->
+                            viewModel.toggleResolvePreviewSeason(useSeason)
+                        },
+                        onRequestLogin = {
+                            viewModel.selectTab(MainTab.SETTINGS)
+                            viewModel.openQrLogin()
+                        },
+                    )
+                }
+
+                if (state.batchSubscribed.visible) {
+                    BatchSubscribedCollectionsSheet(
+                        folders = state.favFolders,
+                        state = state.batchSubscribed,
+                        onDismiss = viewModel::closeBatchSubscribedSheet,
+                        onSelectCategory = viewModel::setBatchSubscribedCategoryFilter,
+                        onSearchQueryChange = viewModel::setBatchSubscribedSearchQuery,
+                        onToggleSelection = viewModel::toggleBatchSubscribedSelection,
+                        onSelectAllVisible = viewModel::selectAllVisibleBatchSubscribed,
+                        onClearSelection = viewModel::clearBatchSubscribedSelection,
+                        onRefresh = viewModel::refreshBatchSubscribedFolders,
+                        onSetGroupAsCollection = viewModel::setBatchSubscribedGroupAsCollection,
+                        onSetCreatePlaylist = viewModel::setBatchSubscribedCreatePlaylist,
+                        onCancelRemaining = viewModel::requestCancelRemainingBatchSubscribed,
+                        onStartImport = viewModel::startBatchSubscribedImport,
                     )
                 }
 

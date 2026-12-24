@@ -119,16 +119,13 @@
 
   async function fetchBackendHealth() {
     const data = await api("/api/health");
-    const rawCaps = data && typeof data.capabilities === "object" && data.capabilities !== null
-      ? data.capabilities
-      : null;
+    const caps = data?.capabilities || {};
     return {
       ok: !!data?.ok,
       appVersion: data?.appVersion || data?.version || "",
       capabilities: {
-        // v1 server.py does not expose `capabilities`; default whisperTranscribe to true only when omitted.
-        whisperTranscribe: rawCaps ? rawCaps.whisperTranscribe !== false : true,
-        ytDlpConfigured: rawCaps ? !!rawCaps.ytDlpConfigured : false,
+        whisperTranscribe: caps.whisperTranscribe !== false,
+        ytDlpConfigured: !!caps.ytDlpConfigured,
       },
     };
   }
