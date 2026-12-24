@@ -122,7 +122,7 @@ jobs:
 
   macos-desktop-check:
     name: macOS Rust Workspace, Tauri Desktop & Build Script
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4

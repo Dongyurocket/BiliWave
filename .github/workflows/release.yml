@@ -12,6 +12,11 @@ on:
         description: "Optional release tag override (e.g. v2.1.0)"
         required: false
         default: ""
+      macos_only:
+        description: "Only run macOS dual-arch DMG build jobs (skip Windows/Android/publish)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -45,6 +50,7 @@ jobs:
   build-windows:
     name: Build Windows (NSIS + Portable)
     needs: verify-version
+    if: ${{ !inputs.macos_only }}
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -120,7 +126,7 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch_label }})
     needs: verify-version
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -213,6 +219,7 @@ jobs:
   build-android:
     name: Build Android (Signed Release APK)
     needs: verify-version
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -328,6 +335,7 @@ jobs:
   publish-release:
     name: Generate Unified SHA256SUMS & Publish Release
     needs: [verify-version, build-windows, build-macos, build-android]
+    if: ${{ !inputs.macos_only }}
     runs-on: windows-latest
     steps:
       - name: Checkout
