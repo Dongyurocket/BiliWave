@@ -5189,10 +5189,19 @@
     if (track && (track.source === "bilibili" || track.isPreview) && retriedPlayToken !== token) {
       retriedPlayToken = token;
       handledErrorToken = -1; // Allow final failure handling if retry fails too
+      const resumeAt = audio.currentTime;
       const qn = Number(state.settings.preferredQn || 0);
       const hr = state.settings.enableHiRes !== false ? 1 : 0;
       setTimeout(() => {
         if (token !== playToken) return;
+        if (Number.isFinite(resumeAt) && resumeAt > 0) {
+          setAudioMetadataOnce(() => {
+            if (token !== playToken) return;
+            const { start, end } = getTrackClipRange(track, audio.duration);
+            const target = end > start ? Math.min(resumeAt, end - 0.3) : resumeAt;
+            audio.currentTime = Math.max(start, target);
+          });
+        }
         audio.src = buildTrackStreamUrl(track, { qn, hires: hr, retry: true, cacheBust: Date.now() });
         audio.load();
         audio.playbackRate = state.playbackRate;
