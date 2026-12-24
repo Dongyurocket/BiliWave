@@ -38,13 +38,14 @@ pub use wbi::{
 };
 pub use bilibili::{
     build_default_http_client, build_request_headers, clear_login_settings,
-    extract_bili_cookie_fields, extract_bvid_and_page_local, is_pure_music_item,
-    matches_search_query, normalize_bili_media_url, parse_chapters, parse_description_chapters,
-    parse_duration_str, parse_priority_up_mid, parse_view_point_chapters, render_qr_svg,
-    AudioStreamInfo, BiliClient, BiliCookieLogin, BiliEndpoints, BiliHeaders, BiliUserProfile,
-    BiliVideoItem, Chapter, ChapterTimeline, FavFolder, FavItemsPage, QrLoginPoll, QrLoginResponse,
-    RecommendResult, ResolveResult, ResolvedItem, SearchResult, VideoStreamInfo,
-    DEFAULT_PRIORITY_UP_TAG,
+    extract_batch_video_inputs, extract_bili_cookie_fields, extract_bvid_and_page_local,
+    extract_collection_ref_local, is_pure_music_item, matches_search_query,
+    normalize_bili_media_url, parse_chapters, parse_description_chapters, parse_duration_str,
+    parse_priority_up_mid, parse_view_point_chapters, render_qr_svg, AudioStreamInfo, BiliClient,
+    BiliCookieLogin, BiliEndpoints, BiliHeaders, BiliUserProfile, BiliVideoItem, Chapter,
+    ChapterTimeline, CollectionLinkKind, FavFolder, FavItemsPage, ParsedCollectionRef, QrLoginPoll,
+    QrLoginResponse, RecommendResult, ResolveResult, ResolvedItem, ResolvedSeason, SearchResult,
+    VideoStreamInfo, DEFAULT_PRIORITY_UP_TAG,
 };
 pub use util::{hmac_sha256_hex, replace_file_atomic, write_file_atomic};
 pub use lyrics::{

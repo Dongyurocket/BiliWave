@@ -171,6 +171,39 @@ pub struct ResolvedItem {
     /// 来源链接。
     #[serde(rename = "sourceUrl")]
     pub source_url: String,
+    /// 可选跨 BV 合集归组 ID（如 `bili_season_12345`）。
+    #[serde(
+        rename = "collectionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub collection_id: Option<String>,
+    /// 可选跨 BV 合集标题。
+    #[serde(
+        rename = "collectionTitle",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub collection_title: Option<String>,
+}
+
+/// 视频所属的跨 BV 合集（`ugc_season`）信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSeason {
+    /// 合集 `season_id`。
+    #[serde(rename = "seasonId")]
+    pub season_id: i64,
+    /// 曲库合集归组键（`bili_season_<season_id>`）。
+    #[serde(rename = "collectionId")]
+    pub collection_id: String,
+    /// 合集标题。
+    pub title: String,
+    /// UP 主名称。
+    pub artist: String,
+    /// 合集封面。
+    pub cover: String,
+    /// 合集内全部视频条目。
+    pub items: Vec<ResolvedItem>,
 }
 
 /// `/api/resolve` 的解析结果。
@@ -182,11 +215,28 @@ pub struct ResolveResult {
     pub artist: String,
     /// 封面地址。
     pub cover: String,
-    /// 是否多 P。
+    /// 是否多 P 或多曲合集/批量结果。
     #[serde(rename = "isMultiPart")]
     pub is_multi_part: bool,
-    /// 分 P 条目列表。
+    /// 分 P 或合集条目列表。
     pub items: Vec<ResolvedItem>,
+    /// 可选合集归组标识（直接解析合集/收藏夹/系列链接时填充）。
+    #[serde(
+        rename = "collectionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub collection_id: Option<String>,
+    /// 可选集合来源类型：`season` / `fav` / `series` / `batch`。
+    #[serde(
+        rename = "collectionKind",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub collection_kind: Option<String>,
+    /// 单视频所属的 `ugc_season` 合集（供前端一键切换为整套合集导入）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<ResolvedSeason>,
 }
 
 /// 搜索/推荐/UP/收藏夹通用的视频卡片条目。
@@ -249,15 +299,67 @@ pub struct RecommendResult {
     pub items: Vec<BiliVideoItem>,
 }
 
-/// 收藏夹目录条目。
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// 收藏夹 / 订阅合集目录条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FavFolder {
-    /// 收藏夹 media_id。
+    /// 收藏夹 `media_id` 或订阅合集 `season_id`。
     pub id: i64,
-    /// 收藏夹标题。
+    /// 收藏夹或合集标题。
     pub title: String,
     /// 条目数量。
     pub count: i64,
+    /// 目录类型：`season`（我追的合集） / `collected_folder`（我追的他人收藏夹）；
+    /// 自建收藏夹保持 `None` 以兼容既有冻结响应快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 创建者 UP 主昵称（订阅列表展示用）。
+    #[serde(
+        rename = "upperName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub upper_name: Option<String>,
+    /// 创建者 UP 主 `mid`（订阅合集回退拉取用）。
+    #[serde(
+        rename = "upperMid",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub upper_mid: Option<i64>,
+    /// 可选封面图地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
+    /// 是否已失效（如「该合集已失效」）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invalid: bool,
+}
+
+/// B 站合集 / 收藏夹 / 系列链接类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollectionLinkKind {
+    /// UP 主视频合集（`ugc_season` / `ctype=21` / `collectiondetail` / `lists?type=season`）。
+    Season,
+    /// 收藏夹（`favlist?fid=...` / `medialist/detail/ml...`）。
+    FavFolder,
+    /// 订阅列表未显式标注 `ctype`（优先尝试合集或收藏夹自动回退）。
+    CollectedAuto,
+    /// UP 主视频系列（`seriesdetail` / `lists?type=series`）。
+    Series,
+}
+
+/// 解析出的 B 站合集 / 收藏夹 / 系列链接引用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedCollectionRef {
+    /// 集合链接类型。
+    pub kind: CollectionLinkKind,
+    /// `season_id` / `media_id` / `series_id`。
+    pub id: i64,
+    /// 可选空间 UP 主 `mid`。
+    pub mid: Option<i64>,
 }
 
 /// 收藏夹内容分页结果。
@@ -327,6 +429,311 @@ pub fn extract_bvid_and_page_local(raw: &str) -> ParsedVideoRef {
         };
     }
     ParsedVideoRef::default()
+}
+
+fn parse_space_mid_from_url(url: &url::Url) -> Option<i64> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host == "space.bilibili.com" {
+        return url
+            .path_segments()?
+            .next()
+            .and_then(|seg| seg.parse::<i64>().ok())
+            .filter(|v| *v > 0);
+    }
+    None
+}
+
+fn query_map(url: &url::Url) -> BTreeMap<String, String> {
+    url.query_pairs()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+        .collect()
+}
+
+/// 从粘贴文本中识别 B 站「合集 / 订阅合集 / 收藏夹 / 系列列表」链接。
+///
+/// 若链接同时携带明确的 `BV1...` 视频号（如播放页附带列表参数），优先留给单视频解析（由 `ugc_season` 提示切换），
+/// 仅对纯合集/收藏夹/列表页链接直接按整套集合解析。
+pub fn extract_collection_ref_local(raw: &str) -> Option<ParsedCollectionRef> {
+    let text = raw.trim();
+    if text.is_empty() || re_bvid().is_match(text) || re_aid().is_match(text) {
+        return None;
+    }
+    let url_str = re_any_url().find(text)?.as_str();
+    let cleaned = url_str.trim_end_matches(|ch: char| {
+        matches!(
+            ch,
+            ')' | ']' | '}' | ',' | '，' | '。' | '.' | ';' | '；' | '"' | '\''
+                | '）' | '】' | '》' | '」' | '”' | '’'
+        )
+    });
+    let parsed = url::Url::parse(cleaned).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "bilibili.com" && !host.ends_with(".bilibili.com") {
+        return None;
+    }
+    let path = parsed.path();
+    let path_lower = path.to_ascii_lowercase();
+    let q = query_map(&parsed);
+    let space_mid = parse_space_mid_from_url(&parsed);
+
+    // 1. space.bilibili.com/{mid}/favlist?fid=123456&ftype=collect&ctype=21
+    if path_lower.contains("/favlist") {
+        if let Some(fid) = q
+            .get("fid")
+            .or_else(|| q.get("media_id"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+        {
+            let ftype = q.get("ftype").map(String::as_str).unwrap_or("");
+            let ctype = q.get("ctype").map(String::as_str).unwrap_or("");
+            let kind = if ctype == "21" {
+                CollectionLinkKind::Season
+            } else if ctype == "11" {
+                CollectionLinkKind::FavFolder
+            } else if ftype.eq_ignore_ascii_case("collect") {
+                CollectionLinkKind::CollectedAuto
+            } else {
+                CollectionLinkKind::FavFolder
+            };
+            return Some(ParsedCollectionRef {
+                kind,
+                id: fid,
+                mid: space_mid,
+            });
+        }
+    }
+
+    // 2. space.bilibili.com/{mid}/channel/collectiondetail?sid=123456
+    if path_lower.contains("/channel/collectiondetail") {
+        if let Some(sid) = q
+            .get("sid")
+            .or_else(|| q.get("season_id"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+        {
+            return Some(ParsedCollectionRef {
+                kind: CollectionLinkKind::Season,
+                id: sid,
+                mid: space_mid,
+            });
+        }
+    }
+
+    // 3. space.bilibili.com/{mid}/channel/seriesdetail?sid=123456
+    if path_lower.contains("/channel/seriesdetail") {
+        if let Some(sid) = q
+            .get("sid")
+            .or_else(|| q.get("series_id"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+        {
+            return Some(ParsedCollectionRef {
+                kind: CollectionLinkKind::Series,
+                id: sid,
+                mid: space_mid,
+            });
+        }
+    }
+
+    // 4. space.bilibili.com/{mid}/lists/{id}?type=season|series 或 ?sid={id}
+    if path_lower.contains("/lists") {
+        let segs: Vec<&str> = parsed.path_segments()?.collect();
+        let list_id = segs
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case("lists"))
+            .and_then(|idx| segs.get(idx + 1))
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| q.get("sid").and_then(|v| v.parse::<i64>().ok()))
+            .filter(|v| *v > 0);
+        if let Some(id) = list_id {
+            let ltype = q.get("type").map(String::as_str).unwrap_or("season");
+            let kind = if ltype.eq_ignore_ascii_case("series") {
+                CollectionLinkKind::Series
+            } else {
+                CollectionLinkKind::Season
+            };
+            return Some(ParsedCollectionRef {
+                kind,
+                id,
+                mid: space_mid,
+            });
+        }
+    }
+
+    // 5. www.bilibili.com/medialist/detail/ml123456 或 /list/ml123456
+    static RE_ML: OnceLock<Regex> = OnceLock::new();
+    let re_ml = RE_ML.get_or_init(|| {
+        Regex::new(r"(?i)/(?:medialist/detail|list)/ml(\d+)").expect("ml 正则合法")
+    });
+    if let Some(caps) = re_ml.captures(path) {
+        if let Some(id) = caps.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
+            return Some(ParsedCollectionRef {
+                kind: CollectionLinkKind::FavFolder,
+                id,
+                mid: space_mid,
+            });
+        }
+    }
+
+    // 6. www.bilibili.com/medialist/play/{mid}?business=space_collection&business_id={id}
+    if path_lower.contains("/medialist/play/") || path_lower.starts_with("/list/") {
+        let segs: Vec<&str> = parsed.path_segments()?.collect();
+        let path_mid = segs
+            .last()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .or(space_mid);
+        let business = q.get("business").map(String::as_str).unwrap_or("");
+        if let Some(bid) = q
+            .get("business_id")
+            .or_else(|| q.get("sid"))
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+        {
+            let kind = if business.eq_ignore_ascii_case("space_series") {
+                CollectionLinkKind::Series
+            } else {
+                CollectionLinkKind::Season
+            };
+            return Some(ParsedCollectionRef {
+                kind,
+                id: bid,
+                mid: path_mid,
+            });
+        }
+    }
+
+    None
+}
+
+/// 判断 URL 主机是否属于 B 站/YouTube 合法视频域名（含子域）。
+fn is_batch_video_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let matches_domain = |domain: &str| {
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    };
+    matches_domain("bilibili.com")
+        || matches_domain("b23.tv")
+        || matches_domain("b22.top")
+        || matches_domain("youtu.be")
+        || matches_domain("youtube.com")
+}
+
+fn batch_token_dedup_key(token: &str) -> String {
+    let parsed = extract_bvid_and_page_local(token);
+    if let Some(bvid) = parsed.bvid {
+        return match parsed.page {
+            Some(p) => format!("bv:{bvid}:p{p}"),
+            None => format!("bv:{bvid}"),
+        };
+    }
+    if let Some(aid) = parsed.aid {
+        return match parsed.page {
+            Some(p) => format!("av:{aid}:p{p}"),
+            None => format!("av:{aid}"),
+        };
+    }
+    format!("url:{token}")
+}
+
+fn batch_token_overlaps_url(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges
+        .iter()
+        .any(|(url_start, url_end)| start < *url_end && end > *url_start)
+}
+
+/// 从多行或多链接文本中提取批量视频输入项（保持出现顺序并去重）。
+///
+/// 仅提取 B 站/YouTube 合法视频域名（`bilibili.com` 及其子域、`b23.tv`、`b22.top`、
+/// `youtu.be`、`youtube.com`）下的 URL，以及裸 `BV1...` 或 `av12345`；
+/// 无关外链/活动页 URL 一律不作为视频 token，避免分享文案被误判为批量输入。
+pub fn extract_batch_video_inputs(raw: &str) -> Vec<String> {
+    static RE_URL: OnceLock<Regex> = OnceLock::new();
+    static RE_BARE_BV: OnceLock<Regex> = OnceLock::new();
+    static RE_BARE_AV: OnceLock<Regex> = OnceLock::new();
+    let re_url = RE_URL.get_or_init(|| {
+        Regex::new(r#"https?://[^\s,，;；"'<>]+"#).expect("批量链接 URL 正则合法")
+    });
+    let re_bare_bv = RE_BARE_BV.get_or_init(|| {
+        Regex::new(r"BV1[0-9A-Za-z]{9}(?:\?p=\d+)?").expect("裸 BV 正则合法")
+    });
+    let re_bare_av = RE_BARE_AV.get_or_init(|| {
+        Regex::new(r"(?i)av(\d+)(?:\?p=\d+)?").expect("裸 av 正则合法")
+    });
+
+    let url_ranges: Vec<(usize, usize)> = re_url.find_iter(raw).map(|m| (m.start(), m.end())).collect();
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+
+    for mat in re_url.find_iter(raw) {
+        let token = mat
+            .as_str()
+            .trim_end_matches(|ch: char| {
+                matches!(
+                    ch,
+                    ')' | ']' | '}' | ',' | '，' | '。' | ';' | '；' | '"' | '\''
+                        | '）' | '】' | '》' | '」' | '”' | '’'
+                )
+            })
+            .to_string();
+        let Ok(parsed) = url::Url::parse(&token) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        if !is_batch_video_host(host) {
+            continue;
+        }
+        candidates.push((mat.start(), token));
+    }
+
+    for mat in re_bare_bv.find_iter(raw) {
+        if batch_token_overlaps_url(mat.start(), mat.end(), &url_ranges) {
+            continue;
+        }
+        let preceded_by_word = raw[..mat.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        let followed_by_word = raw[mat.end()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if preceded_by_word || followed_by_word {
+            continue;
+        }
+        candidates.push((mat.start(), mat.as_str().to_string()));
+    }
+
+    for caps in re_bare_av.captures_iter(raw) {
+        let Some(whole) = caps.get(0) else { continue };
+        if batch_token_overlaps_url(whole.start(), whole.end(), &url_ranges) {
+            continue;
+        }
+        let preceded_by_word = raw[..whole.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if preceded_by_word {
+            continue;
+        }
+        candidates.push((whole.start(), whole.as_str().to_string()));
+    }
+
+    candidates.sort_by_key(|(start, _)| *start);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    for (_, token) in candidates {
+        let dedup_key = batch_token_dedup_key(&token);
+        if !seen_keys.contains(&dedup_key) {
+            seen_keys.push(dedup_key);
+            out.push(token);
+        }
+    }
+    out
 }
 
 /// 优先聚合 UP 主新增时的默认标签（对齐桌面端 `/api/ups` 基线）。
@@ -917,5 +1324,113 @@ mod tests {
             normalize_bili_http_url("//i0.hdslb.com/a.jpg"),
             "//i0.hdslb.com/a.jpg"
         );
+    }
+
+    #[test]
+    fn extract_collection_ref_local_handles_favlist_season_series_and_medialist() {
+        let sub_season = extract_collection_ref_local(
+            "https://space.bilibili.com/123456/favlist?fid=889900&ftype=collect&ctype=21",
+        )
+        .expect("识别订阅合集");
+        assert_eq!(sub_season.kind, CollectionLinkKind::Season);
+        assert_eq!(sub_season.id, 889900);
+        assert_eq!(sub_season.mid, Some(123456));
+
+        let sub_folder = extract_collection_ref_local(
+            "https://space.bilibili.com/123456/favlist?fid=776655&ftype=collect&ctype=11",
+        )
+        .expect("识别订阅收藏夹");
+        assert_eq!(sub_folder.kind, CollectionLinkKind::FavFolder);
+        assert_eq!(sub_folder.id, 776655);
+
+        let col_detail = extract_collection_ref_local(
+            "https://space.bilibili.com/987654/channel/collectiondetail?sid=334455",
+        )
+        .expect("识别空间合集详情页");
+        assert_eq!(col_detail.kind, CollectionLinkKind::Season);
+        assert_eq!(col_detail.id, 334455);
+        assert_eq!(col_detail.mid, Some(987654));
+
+        let new_lists = extract_collection_ref_local(
+            "https://space.bilibili.com/987654/lists/334455?type=season",
+        )
+        .expect("识别新版 lists 合集");
+        assert_eq!(new_lists.kind, CollectionLinkKind::Season);
+        assert_eq!(new_lists.id, 334455);
+
+        let series = extract_collection_ref_local(
+            "https://space.bilibili.com/987654/lists/112233?type=series",
+        )
+        .expect("识别系列列表");
+        assert_eq!(series.kind, CollectionLinkKind::Series);
+        assert_eq!(series.id, 112233);
+
+        let ml = extract_collection_ref_local("https://www.bilibili.com/medialist/detail/ml554433")
+            .expect("识别 ml 收藏夹");
+        assert_eq!(ml.kind, CollectionLinkKind::FavFolder);
+        assert_eq!(ml.id, 554433);
+
+        // 带明确 BV 号的视频链接不应被误识别为纯合集页
+        assert!(
+            extract_collection_ref_local("https://www.bilibili.com/video/BV1xx411c7mD").is_none()
+        );
+    }
+
+    #[test]
+    fn extract_batch_video_inputs_deduplicates_and_preserves_order() {
+        let raw = "
+            1. https://www.bilibili.com/video/BV1xx411c7mD?p=1
+            2. BV1yy411c7mE，BV1xx411c7mD?p=1
+            3. https://b23.tv/abcDEF123
+            4. av170001
+        ";
+        let tokens = extract_batch_video_inputs(raw);
+        assert_eq!(
+            tokens,
+            vec![
+                "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
+                "BV1yy411c7mE",
+                "https://b23.tv/abcDEF123",
+                "av170001",
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_collection_ref_local_handles_trailing_punctuation_and_uppercase_query() {
+        let punctuated = extract_collection_ref_local(
+            "（https://space.bilibili.com/123456/favlist?FID=889900&FTYPE=collect&CTYPE=21）",
+        )
+        .expect("带全角括号与大小写参数的订阅合集链接");
+        assert_eq!(punctuated.kind, CollectionLinkKind::Season);
+        assert_eq!(punctuated.id, 889900);
+        assert_eq!(punctuated.mid, Some(123456));
+
+        let trailing_period = extract_collection_ref_local(
+            "https://space.bilibili.com/987654/channel/collectiondetail?SID=334455。",
+        )
+        .expect("带尾标点的合集详情链接");
+        assert_eq!(trailing_period.kind, CollectionLinkKind::Season);
+        assert_eq!(trailing_period.id, 334455);
+    }
+
+    #[test]
+    fn extract_batch_video_inputs_whitelists_only_bilibili_and_youtube_hosts() {
+        let raw = "分享 https://www.bilibili.com/video/BV1xx411c7mD?p=1 \
+                   无关外链 https://example.com/activity?id=1 \
+                   假域名 https://evilbilibili.com/video/BV1yy411c7mE \
+                   https://www.youtube.com/watch?v=abc https://youtu.be/xyz https://b22.top/abc";
+        let tokens = extract_batch_video_inputs(raw);
+        assert_eq!(
+            tokens,
+            vec![
+                "https://www.bilibili.com/video/BV1xx411c7mD?p=1",
+                "https://www.youtube.com/watch?v=abc",
+                "https://youtu.be/xyz",
+                "https://b22.top/abc",
+            ]
+        );
+        assert!(!tokens.iter().any(|token| token.contains("example.com")));
+        assert!(!tokens.iter().any(|token| token.contains("evilbilibili.com")));
     }
 }

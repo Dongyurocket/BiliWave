@@ -38,7 +38,17 @@
   }
 
   function looksLikeVideoInput(text) {
-    return /(BV1[0-9A-Za-z]{9}|b23\.tv\/|bilibili\.com\/video\/|youtu\.be\/|youtube\.com\/watch)/i.test(text);
+    return /(BV1[0-9A-Za-z]{9}|(?:^|[\s/])av\d{4,}|b23\.tv\/|b22\.top\/|bilibili\.com\/(?:video|medialist|list)\/|space\.bilibili\.com\/\d+\/(?:favlist|channel\/(?:collectiondetail|seriesdetail)|lists)|youtu\.be\/|youtube\.com\/watch)/i.test(text);
+  }
+
+  function isMacPlatform() {
+    const bridgePlatform = String(global.__BILIWAVE_DESKTOP__?.platform || "").trim().toLowerCase();
+    if (bridgePlatform) {
+      return bridgePlatform === "macos" || bridgePlatform === "darwin";
+    }
+    const nav = global.navigator || {};
+    const raw = String(nav.userAgentData?.platform || nav.platform || nav.userAgent || "");
+    return /macintosh|mac os x|macintel|macarm|macos|darwin|^mac\b/i.test(raw);
   }
 
   function debounce(fn, delayMs) {
@@ -204,6 +214,7 @@
     fmtViews,
     escapeHtml,
     looksLikeVideoInput,
+    isMacPlatform,
     debounce,
     showToast,
     prefersReducedMotion,

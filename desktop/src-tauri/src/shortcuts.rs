@@ -100,27 +100,67 @@ struct ShortcutSpec {
     key: Code,
 }
 
+fn default_shortcut_specs_for_platform(is_macos: bool) -> [ShortcutSpec; 3] {
+    if is_macos {
+        [
+            ShortcutSpec {
+                action: "toggle",
+                label: "播放 / 暂停",
+                accelerator: "Control+Option+Space",
+                key: Code::Space,
+            },
+            ShortcutSpec {
+                action: "prev",
+                label: "上一首",
+                accelerator: "Control+Option+Left",
+                key: Code::ArrowLeft,
+            },
+            ShortcutSpec {
+                action: "next",
+                label: "下一首",
+                accelerator: "Control+Option+Right",
+                key: Code::ArrowRight,
+            },
+        ]
+    } else {
+        [
+            ShortcutSpec {
+                action: "toggle",
+                label: "播放 / 暂停",
+                accelerator: "Ctrl+Alt+Space",
+                key: Code::Space,
+            },
+            ShortcutSpec {
+                action: "prev",
+                label: "上一首",
+                accelerator: "Ctrl+Alt+Left",
+                key: Code::ArrowLeft,
+            },
+            ShortcutSpec {
+                action: "next",
+                label: "下一首",
+                accelerator: "Ctrl+Alt+Right",
+                key: Code::ArrowRight,
+            },
+        ]
+    }
+}
+
 fn default_shortcut_specs() -> [ShortcutSpec; 3] {
-    [
-        ShortcutSpec {
-            action: "toggle",
-            label: "播放 / 暂停",
-            accelerator: "Ctrl+Alt+Space",
-            key: Code::Space,
-        },
-        ShortcutSpec {
-            action: "prev",
-            label: "上一首",
-            accelerator: "Ctrl+Alt+Left",
-            key: Code::ArrowLeft,
-        },
-        ShortcutSpec {
-            action: "next",
-            label: "下一首",
-            accelerator: "Ctrl+Alt+Right",
-            key: Code::ArrowRight,
-        },
-    ]
+    default_shortcut_specs_for_platform(cfg!(target_os = "macos"))
+}
+
+fn format_shortcut_registration_error(err: &str, is_macos: bool) -> String {
+    let trimmed = err.trim();
+    if is_macos {
+        if trimmed.is_empty() {
+            "全局快捷键注册失败（可能被其他应用占用或缺少辅助功能权限）".to_string()
+        } else {
+            format!("{trimmed}（若在 macOS 下无法响应，请检查是否与其他快捷键冲突或在「系统设置 → 隐私与安全性 → 辅助功能」中授权）")
+        }
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn build_shortcut(key: Code) -> Shortcut {
@@ -187,7 +227,10 @@ pub fn apply_media_shortcuts<R: Runtime>(
                 label: spec.label.to_string(),
                 accelerator: spec.accelerator.to_string(),
                 registered: false,
-                error: Some(err.to_string()),
+                error: Some(format_shortcut_registration_error(
+                    &err.to_string(),
+                    cfg!(target_os = "macos"),
+                )),
             }),
         }
     }
@@ -279,5 +322,26 @@ mod tests {
         let state = GlobalShortcutsState::default();
         state.update(with_conflict.clone());
         assert_eq!(state.snapshot(), with_conflict);
+    }
+
+    #[test]
+    fn shortcut_labels_and_errors_adapt_to_macos_and_windows() {
+        let mac_specs = default_shortcut_specs_for_platform(true);
+        assert_eq!(mac_specs[0].accelerator, "Control+Option+Space");
+        assert_eq!(mac_specs[1].accelerator, "Control+Option+Left");
+        assert_eq!(mac_specs[2].accelerator, "Control+Option+Right");
+
+        let win_specs = default_shortcut_specs_for_platform(false);
+        assert_eq!(win_specs[0].accelerator, "Ctrl+Alt+Space");
+        assert_eq!(win_specs[1].accelerator, "Ctrl+Alt+Left");
+        assert_eq!(win_specs[2].accelerator, "Ctrl+Alt+Right");
+
+        let mac_err = format_shortcut_registration_error("already registered", true);
+        assert!(mac_err.contains("already registered"));
+        assert!(mac_err.contains("辅助功能"));
+        assert_eq!(
+            format_shortcut_registration_error("hotkey in use", false),
+            "hotkey in use"
+        );
     }
 }

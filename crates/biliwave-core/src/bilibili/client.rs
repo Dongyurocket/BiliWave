@@ -19,11 +19,12 @@ use crate::util::{
 use crate::wbi::{derive_mixin_key, sign_wbi_params, WbiKeyCache};
 
 use super::{
-    api_url, is_pure_music_item, matches_search_query, normalize_bili_http_url,
-    normalize_bili_media_url, parse_chapters, parse_duration_str, pick_audio_stream, qn_label,
-    re_short_link, string_params, truthy_string, AudioStreamInfo, BiliVideoItem, ChapterTimeline,
-    FavFolder, FavItemsPage, ParsedVideoRef, QualityOption, RecommendResult, ResolveResult,
-    ResolvedItem, SearchResult, VideoStreamInfo,
+    api_url, extract_batch_video_inputs, extract_collection_ref_local, is_pure_music_item,
+    matches_search_query, normalize_bili_http_url, normalize_bili_media_url, parse_chapters,
+    parse_duration_str, pick_audio_stream, qn_label, re_short_link, string_params, truthy_string,
+    AudioStreamInfo, BiliVideoItem, ChapterTimeline, CollectionLinkKind, FavFolder, FavItemsPage,
+    ParsedCollectionRef, ParsedVideoRef, QualityOption, RecommendResult, ResolveResult,
+    ResolvedItem, ResolvedSeason, SearchResult, VideoStreamInfo,
 };
 
 /// B 站请求默认 User-Agent（与基线桌面 Chrome UA 一致）。
@@ -51,6 +52,8 @@ const BUVID_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 const SPI_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// 「为你推荐」单轮请求超时（缩短弱网阻塞窗口）。
 const FOR_YOU_ROUND_TIMEOUT: Duration = Duration::from_secs(10);
+/// 合集/收藏夹大规模翻页的防 `-412` 轻量退避间隔（仅非回环端点生效，不拖慢本地 Mock 测试）。
+const COLLECTION_PAGE_DELAY: Duration = Duration::from_millis(120);
 
 /// Web 空间投稿接口所需风控指纹默认值（对齐桌面浏览器 WebGL 基础参数）。
 const DM_IMG_LIST_DEFAULT: &str = "[]";
@@ -870,6 +873,22 @@ impl BiliClient {
         super::extract_bvid_and_page_local(&text)
     }
 
+    /// 识别 B 站合集 / 收藏夹 / 系列链接（支持先展开单条 `b23.tv` / `b22.top` 短链）。
+    pub async fn extract_collection_ref(&self, raw: &str) -> Option<ParsedCollectionRef> {
+        // 若包含多条视频输入，不按单个合集短链处理。
+        if extract_batch_video_inputs(raw).len() >= 2 {
+            return None;
+        }
+        let mut text = raw.trim().to_string();
+        if let Some(short_match) = re_short_link().find(&text) {
+            let short = short_match.as_str().to_string();
+            if let Some(expanded) = self.expand_short_link(&short).await {
+                text = expanded;
+            }
+        }
+        extract_collection_ref_local(&text)
+    }
+
     /// 解析视频基础信息与分 P 列表（对齐 `/api/resolve`）。
     pub async fn resolve_view(
         &self,
@@ -952,6 +971,8 @@ impl BiliClient {
                 cover: pic.clone(),
                 duration,
                 source_url: format!("https://www.bilibili.com/video/{resolved_bvid}"),
+                collection_id: None,
+                collection_title: None,
             });
         } else {
             for page in &pages {
@@ -982,15 +1003,23 @@ impl BiliClient {
                     source_url: format!(
                         "https://www.bilibili.com/video/{resolved_bvid}?p={page_number}"
                     ),
+                    collection_id: None,
+                    collection_title: None,
                 });
             }
         }
+        let season = data
+            .get("ugc_season")
+            .and_then(|val| parse_ugc_season(val, &owner_name, &pic));
         Ok(ResolveResult {
             title: main_title,
             artist: owner_name,
             cover: pic,
             is_multi_part: items.len() > 1,
             items,
+            collection_id: None,
+            collection_kind: None,
+            season,
         })
     }
 
@@ -2303,8 +2332,149 @@ impl BiliClient {
                     .get("media_count")
                     .map(|value| json_to_i64(Some(value)))
                     .unwrap_or(0),
+                kind: None,
+                upper_name: None,
+                upper_mid: None,
+                cover: None,
+                invalid: false,
             })
             .collect())
+    }
+
+    /// 读取登录用户订阅的「我追的合集 / 收藏夹」全量目录（自动翻页拉齐）。
+    pub async fn fetch_collected_fav_folders(
+        &self,
+        settings: &Settings,
+    ) -> Result<Vec<FavFolder>, CoreError> {
+        if settings.sessdata.is_empty() {
+            return Err(CoreError::unauthorized(
+                "请先扫码登录 B 站账号后再读取订阅合集",
+            ));
+        }
+        let uid = match favorite_uid(settings) {
+            Some(uid) => uid,
+            None => {
+                return Err(CoreError::unauthorized(
+                    "请先扫码登录 B 站账号后再读取订阅合集",
+                ))
+            }
+        };
+        let headers = self.request_headers(settings).await;
+        let mut all_folders: Vec<FavFolder> = Vec::new();
+        let mut seen: HashSet<(String, i64)> = HashSet::new();
+
+        for page in 1..=10 {
+            if page >= 2 && !api_base_is_loopback(&self.endpoints.api_base) {
+                tokio::time::sleep(COLLECTION_PAGE_DELAY).await;
+            }
+            let url = format!(
+                "{}?pn={}&ps=40&up_mid={}&platform=web",
+                api_url(&self.endpoints.api_base, "/x/v3/fav/folder/collected/list"),
+                page,
+                python_quote(&uid)
+            );
+            let payload = match self.get_json(&url, &headers, None).await {
+                Ok(p) => p,
+                Err(err) if page == 1 => return Err(err),
+                Err(_) => break,
+            };
+            if payload.get("code").map(|value| json_to_i64(Some(value))) != Some(0) {
+                if page == 1 {
+                    let message = payload
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or("获取我追的合集/收藏夹失败");
+                    return Err(CoreError::upstream(message.to_string()));
+                }
+                break;
+            }
+            let data = payload.get("data").cloned().unwrap_or(Value::Null);
+            let list = data
+                .get("list")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if list.is_empty() {
+                break;
+            }
+            let mut added_this_page = 0usize;
+            for entry in &list {
+                let id = json_to_i64(entry.get("id"));
+                if id <= 0 {
+                    continue;
+                }
+                let raw_type = json_to_i64(entry.get("type"));
+                let raw_attr = json_to_i64(entry.get("attr"));
+                let kind = if raw_type == 21 || (raw_type == 0 && raw_attr == 0) {
+                    "season".to_string()
+                } else {
+                    "collected_folder".to_string()
+                };
+                if !seen.insert((kind.clone(), id)) {
+                    continue;
+                }
+                added_this_page += 1;
+                let title = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let count = entry
+                    .get("media_count")
+                    .map(|value| json_to_i64(Some(value)))
+                    .unwrap_or(0);
+                let state_code = json_to_i64(entry.get("state"));
+                let invalid = state_code == 1 || title == "该合集已失效";
+                let upper_name = entry
+                    .get("upper")
+                    .and_then(|u| u.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let upper_mid = entry
+                    .get("upper")
+                    .and_then(|u| u.get("mid"))
+                    .map(|v| json_to_i64(Some(v)))
+                    .filter(|v| *v > 0)
+                    .or_else(|| {
+                        let m = json_to_i64(entry.get("mid"));
+                        (m > 0).then_some(m)
+                    });
+                let cover = entry
+                    .get("cover")
+                    .and_then(Value::as_str)
+                    .map(normalize_bili_media_url)
+                    .filter(|s| !s.is_empty());
+                all_folders.push(FavFolder {
+                    id,
+                    title: if title.is_empty() {
+                        format!("合集 {id}")
+                    } else {
+                        title
+                    },
+                    count,
+                    kind: Some(kind),
+                    upper_name,
+                    upper_mid,
+                    cover,
+                    invalid,
+                });
+            }
+            let has_more = data
+                .get("has_more")
+                .map(json_truthy)
+                .unwrap_or_else(|| {
+                    let total = json_to_i64(data.get("count"));
+                    total > 0 && (all_folders.len() as i64) < total && list.len() >= 40
+                });
+            if !has_more || added_this_page == 0 {
+                break;
+            }
+        }
+        Ok(all_folders)
     }
 
     /// 读取收藏夹内容分页。
@@ -2314,6 +2484,18 @@ impl BiliClient {
         page: i64,
         settings: &Settings,
     ) -> Result<FavItemsPage, CoreError> {
+        let (_, _, _, page_res) = self
+            .fetch_fav_items_with_meta(media_id, page, settings)
+            .await?;
+        Ok(page_res)
+    }
+
+    async fn fetch_fav_items_with_meta(
+        &self,
+        media_id: &str,
+        page: i64,
+        settings: &Settings,
+    ) -> Result<(Option<String>, Option<String>, Option<String>, FavItemsPage), CoreError> {
         if media_id.is_empty() {
             return Err(CoreError::InvalidArgument("缺少 media_id".to_string()));
         }
@@ -2335,55 +2517,594 @@ impl BiliClient {
             return Err(CoreError::upstream(message.to_string()));
         }
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
+        let info = data.get("info").cloned().unwrap_or(Value::Null);
+        let folder_title = info
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let folder_artist = info
+            .get("upper")
+            .and_then(|u| u.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let folder_cover = info
+            .get("cover")
+            .and_then(Value::as_str)
+            .map(normalize_bili_http_url)
+            .filter(|s| !s.is_empty());
         let medias = data
             .get("medias")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mut items = Vec::new();
-        for media in &medias {
-            let deleted = matches!(
-                media.get("attr"),
-                Some(Value::Number(number)) if number.as_f64() == Some(9.0)
-            );
-            if deleted {
-                continue;
+        let items = parse_fav_or_season_medias(&medias, folder_artist.as_deref());
+        Ok((
+            folder_title,
+            folder_artist,
+            folder_cover,
+            FavItemsPage {
+                items,
+                has_more: data.get("has_more").map(json_truthy).unwrap_or(false),
+            },
+        ))
+    }
+
+    /// 读取订阅的「视频合集（Season）」内容分页，支持 `/x/space/fav/season/list` 与空间合集回退。
+    pub async fn fetch_season_items(
+        &self,
+        season_id: &str,
+        upper_mid: Option<i64>,
+        page: i64,
+        settings: &Settings,
+    ) -> Result<FavItemsPage, CoreError> {
+        let (_, _, _, page_res) = self
+            .fetch_season_items_with_meta(season_id, upper_mid, page, settings)
+            .await?;
+        Ok(page_res)
+    }
+
+    async fn fetch_season_items_with_meta(
+        &self,
+        season_id: &str,
+        upper_mid: Option<i64>,
+        page: i64,
+        settings: &Settings,
+    ) -> Result<(Option<String>, Option<String>, Option<String>, FavItemsPage), CoreError> {
+        let clean_id = season_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("缺少 season_id".to_string()));
+        }
+        let page = page.max(1);
+        let headers = self
+            .request_headers(settings)
+            .await
+            .with_referer("https://space.bilibili.com/");
+
+        // 1. 优先请求 /x/space/fav/season/list（无需 mid，且携带 ugc.first_cid 与 upper 名称）。
+        let fav_season_url = format!(
+            "{}?season_id={}&pn={}&ps=20",
+            api_url(&self.endpoints.api_base, "/x/space/fav/season/list"),
+            python_quote(clean_id),
+            page
+        );
+        if let Ok(payload) = self.get_json(&fav_season_url, &headers, None).await {
+            if payload.get("code").map(|v| json_to_i64(Some(v))) == Some(0) {
+                let data = payload.get("data").cloned().unwrap_or(Value::Null);
+                let info = data.get("info").cloned().unwrap_or(Value::Null);
+                let title = info
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let artist = info
+                    .get("upper")
+                    .and_then(|u| u.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let cover = info
+                    .get("cover")
+                    .and_then(Value::as_str)
+                    .map(normalize_bili_media_url)
+                    .filter(|s| !s.is_empty());
+                let total_count = json_to_i64(info.get("media_count"));
+                let medias = data
+                    .get("medias")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                // 注意：部分合集在 pn=1 会一次性返回全部 medias（远超 ps=20），若请求 page>1 时切片或终止避免重复。
+                let (sliced_medias, has_more) = if medias.len() > 20 {
+                    let start = ((page - 1) as usize).saturating_mul(20);
+                    if start >= medias.len() {
+                        (Vec::new(), false)
+                    } else {
+                        let end = (start + 20).min(medias.len());
+                        (medias[start..end].to_vec(), end < medias.len())
+                    }
+                } else {
+                    let explicit_more = data.get("has_more").map(json_truthy);
+                    let inferred_more = explicit_more.unwrap_or_else(|| {
+                        total_count > 0 && medias.len() == 20 && (page * 20) < total_count
+                    });
+                    (medias, inferred_more)
+                };
+                let items = parse_fav_or_season_medias(&sliced_medias, artist.as_deref());
+                if !items.is_empty() || total_count == 0 || upper_mid.is_none() {
+                    return Ok((
+                        title,
+                        artist,
+                        cover,
+                        FavItemsPage {
+                            items,
+                            has_more,
+                        },
+                    ));
+                }
             }
-            let bvid = match media.get("bvid").and_then(Value::as_str) {
-                Some(value) if !value.is_empty() => value.to_string(),
-                _ => continue,
+        }
+
+        // 2. 回退到 /x/polymer/web-space/seasons_archives_list（当存在空间 mid 时）。
+        let mid_val = upper_mid.unwrap_or(0);
+        let params = string_params(&[
+            ("mid", mid_val.to_string()),
+            ("season_id", clean_id.to_string()),
+            ("sort_reverse", "false".to_string()),
+            ("page_num", page.to_string()),
+            ("page_size", "30".to_string()),
+        ]);
+        let direct_query = params
+            .iter()
+            .map(|(k, v)| format!("{k}={}", python_quote(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let polymer_url = format!(
+            "{}?{direct_query}",
+            api_url(
+                &self.endpoints.api_base,
+                "/x/polymer/web-space/seasons_archives_list"
+            )
+        );
+        let mut polymer_payload = self.get_json(&polymer_url, &headers, None).await.ok();
+        if polymer_payload
+            .as_ref()
+            .and_then(|p| p.get("code"))
+            .map(|v| json_to_i64(Some(v)))
+            != Some(0)
+        {
+            if let Ok(wbi_payload) = self
+                .get_wbi_json(
+                    "/x/polymer/web-space/seasons_archives_list",
+                    &params,
+                    &headers,
+                    settings,
+                )
+                .await
+            {
+                polymer_payload = Some(wbi_payload);
+            }
+        }
+        if let Some(payload) = polymer_payload {
+            if payload.get("code").map(|v| json_to_i64(Some(v))) == Some(0) {
+                let data = payload.get("data").cloned().unwrap_or(Value::Null);
+                let meta = data.get("meta").cloned().unwrap_or(Value::Null);
+                let title = meta
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let cover = meta
+                    .get("cover")
+                    .and_then(Value::as_str)
+                    .map(normalize_bili_media_url)
+                    .filter(|s| !s.is_empty());
+                let total = json_to_i64(
+                    data.get("page")
+                        .and_then(|p| p.get("total"))
+                        .or_else(|| meta.get("total")),
+                );
+                let artist = if mid_val > 0 {
+                    Some(self.fetch_up_card_name(mid_val, settings).await)
+                } else {
+                    None
+                };
+                let archives = data
+                    .get("archives")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut items = Vec::with_capacity(archives.len());
+                for arc in &archives {
+                    let bvid = match arc.get("bvid").and_then(Value::as_str) {
+                        Some(v) if !v.is_empty() => v.to_string(),
+                        _ => continue,
+                    };
+                    let pic = normalize_bili_media_url(
+                        arc.get("pic").and_then(Value::as_str).unwrap_or(""),
+                    );
+                    let item_title = arc
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let duration = json_to_i64(arc.get("duration"));
+                    items.push(BiliVideoItem {
+                        source: "bilibili".to_string(),
+                        bvid: bvid.clone(),
+                        cid: json_to_i64(arc.get("cid")).max(0),
+                        page: 1,
+                        title: item_title,
+                        artist: artist
+                            .clone()
+                            .unwrap_or_else(|| "B站UP主".to_string()),
+                        cover: pic,
+                        duration,
+                        views: arc
+                            .get("stat")
+                            .and_then(|st| st.get("view"))
+                            .map(|v| json_to_i64(Some(v))),
+                        mid: (mid_val > 0).then_some(mid_val),
+                        is_priority: None,
+                        source_url: format!("https://www.bilibili.com/video/{bvid}"),
+                    });
+                }
+                let has_more = total > 0 && (page * 30) < total && !archives.is_empty();
+                return Ok((title, artist, cover, FavItemsPage { items, has_more }));
+            }
+        }
+
+        // 3. 兜底：若用户订阅的是旧版收藏夹但未带 type=11，回退尝试 resource/list。
+        self.fetch_fav_items_with_meta(clean_id, page, settings).await
+    }
+
+    /// 自动翻页拉取单个收藏夹或订阅合集的全部有效条目（供整套合集导入与多合集批量添加使用）。
+    pub async fn fetch_all_collection_items(
+        &self,
+        id: &str,
+        kind: &str,
+        upper_mid: Option<i64>,
+        settings: &Settings,
+    ) -> Result<Vec<BiliVideoItem>, CoreError> {
+        let (_, _, _, items) = self
+            .fetch_all_collection_items_with_meta(id, kind, upper_mid, settings)
+            .await?;
+        Ok(items)
+    }
+
+    async fn fetch_all_collection_items_with_meta(
+        &self,
+        id: &str,
+        kind: &str,
+        upper_mid: Option<i64>,
+        settings: &Settings,
+    ) -> Result<
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Vec<BiliVideoItem>,
+        ),
+        CoreError,
+    > {
+        let is_season = kind.eq_ignore_ascii_case("season");
+        let mut all_items: Vec<BiliVideoItem> = Vec::new();
+        let mut seen_bv: HashSet<String> = HashSet::new();
+        let mut meta_title: Option<String> = None;
+        let mut meta_artist: Option<String> = None;
+        let mut meta_cover: Option<String> = None;
+
+        for page in 1..=50 {
+            if page >= 2 && !api_base_is_loopback(&self.endpoints.api_base) {
+                tokio::time::sleep(COLLECTION_PAGE_DELAY).await;
+            }
+            let (title, artist, cover, page_res) = if is_season {
+                self.fetch_season_items_with_meta(id, upper_mid, page, settings)
+                    .await?
+            } else {
+                self.fetch_fav_items_with_meta(id, page, settings).await?
             };
-            let pic = normalize_bili_http_url(
-                media.get("cover").and_then(Value::as_str).unwrap_or(""),
+            if meta_title.is_none() {
+                meta_title = title;
+            }
+            if meta_artist.is_none() {
+                meta_artist = artist;
+            }
+            if meta_cover.is_none() {
+                meta_cover = cover;
+            }
+            let mut added_count = 0usize;
+            for item in page_res.items {
+                if seen_bv.insert(item.bvid.clone()) {
+                    all_items.push(item);
+                    added_count += 1;
+                }
+            }
+            if !page_res.has_more || added_count == 0 {
+                break;
+            }
+        }
+        Ok((meta_title, meta_artist, meta_cover, all_items))
+    }
+
+    /// 解析粘贴的 B 站「合集 / 收藏夹 / 系列」链接为整套 [`ResolveResult`]（自动填充 `collectionId` 与 `collectionTitle`）。
+    pub async fn resolve_collection_ref(
+        &self,
+        col: &ParsedCollectionRef,
+        settings: &Settings,
+    ) -> Result<ResolveResult, CoreError> {
+        let id_str = col.id.to_string();
+        match col.kind {
+            CollectionLinkKind::Season => {
+                let (title, artist, cover, items) = self
+                    .fetch_all_collection_items_with_meta(&id_str, "season", col.mid, settings)
+                    .await?;
+                build_collection_resolve_result(
+                    &format!("bili_season_{}", col.id),
+                    "season",
+                    title.unwrap_or_else(|| format!("B站合集 {}", col.id)),
+                    artist,
+                    cover,
+                    items,
+                )
+            }
+            CollectionLinkKind::FavFolder => {
+                let (title, artist, cover, items) = self
+                    .fetch_all_collection_items_with_meta(&id_str, "fav", col.mid, settings)
+                    .await?;
+                build_collection_resolve_result(
+                    &format!("bili_fav_{}", col.id),
+                    "fav",
+                    title.unwrap_or_else(|| format!("B站收藏夹 {}", col.id)),
+                    artist,
+                    cover,
+                    items,
+                )
+            }
+            CollectionLinkKind::CollectedAuto => {
+                // 未带 ctype 的订阅链接：优先尝试 season/list，失败再回退 fav/resource/list。
+                match self
+                    .fetch_all_collection_items_with_meta(&id_str, "season", col.mid, settings)
+                    .await
+                {
+                    Ok((title, artist, cover, items)) if !items.is_empty() => {
+                        build_collection_resolve_result(
+                            &format!("bili_season_{}", col.id),
+                            "season",
+                            title.unwrap_or_else(|| format!("B站合集 {}", col.id)),
+                            artist,
+                            cover,
+                            items,
+                        )
+                    }
+                    _ => {
+                        let (title, artist, cover, items) = self
+                            .fetch_all_collection_items_with_meta(
+                                &id_str, "fav", col.mid, settings,
+                            )
+                            .await?;
+                        build_collection_resolve_result(
+                            &format!("bili_fav_{}", col.id),
+                            "fav",
+                            title.unwrap_or_else(|| format!("B站收藏夹 {}", col.id)),
+                            artist,
+                            cover,
+                            items,
+                        )
+                    }
+                }
+            }
+            CollectionLinkKind::Series => self.resolve_series_items(col.id, col.mid, settings).await,
+        }
+    }
+
+    async fn resolve_series_items(
+        &self,
+        series_id: i64,
+        mid: Option<i64>,
+        settings: &Settings,
+    ) -> Result<ResolveResult, CoreError> {
+        let headers = self
+            .request_headers(settings)
+            .await
+            .with_referer("https://space.bilibili.com/");
+        let meta_url = format!(
+            "{}?series_id={series_id}",
+            api_url(&self.endpoints.api_base, "/x/series/series")
+        );
+        let mut series_title: Option<String> = None;
+        let mut series_mid = mid.unwrap_or(0);
+        if let Ok(meta_payload) = self.get_json(&meta_url, &headers, None).await {
+            if meta_payload.get("code").map(|v| json_to_i64(Some(v))) == Some(0) {
+                let meta = json_get(&meta_payload, &["data", "meta"])
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                series_title = meta
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if series_mid <= 0 {
+                    series_mid = json_to_i64(meta.get("mid"));
+                }
+            }
+        }
+        let artist = if series_mid > 0 {
+            Some(self.fetch_up_card_name(series_mid, settings).await)
+        } else {
+            None
+        };
+        let mut all_items: Vec<BiliVideoItem> = Vec::new();
+        let mut seen_bv: HashSet<String> = HashSet::new();
+        for page in 1..=30 {
+            let url = format!(
+                "{}?mid={}&series_id={series_id}&only_normal=true&sort=desc&pn={page}&ps=30",
+                api_url(&self.endpoints.api_base, "/x/series/archives"),
+                series_mid
             );
-            let title = media
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let artist = truthy_string(
-                media.get("upper").and_then(|upper| upper.get("name")),
-                "B站UP主",
-            );
-            let duration = json_to_i64(media.get("duration"));
-            items.push(BiliVideoItem {
-                source: "bilibili".to_string(),
-                bvid: bvid.clone(),
-                cid: 0,
-                page: 1,
-                title,
-                artist,
-                cover: pic,
-                duration,
-                views: None,
-                mid: None,
-                is_priority: None,
-                source_url: format!("https://www.bilibili.com/video/{bvid}"),
+            let payload = self.get_json(&url, &headers, None).await?;
+            check_bili_api_code(&payload, "获取视频系列列表失败")?;
+            let data = payload.get("data").cloned().unwrap_or(Value::Null);
+            let archives = data
+                .get("archives")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if archives.is_empty() {
+                break;
+            }
+            let mut added = 0usize;
+            for arc in &archives {
+                let bvid = match arc.get("bvid").and_then(Value::as_str) {
+                    Some(v) if !v.is_empty() => v.to_string(),
+                    _ => continue,
+                };
+                if !seen_bv.insert(bvid.clone()) {
+                    continue;
+                }
+                added += 1;
+                all_items.push(BiliVideoItem {
+                    source: "bilibili".to_string(),
+                    bvid: bvid.clone(),
+                    cid: json_to_i64(arc.get("cid")).max(0),
+                    page: 1,
+                    title: arc
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    artist: artist.clone().unwrap_or_else(|| "B站UP主".to_string()),
+                    cover: normalize_bili_media_url(
+                        arc.get("pic").and_then(Value::as_str).unwrap_or(""),
+                    ),
+                    duration: json_to_i64(arc.get("duration")),
+                    views: None,
+                    mid: (series_mid > 0).then_some(series_mid),
+                    is_priority: None,
+                    source_url: format!("https://www.bilibili.com/video/{bvid}"),
+                });
+            }
+            let total = json_to_i64(data.get("page").and_then(|p| p.get("total")));
+            if added == 0 || archives.len() < 30 || (total > 0 && (all_items.len() as i64) >= total)
+            {
+                break;
+            }
+        }
+        build_collection_resolve_result(
+            &format!("bili_series_{series_id}"),
+            "series",
+            series_title.unwrap_or_else(|| format!("B站系列 {series_id}")),
+            artist,
+            None,
+            all_items,
+        )
+    }
+
+    /// 并发批量解析多条粘贴的视频链接 / BV 号 / 短链 / 合集链接（保序、受限并发 = 4）。
+    pub async fn resolve_batch_inputs(
+        &self,
+        inputs: &[String],
+        settings: &Settings,
+    ) -> Result<ResolveResult, CoreError> {
+        if inputs.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "未识别到有效的 B 站链接或 BV 号".to_string(),
+            ));
+        }
+        let semaphore = Arc::new(Semaphore::new(4));
+        let mut join_set: JoinSet<(usize, Result<Vec<ResolvedItem>, CoreError>)> = JoinSet::new();
+
+        for (index, token) in inputs.iter().cloned().enumerate() {
+            let sem = Arc::clone(&semaphore);
+            let client = self.clone();
+            let eff = settings.clone();
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let outcome = async {
+                    if let Some(col_ref) = client.extract_collection_ref(&token).await {
+                        let col = client.resolve_collection_ref(&col_ref, &eff).await?;
+                        return Ok(col.items);
+                    }
+                    let parsed = client.extract_bvid_and_page(&token).await;
+                    if parsed.bvid.is_some() || parsed.aid.is_some() {
+                        let res = client
+                            .resolve_view(parsed.bvid.as_deref(), parsed.aid, &eff)
+                            .await?;
+                        if let Some(req_page) = parsed.page {
+                            let filtered: Vec<ResolvedItem> = res
+                                .items
+                                .iter()
+                                .filter(|item| item.page == req_page)
+                                .cloned()
+                                .collect();
+                            if !filtered.is_empty() {
+                                return Ok(filtered);
+                            }
+                        }
+                        return Ok(res.items);
+                    }
+                    Err(CoreError::InvalidArgument(format!("无法识别链接：{token}")))
+                }
+                .await;
+                (index, outcome)
             });
         }
-        Ok(FavItemsPage {
-            items,
-            has_more: data.get("has_more").map(json_truthy).unwrap_or(false),
+
+        let mut ordered: Vec<(usize, Vec<ResolvedItem>)> = Vec::new();
+        let mut first_error: Option<CoreError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, res)) = joined {
+                match res {
+                    Ok(batch_items) => ordered.push((idx, batch_items)),
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+
+        let mut merged_items: Vec<ResolvedItem> = Vec::new();
+        let mut seen_key: HashSet<(String, i64, i64)> = HashSet::new();
+        for (_, list) in ordered {
+            for item in list {
+                if seen_key.insert((item.bvid.clone(), item.cid, item.page)) {
+                    merged_items.push(item);
+                }
+            }
+        }
+
+        if merged_items.is_empty() {
+            return Err(first_error.unwrap_or_else(|| {
+                CoreError::InvalidArgument("批量链接中未解析到任何有效 B 站视频".to_string())
+            }));
+        }
+
+        let first_cover = merged_items
+            .iter()
+            .find(|i| !i.cover.is_empty())
+            .map(|i| i.cover.clone())
+            .unwrap_or_default();
+        let title = format!("批量导入（共 {} 首曲目）", merged_items.len());
+        let artist = format!("识别 {} 条链接", inputs.len());
+        Ok(ResolveResult {
+            title,
+            artist,
+            cover: first_cover,
+            is_multi_part: merged_items.len() > 1,
+            items: merged_items,
+            collection_id: None,
+            collection_kind: Some("batch".to_string()),
+            season: None,
         })
     }
 
@@ -2452,6 +3173,231 @@ impl BiliClient {
             chapters,
         })
     }
+}
+
+fn parse_fav_or_season_medias(
+    medias: &[Value],
+    fallback_artist: Option<&str>,
+) -> Vec<BiliVideoItem> {
+    let mut items = Vec::new();
+    for media in medias {
+        let deleted = matches!(
+            media.get("attr"),
+            Some(Value::Number(number)) if number.as_f64() == Some(9.0)
+        );
+        if deleted {
+            continue;
+        }
+        let bvid = match media.get("bvid").and_then(Value::as_str) {
+            Some(value) if !value.is_empty() => value.to_string(),
+            _ => continue,
+        };
+        let pic = normalize_bili_http_url(
+            media
+                .get("cover")
+                .or_else(|| media.get("pic"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let title = media
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if title == "已失效视频" {
+            continue;
+        }
+        let artist = truthy_string(
+            media.get("upper").and_then(|upper| upper.get("name")),
+            fallback_artist.unwrap_or("B站UP主"),
+        );
+        let duration = json_to_i64(media.get("duration"));
+        let first_cid = media
+            .get("ugc")
+            .and_then(|ugc| ugc.get("first_cid"))
+            .or_else(|| media.get("cid"))
+            .map(|v| json_to_i64(Some(v)))
+            .unwrap_or(0)
+            .max(0);
+        items.push(BiliVideoItem {
+            source: "bilibili".to_string(),
+            bvid: bvid.clone(),
+            cid: first_cid,
+            page: 1,
+            title,
+            artist,
+            cover: pic,
+            duration,
+            views: None,
+            mid: None,
+            is_priority: None,
+            source_url: format!("https://www.bilibili.com/video/{bvid}"),
+        });
+    }
+    items
+}
+
+fn build_collection_resolve_result(
+    collection_id: &str,
+    collection_kind: &str,
+    title: String,
+    artist: Option<String>,
+    cover: Option<String>,
+    video_items: Vec<BiliVideoItem>,
+) -> Result<ResolveResult, CoreError> {
+    if video_items.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "该合集或收藏夹为空，或其中的视频均已失效".to_string(),
+        ));
+    }
+    let final_artist = artist
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            video_items
+                .first()
+                .map(|i| i.artist.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "B站UP主".to_string());
+    let final_cover = cover
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            video_items
+                .iter()
+                .find(|i| !i.cover.is_empty())
+                .map(|i| i.cover.clone())
+        })
+        .unwrap_or_default();
+
+    let items: Vec<ResolvedItem> = video_items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| ResolvedItem {
+            source: "bilibili".to_string(),
+            bvid: item.bvid,
+            cid: item.cid,
+            page: (idx as i64) + 1,
+            title: item.title,
+            artist: item.artist,
+            album: Some(title.clone()),
+            cover: if item.cover.is_empty() {
+                final_cover.clone()
+            } else {
+                item.cover
+            },
+            duration: item.duration,
+            source_url: item.source_url,
+            collection_id: Some(collection_id.to_string()),
+            collection_title: Some(title.clone()),
+        })
+        .collect();
+
+    Ok(ResolveResult {
+        title,
+        artist: final_artist,
+        cover: final_cover,
+        is_multi_part: items.len() > 1,
+        items,
+        collection_id: Some(collection_id.to_string()),
+        collection_kind: Some(collection_kind.to_string()),
+        season: None,
+    })
+}
+
+fn parse_ugc_season(
+    season_val: &Value,
+    fallback_artist: &str,
+    fallback_cover: &str,
+) -> Option<ResolvedSeason> {
+    if !season_val.is_object() {
+        return None;
+    }
+    let season_id = json_to_i64(season_val.get("id"));
+    if season_id <= 0 {
+        return None;
+    }
+    let season_title = season_val
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let season_cover = season_val
+        .get("cover")
+        .and_then(Value::as_str)
+        .map(normalize_bili_http_url)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_cover.to_string());
+    let collection_id = format!("bili_season_{season_id}");
+    let sections = season_val.get("sections").and_then(Value::as_array)?;
+
+    let mut items: Vec<ResolvedItem> = Vec::new();
+    let mut seen_bv: HashSet<String> = HashSet::new();
+    for section in sections {
+        let Some(episodes) = section.get("episodes").and_then(Value::as_array) else {
+            continue;
+        };
+        for ep in episodes {
+            let bvid = match ep.get("bvid").and_then(Value::as_str) {
+                Some(v) if !v.is_empty() => v.to_string(),
+                _ => continue,
+            };
+            if !seen_bv.insert(bvid.clone()) {
+                continue;
+            }
+            let cid = json_to_i64(ep.get("cid")).max(0);
+            let arc = ep.get("arc").cloned().unwrap_or(Value::Null);
+            let ep_title = ep
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    arc.get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(&bvid)
+                .to_string();
+            let ep_cover = arc
+                .get("pic")
+                .and_then(Value::as_str)
+                .map(normalize_bili_http_url)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| season_cover.clone());
+            let duration = json_to_i64(
+                arc.get("duration")
+                    .or_else(|| ep.get("page").and_then(|p| p.get("duration"))),
+            );
+            let idx = (items.len() as i64) + 1;
+            items.push(ResolvedItem {
+                source: "bilibili".to_string(),
+                bvid: bvid.clone(),
+                cid,
+                page: idx,
+                title: ep_title,
+                artist: fallback_artist.to_string(),
+                album: Some(season_title.clone()),
+                cover: ep_cover,
+                duration,
+                source_url: format!("https://www.bilibili.com/video/{bvid}"),
+                collection_id: Some(collection_id.clone()),
+                collection_title: Some(season_title.clone()),
+            });
+        }
+    }
+    if items.len() <= 1 {
+        return None;
+    }
+    Some(ResolvedSeason {
+        season_id,
+        collection_id,
+        title: season_title,
+        artist: fallback_artist.to_string(),
+        cover: season_cover,
+        items,
+    })
 }
 
 fn no_redirect_http_client() -> Option<&'static reqwest::Client> {
@@ -2692,6 +3638,22 @@ fn favorite_uid(settings: &Settings) -> Option<String> {
     } else {
         None
     }
+}
+
+/// `api_base` 是否为本机回环端点（本地 Mock 测试不做翻页退避）。
+fn api_base_is_loopback(api_base: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(api_base) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 fn strip_html_tags(input: &str) -> String {
@@ -4336,5 +5298,23 @@ mod tests {
         assert_eq!(transient["loggedIn"], Value::Bool(true));
         assert_eq!(transient["user"]["uname"], json!("测试用户"));
         assert!(settings.user.is_some());
+    }
+
+    #[test]
+    fn collection_page_delay_only_applies_to_non_loopback_api_base() {
+        assert!(api_base_is_loopback("http://127.0.0.1:8080"));
+        assert!(api_base_is_loopback("http://localhost:3000"));
+        assert!(api_base_is_loopback("http://[::1]:8080"));
+        assert!(!api_base_is_loopback("https://api.bilibili.com"));
+        assert!(!api_base_is_loopback("http://10.0.0.1:8080"));
+    }
+
+    #[test]
+    fn short_link_regex_accepts_b23_and_b22_collection_redirect_targets() {
+        assert!(super::re_short_link().is_match("https://b23.tv/abcDEF123"));
+        assert!(super::re_short_link().is_match("https://b22.top/xyz987"));
+        let expanded = "https://space.bilibili.com/123456/favlist?fid=889900&ftype=collect&ctype=21";
+        let parsed = crate::bilibili::extract_collection_ref_local(expanded).expect("短链展开后的合集链接");
+        assert_eq!(parsed.id, 889900);
     }
 }

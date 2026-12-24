@@ -681,6 +681,44 @@ test("合集删到仅剩 1 条时自然退化为单曲（无需索引表）", ()
   assert.equal(units[0].track.id, parts[1].id);
 });
 
+test("跨 BV 合集曲目副标题不显示伪 P{n}，真同 BV 多 P 正常显示 P{n}", () => {
+  const source = fs.readFileSync(APP_JS, "utf8");
+  const extractFn = (name) => {
+    const match = source.match(new RegExp(`^  function ${name}\\([^]*?^  }`, "m"));
+    assert.ok(match, `缺少函数 ${name}`);
+    return match[0];
+  };
+  const sandbox = { multiPartBvids: new Set() };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    ["isCrossBvCollectionTrack", "formatTrackLibrarySubtitle", "formatQueueTrackSubtitle", "playbackSubtitle"]
+      .map(extractFn)
+      .join("\n"),
+    sandbox,
+  );
+
+  const crossBvTrack = track({
+    bvid: "BV1cross005",
+    page: 5,
+    artist: "合集UP",
+    collectionId: "bili_season_42",
+    collectionTitle: "跨 BV 精选集",
+  });
+  assert.equal(sandbox.formatTrackLibrarySubtitle(crossBvTrack, ""), "合集UP · BV1cross005");
+  assert.equal(sandbox.formatTrackLibrarySubtitle(crossBvTrack, "跨 BV 精选集"), "合集UP · BV1cross005 · 合集：跨 BV 精选集");
+  assert.equal(sandbox.formatQueueTrackSubtitle(crossBvTrack), "合集UP");
+  assert.equal(sandbox.playbackSubtitle({ ...crossBvTrack, isPreview: true }), "合集UP");
+
+  const trueMultiPart = track({
+    bvid: "BV1multi009",
+    page: 5,
+    artist: "多PUP",
+  });
+  assert.equal(sandbox.formatTrackLibrarySubtitle(trueMultiPart, ""), "多PUP · BV1multi009 P5");
+  assert.equal(sandbox.formatQueueTrackSubtitle(trueMultiPart), "P5 · 多PUP");
+  assert.equal(sandbox.playbackSubtitle({ ...trueMultiPart, isPreview: true }), "P5 · 多PUP");
+});
+
 // ===================== Runner =====================
 
 let passed = 0;

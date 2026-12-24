@@ -6,6 +6,37 @@
 
 ---
 
+## [3.1.0] - 2026-12-24
+
+基于 [合作者成果合并吸收与 macOS 正式版发布计划](doc/plan/2026-12-24-collaborator-merge-and-macos-release-plan.md)（`D-01`–`D-05` 全选 A）完成 Batch M1–M6 全量合入与三端正式版发布：
+
+### Added
+- **B 站订阅合集 / 收藏夹整套导入与多源批量解析（`Batch M1` / `Batch M2`）**：
+  - `biliwave-core` 与 `biliwave-server` 新增「我追的合集 / 收藏夹」目录拉取（`GET /api/fav/folders?include_collected=1`）、合集/系列/收藏夹/短链（`b22.top`、`av`）链接解析、单视频所属 `ugc_season` 探测、多行批量并发解析（`POST /api/resolve` 四级分流）、收藏夹 `ugc.first_cid` 直取与 `/api/tracks/import` `Semaphore(4)` 并发补齐 `cid`，严格保持 38 条路由冻结与无参响应 100% 向后兼容。
+  - 桌面端「B 站收藏夹」视图新增 `全部 / 我追的合集·收藏夹 / 我创建的收藏夹` 分类条、`(id, kind)` 联合定位徽标与失效态提示、一键「导入整套」与「批量添加合集」弹窗（支持分类 Tab、实时搜索、收拢独立合集 / 可选创建同名歌单与逐合集进度条）；导入弹窗升级多行 `<textarea>`（`Cmd/Ctrl + Enter` 解析）与 `#rpSeasonSwitchBar` 所属合集一键切换。
+- **macOS 桌面端正式适配与应用内更新全链路（`Batch M3` / `Batch M4`）**：
+  - 引入品牌图标 `desktop/src-tauri/icons/icon.icns` 与平台隔离打包配置 `desktop/src-tauri/tauri.macos.conf.json`（`targets: ["app", "dmg"]`、`minimumSystemVersion: "12.0"`、`LICENSE`/`NOTICE` 随包打入，不破坏 Windows 默认 `nsis` 配置）。
+  - 桌面壳新增 macOS 原生中文菜单栏（应用/编辑剪贴板/窗口菜单、`Cmd+Q` 优雅刷盘退出、`Cmd+0` 唤出主窗）、Dock 点击重开（`RunEvent::Reopen`）、`BiliWave.app` 同级 `portable.flag` 便携目录识别、`~/Library/Caches/BiliWave/cache` 缓存路径，以及 macOS 菜单栏托盘与全局快捷键提示适配。
+  - `crates/biliwave-core::update` 扩展 `MacosArm64`（`BiliWave_<ver>_macos-aarch64.dmg`）与 `MacosX64`（`BiliWave_<ver>_macos-x64.dmg`）更新目标；桌面壳支持 `.dmg` 文件名与受管路径校验，经二次 SHA-256 复检后安装模式执行 `open` 自动挂载 `.dmg`（便携模式 `open -R` 在 Finder 定位）；前端补齐 macOS 平台自适应文案（`yt-dlp` 路径引导、`⌘` / `Option` 快捷键与 `.dmg` 更新提示）。
+- **macOS 自动化构建、校验与 CI / Release 流水线（`Batch M5`）**：
+  - 新增 `scripts/build_macos.sh`（支持 `--target aarch64-apple-darwin | x86_64-apple-darwin`、`--output-dir`、`--skip-build`，校验版本一致性、`LICENSE`/`NOTICE`/`Info.plist` 与 Mach-O 架构，实现 D-03 双档位 Developer ID 签名公证 / ad-hoc 签名并产出规范 `.dmg` 与 `build-manifest-macos-<arch>.json`）。
+  - 扩展 `scripts/release_checksums.ps1` 支持 `.dmg`（统一覆盖 Windows + macOS + Android），扩展 `scripts/check_versions.ps1` 校验 `icon.icns` 非空与 `tauri.macos.conf.json` JSON/版本合法性。
+  - `.github/workflows/ci.yml` 新增 `macos-desktop-check`（`macos-latest` 校验 `build_macos.sh` 语法、`cargo check --workspace` 与桌面壳单测）；`.github/workflows/release.yml` 新增 `build-macos` 双架构矩阵并汇入统一 `SHA256SUMS.txt` 与 GitHub Release 资产。
+
+### Changed
+- **跨平台凭据存储架构升级（`D-01`）**：新增 `desktop/src-tauri/src/credentials.rs` 与平台中立错误枚举 `PlatformCredentialError`；Windows 保持 Win32 DPAPI 零改动；非 Windows 彻底替换手写 HMAC-CTR，改用标准 `chacha20poly1305` AEAD（`getrandom` 12 字节随机 nonce + `DEFAULT_ENTROPY` AAD、`0600` 原子落盘与损坏备份）；macOS 在正式 Developer ID 签名构建时优先接入原生 Keychain（`security-framework`），ad-hoc / 未签名或测试环境优雅回退 `0600` 独立主密钥文件，单测严格隔离临时目录。
+- **导入交互与合集归组优化（`D-04` / `D-05`）**：顶部快捷粘贴单视频若归属 `ugc_season`，保持一键静默入库不强弹窗打断并通过 Toast 提示可于导入窗整套导入；`library::import_tracks` 命中既有普通单曲且本次携带明确 `collectionId` 时自动补挂 `collectionId`/`collectionTitle`（保留原播放次数、收藏状态、裁剪点与自定义标题）。
+- **文档与 ADR 同步（`Batch M6`）**：更新 `ADR-003`、`ADR-004`、`README.md`、`AGENTS.md` 与 `doc/README.md`，补齐 macOS 凭据接缝、数据目录、Gatekeeper 放行指引与构建命令。
+
+### Fixed
+- **修复合作者原型 6 项逻辑、竞态与边界隐患（`Batch M1` / `Batch M2`）**：
+  - 收紧 `extract_batch_video_inputs` 仅提取 B 站 / YouTube 合法主机域名，防止分享文案混入杂链误走批量分支；批量输入仅 1 条有效链接时回退单视频路径保留 `requestedPage` 与 `season`。
+  - 隔离跨 BV 合集序号与同 BV 多 P 分 P 号语义，在 `ensure_cid_page` 对缺失 `cid` 的跨 BV 合集条目固定使用 `page = 1`，根除播放错播原视频第 N 分 P 的隐患。
+  - 订阅合集与合集全量翻页对非回环端点增加 `120ms` 轻量退避防 B 站 `-412` 风控（不拖慢离线单测）。
+  - 前端为整套导入、批量添加合集与目录刷新补齐 `authRevision` 竞态校验（登出/切号立即中止并防脏写），批量任务运行中拦截遮罩/Esc/关闭按钮防误关，并修正跨 BV 合集条目副标题不再显示误导性 `P{n}`。
+
+---
+
 ## [3.0.0] - 2026-12-23
 
 基于 [BiliWave Android 3.0 全面体验重塑总架构与实施计划](doc/plan/2026-12-23-android-v3-ux-aesthetics-fluidity-master-plan.md)（Batch V1–V6 全量落地 + 模拟器一/二/三级界面与前后对照全链路审阅验收）完成 Android 端视觉美学、人机交互、播放舞台、状态机逻辑与流畅度的代际跃迁，并同步纳入 Windows 桌面端底部播放 Dock 精调：

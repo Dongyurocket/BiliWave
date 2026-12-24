@@ -226,7 +226,12 @@
           </div>
           <div class="header-controls" id="favControls" style="display:none;">
             <button class="pill-action primary" id="favPlayBtn" disabled>播放全部</button>
-            <button class="pill-action glass" id="favSelectBtn" aria-pressed="false">批量导入</button>
+            <button class="pill-action glass" id="favImportWholeBtn" type="button" title="自动拉取当前合集/收藏夹全部分页并整套加入曲库" disabled>导入整套</button>
+            <button class="pill-action glass fav-batch-folders-trigger" id="favBatchFoldersBtn" type="button" title="勾选多个「我追的合集 / 收藏夹」一次性批量导入">
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 2.5 15.5 6 9 9.5 2.5 6 9 2.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M2.5 9.3 9 12.8l6.5-3.5M2.5 12.5 9 16l6.5-3.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>批量添加合集</span>
+            </button>
+            <button class="pill-action glass" id="favSelectBtn" aria-pressed="false">多选单曲</button>
             <button class="pill-action glass" id="favRefreshBtn">刷新</button>
           </div>
           <div class="header-controls" id="searchSortControls" style="display:none;">
@@ -251,6 +256,14 @@
           </div>
         </div>
 
+        <div class="fav-category-bar" id="favCategoryBar" style="display:none;">
+          <div class="seg-control seg-sm" role="tablist" aria-label="收藏夹与订阅合集分组">
+            <button class="seg-btn active" type="button" data-favcat="all">全部 <em id="favCatCountAll">0</em></button>
+            <button class="seg-btn" type="button" data-favcat="collected">我追的合集/收藏夹 <em id="favCatCountCollected">0</em></button>
+            <button class="seg-btn" type="button" data-favcat="created">我创建的收藏夹 <em id="favCatCountCreated">0</em></button>
+          </div>
+          <span class="fav-category-tip">支持勾选多个合集一键整套批量添加至曲库</span>
+        </div>
         <div class="up-strip" id="favStrip" style="display:none;"></div>
         <div id="favBatchBar" style="display:none;">
           <button class="tiny-pill-btn" id="favSelectNewBtn">全选未入库</button>
@@ -610,22 +623,30 @@
     </aside>
   </div>
 
-  <!-- Modal: Import Bilibili Link -->
+  <!-- Modal: Import Bilibili Link / Collection / Multi-Link Batch -->
   <div class="modal-backdrop" id="importModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h3 id="importModalTitle">导入 B 站音乐</h3>
+        <h3 id="importModalTitle">导入 B 站音乐 / 合集 / 批量链接</h3>
         <button class="tiny-icon-btn" id="closeImportModalBtn" title="关闭" aria-label="关闭导入窗口">
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body">
-        <div class="modal-input-row">
-          <input type="text" id="modalUrlInput" placeholder="粘贴 BV 号、bilibili.com 链接、b23.tv 短链或分享文案…" aria-label="粘贴 B 站视频链接或 BV 号" />
+        <div class="modal-input-row modal-input-row-multi">
+          <textarea id="modalUrlInput" class="modal-batch-textarea" rows="2" placeholder="粘贴 B 站合集/收藏夹链接、BV 号、b23.tv 短链，或一次粘贴多行视频链接批量解析…" aria-label="粘贴 B 站视频链接、合集链接或多行 BV 号"></textarea>
           <button class="pill-action primary" id="modalResolveBtn">解析</button>
+        </div>
+        <div class="import-shortcut-bar">
+          <span class="import-shortcut-hint" id="importShortcutHint">支持：单曲 / 多P / 合集(collectiondetail·lists·favlist) / 多行 BV 批量（多行 Ctrl+Enter 解析）</span>
+          <button class="link-btn" id="openBatchSubscribedFromImportBtn" type="button">从「我追的合集/收藏夹」批量勾选 →</button>
         </div>
         <div class="resolve-status" id="resolveStatus" style="display:none;"></div>
         <div class="resolve-preview" id="resolvePreview" style="display:none;">
+          <div class="rp-season-switch-bar" id="rpSeasonSwitchBar" style="display:none;">
+            <span class="rp-season-switch-text" id="rpSeasonSwitchText"></span>
+            <button class="tiny-pill-btn primary-tint" id="rpSeasonSwitchBtn" type="button">切换为整套合集</button>
+          </div>
           <div class="rp-header">
             <div class="rp-cover-wrap cover-box">
               <img id="rpCover" alt="" />
@@ -652,6 +673,59 @@
             <select id="rpTargetPlaylist" class="glass-select" aria-label="选择目标歌单"><option value="">仅加入全部音乐</option></select>
             <button class="pill-action primary" id="rpConfirmImportBtn">确认导入</button>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Batch Add Subscribed Collections / Favorite Folders -->
+  <div class="modal-backdrop" id="batchSubscribedModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="batchSubscribedModalTitle">
+    <div class="modal-card batch-sub-modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="batchSubscribedModalTitle">批量添加「我追的合集 / 收藏夹」</h3>
+          <p class="batch-sub-subtitle">自动翻页拉取所选合集的全部曲目，可一键归拢为曲库合集或创建同名歌单</p>
+        </div>
+        <button class="tiny-icon-btn" id="closeBatchSubscribedModalBtn" type="button" title="关闭" aria-label="关闭批量添加合集窗口">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="modal-body batch-sub-body">
+        <div class="batch-sub-toolbar">
+          <div class="seg-control seg-sm" id="batchSubTabGroup" role="tablist">
+            <button class="seg-btn active" type="button" data-bsubtab="collected">我追的合集/收藏夹</button>
+            <button class="seg-btn" type="button" data-bsubtab="created">我创建的收藏夹</button>
+            <button class="seg-btn" type="button" data-bsubtab="all">全部</button>
+          </div>
+          <input type="text" id="batchSubFilterInput" class="batch-sub-filter" placeholder="搜索合集名或 UP 主…" aria-label="搜索合集或收藏夹" autocomplete="off" />
+        </div>
+        <div class="batch-sub-quick-row">
+          <div class="batch-sub-quick-btns">
+            <button class="tiny-pill-btn" id="batchSubSelectSeasonsBtn" type="button">全选我追的合集</button>
+            <button class="tiny-pill-btn" id="batchSubSelectVisibleBtn" type="button">全选当前可见</button>
+            <button class="tiny-pill-btn" id="batchSubClearBtn" type="button">清空选择</button>
+            <button class="tiny-pill-btn" id="batchSubReloadBtn" type="button">刷新目录</button>
+          </div>
+          <span class="batch-sub-summary" id="batchSubSummary">已选 0 个 · 约 0 首</span>
+        </div>
+        <div class="batch-sub-list" id="batchSubList"></div>
+        <div class="batch-sub-options">
+          <label class="checkbox-row">
+            <input type="checkbox" id="batchSubFoldCollection" checked />
+            <span>将每个合集收拢为曲库内独立可展开合集（推荐，支持断点续播且不刷屏）</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="batchSubCreatePlaylists" />
+            <span>同时为每个所选合集/收藏夹创建同名自建歌单</span>
+          </label>
+        </div>
+        <div class="batch-sub-progress" id="batchSubProgress" style="display:none;" aria-live="polite">
+          <div class="batch-sub-progress-bar"><div class="batch-sub-progress-fill" id="batchSubProgressFill"></div></div>
+          <div class="batch-sub-progress-text" id="batchSubProgressText"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="pill-action glass" id="cancelBatchSubscribedBtn" type="button">取消</button>
+          <button class="pill-action primary" id="confirmBatchSubscribedBtn" type="button" disabled>开始批量导入</button>
         </div>
       </div>
     </div>
@@ -695,7 +769,7 @@
         <div class="setting-block row-between" id="desktopTraySettingBlock" style="display:none;">
           <div class="setting-copy">
             <div class="sb-title">关闭主窗口时最小化到系统托盘</div>
-            <div class="sb-desc">开启后点击关闭按钮将继续在后台播放，右键右下角托盘图标可彻底退出。</div>
+            <div class="sb-desc" id="desktopTrayDesc">开启后点击关闭按钮将继续在后台播放，右键右下角托盘图标可彻底退出。</div>
           </div>
           <label class="toggle-switch" title="切换关闭主窗口时最小化到系统托盘">
             <input type="checkbox" id="closeToTrayToggle" checked aria-label="关闭主窗口时最小化到系统托盘" />
@@ -704,7 +778,7 @@
         </div>
         <div class="setting-block row-between" id="desktopShortcutsSettingBlock" style="display:none;">
           <div class="setting-copy">
-            <div class="sb-title">全局后台快捷键（Ctrl+Alt+Space / ← / →）</div>
+            <div class="sb-title" id="desktopShortcutsTitle">全局后台快捷键（Ctrl+Alt+Space / ← / →）</div>
             <div class="sb-desc" id="globalShortcutsStatusDesc">最小化到托盘时控制播放/暂停与切歌，不劫持系统硬件媒体键。</div>
           </div>
           <label class="toggle-switch" title="切换全局后台快捷键">
@@ -722,7 +796,7 @@
         <details class="settings-advanced-details" id="settingsAdvancedDetails">
           <summary>高级选项</summary>
           <div class="settings-advanced-body">
-            <div class="sb-title">外部 <code>yt-dlp.exe</code> 路径（可选）</div>
+            <div class="sb-title" id="ytDlpTitle">外部 <code>yt-dlp.exe</code> 路径（可选）</div>
             <div class="sb-desc" id="ytDlpStatusHint">配置本机 <code>yt-dlp.exe</code> 可执行文件路径后，可解析 YouTube 等非 B 站外部链接（出于安全限制仅支持 <code>.exe</code>，留空表示未启用）。</div>
             <input type="text" id="ytDlpPathInput" class="full-input" placeholder="例如：C:\Tools\yt-dlp.exe（留空禁用）" aria-label="外部 yt-dlp.exe 路径" autocomplete="off" />
           </div>
@@ -1042,7 +1116,7 @@ SOFTWARE.</pre>
         <div class="shortcut-group">
           <div class="shortcut-group-title">全局播放</div>
           <div class="shortcut-row"><span>播放 / 暂停</span><kbd>Space</kbd></div>
-          <div class="shortcut-row"><span>上一首 / 下一首</span><kbd>Alt + ← / →</kbd></div>
+          <div class="shortcut-row"><span>上一首 / 下一首</span><kbd data-mac-kbd="Option + ← / →">Alt + ← / →</kbd></div>
           <div class="shortcut-row"><span>快退 / 快进 5 秒</span><kbd>← / →</kbd></div>
           <div class="shortcut-row"><span>音量减小 / 增大</span><kbd>↓ / ↑</kbd></div>
           <div class="shortcut-row"><span>收藏 / 取消收藏当前曲目</span><kbd>L</kbd></div>
@@ -1051,7 +1125,7 @@ SOFTWARE.</pre>
         </div>
         <div class="shortcut-group">
           <div class="shortcut-group-title">搜索与视图</div>
-          <div class="shortcut-row"><span>聚焦搜索框</span><kbd>Ctrl + F / /</kbd></div>
+          <div class="shortcut-row"><span>聚焦搜索框</span><kbd data-mac-kbd="⌘ + F / /">Ctrl + F / /</kbd></div>
           <div class="shortcut-row"><span>打开 / 收起播放队列抽屉</span><kbd>Q</kbd></div>
           <div class="shortcut-row"><span>打开 / 收起快捷键速查</span><kbd>?</kbd></div>
           <div class="shortcut-row"><span>清空搜索框</span><kbd>Esc</kbd></div>
@@ -1062,7 +1136,7 @@ SOFTWARE.</pre>
           <div class="shortcut-row"><span>播放曲目</span><kbd>Enter / Space</kbd></div>
           <div class="shortcut-row"><span>行内重命名</span><kbd>F2</kbd></div>
           <div class="shortcut-row"><span>触发删除确认</span><kbd>Delete</kbd></div>
-          <div class="shortcut-row"><span>加选 / 取消选中</span><kbd>Ctrl + Click</kbd></div>
+          <div class="shortcut-row"><span>加选 / 取消选中</span><kbd data-mac-kbd="⌘ + Click">Ctrl + Click</kbd></div>
           <div class="shortcut-row"><span>区间连选</span><kbd>Shift + Click</kbd></div>
         </div>
       </div>

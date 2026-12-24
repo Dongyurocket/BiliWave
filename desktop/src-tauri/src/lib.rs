@@ -1,11 +1,13 @@
-//! BiliWave Windows Tauri v2 desktop shell library.
+//! BiliWave Windows & macOS Tauri v2 desktop shell library.
 //!
 //! Launches the in-process `biliwave-server` on `127.0.0.1:0` with a 32-byte
-//! `SessionToken` and Windows DPAPI `CredentialStore`, injects the frozen
-//! `window.__BILIWAVE_DESKTOP__` bridge into the main WebView2 window, and
-//! coordinates system tray, single-instance wakeup, dark title bar, and graceful shutdown.
+//! `SessionToken` and platform `CredentialStore` (Windows DPAPI / macOS AEAD + Keychain),
+//! injects the frozen `window.__BILIWAVE_DESKTOP__` bridge into the main WebView window,
+//! and coordinates system tray, macOS app menu / Dock reopen, single-instance wakeup,
+//! dark title bar, in-app updates, and graceful shutdown.
 
 pub mod bridge;
+pub mod credentials;
 pub mod dpapi;
 pub mod shortcuts;
 pub mod single_instance;
@@ -13,6 +15,7 @@ pub mod tray;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,7 +35,7 @@ use tauri::{
 };
 
 use crate::bridge::{EmbeddedServerState, ServerBridgeConfig, ServerBridgeState};
-use crate::dpapi::DpapiCredentialStore;
+use crate::credentials::DesktopCredentialStore;
 use crate::shortcuts::{GlobalShortcutsState, GlobalShortcutsStatus};
 use crate::tray::{
     load_desktop_prefs, TrayBehaviorState, TrayMenuState, MAIN_WINDOW_LABEL,
@@ -175,17 +178,35 @@ struct UpdateDownloadProgressPayload {
     total_bytes: Option<u64>,
 }
 
-/// Maps desktop `RuntimeMode` to the matching `biliwave-core` update asset target.
-pub fn update_target_for_runtime_mode(mode: RuntimeMode) -> UpdateTarget {
-    match mode {
-        RuntimeMode::Portable => UpdateTarget::WindowsPortable,
-        RuntimeMode::Installed => UpdateTarget::WindowsInstalled,
+/// Maps explicit `(os, arch, mode)` to the matching `biliwave-core` update asset target.
+pub fn update_target_for_platform(os: &str, arch: &str, mode: RuntimeMode) -> UpdateTarget {
+    if os == "macos" {
+        if arch == "aarch64" {
+            UpdateTarget::MacosArm64
+        } else {
+            UpdateTarget::MacosX64
+        }
+    } else {
+        match mode {
+            RuntimeMode::Portable => UpdateTarget::WindowsPortable,
+            RuntimeMode::Installed => UpdateTarget::WindowsInstalled,
+        }
     }
 }
 
-/// Validates and sanitizes an update asset filename against traversal, separators,
-/// shell metacharacters, and runtime-mode extension mismatch.
-pub fn sanitize_update_asset_name(raw_name: &str, is_portable: bool) -> Result<String, String> {
+/// Maps desktop `RuntimeMode` on the current host platform to the matching `biliwave-core`
+/// update asset target.
+pub fn update_target_for_runtime_mode(mode: RuntimeMode) -> UpdateTarget {
+    update_target_for_platform(std::env::consts::OS, std::env::consts::ARCH, mode)
+}
+
+/// Validates and sanitizes an update asset filename for a target platform against traversal,
+/// path separators, shell metacharacters, and runtime-mode extension mismatch.
+pub fn sanitize_update_asset_name_for_platform(
+    raw_name: &str,
+    is_portable: bool,
+    is_macos: bool,
+) -> Result<String, String> {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() || trimmed.len() > 160 {
         return Err("更新包文件名无效".to_string());
@@ -212,13 +233,24 @@ pub fn sanitize_update_asset_name(raw_name: &str, is_portable: bool) -> Result<S
         return Err("更新包文件名不能包含目录前缀".to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
-    let expected_ext = if is_portable { ".zip" } else { ".exe" };
+    let expected_ext = if is_macos {
+        ".dmg"
+    } else if is_portable {
+        ".zip"
+    } else {
+        ".exe"
+    };
     if !lower.ends_with(expected_ext) {
         return Err(format!(
             "更新包扩展名与当前运行模式不匹配（需要 {expected_ext}）"
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates and sanitizes an update asset filename for the current host platform.
+pub fn sanitize_update_asset_name(raw_name: &str, is_portable: bool) -> Result<String, String> {
+    sanitize_update_asset_name_for_platform(raw_name, is_portable, cfg!(target_os = "macos"))
 }
 
 fn resolve_update_download_dir(runtime_state: &DesktopRuntimeState) -> Result<PathBuf, String> {
@@ -229,6 +261,26 @@ fn resolve_update_download_dir(runtime_state: &DesktopRuntimeState) -> Result<Pa
         return Ok(PathBuf::from(local_app_data)
             .join("BiliWave")
             .join(UPDATE_SUBDIR_NAME));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("BiliWave")
+                .join("cache")
+                .join(UPDATE_SUBDIR_NAME));
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(home)
+                .join(".cache")
+                .join("BiliWave")
+                .join(UPDATE_SUBDIR_NAME));
+        }
     }
     Err("无法解析受管更新下载目录".to_string())
 }
@@ -252,11 +304,12 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 /// Validates that `downloaded_path` is an existing regular file strictly inside one of our
-/// managed update download directories and carries the expected extension for the mode.
-pub fn validate_managed_update_path(
+/// managed update download directories and carries the expected extension for the target platform.
+pub fn validate_managed_update_path_for_platform(
     downloaded_path: &Path,
     allowed_dirs: &[PathBuf],
     is_portable: bool,
+    is_macos: bool,
 ) -> Result<PathBuf, String> {
     if !downloaded_path.is_file() {
         return Err("更新安装包不存在或已被删除，请重新下载".to_string());
@@ -265,7 +318,7 @@ pub fn validate_managed_update_path(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "无法识别更新包文件名".to_string())?;
-    let _ = sanitize_update_asset_name(file_name, is_portable)?;
+    let _ = sanitize_update_asset_name_for_platform(file_name, is_portable, is_macos)?;
 
     let canon_file = fs::canonicalize(downloaded_path)
         .map_err(|err| format!("校验更新包路径失败：{err}"))?;
@@ -283,6 +336,21 @@ pub fn validate_managed_update_path(
     }
 
     Ok(strip_windows_verbatim_prefix(&canon_file))
+}
+
+/// Validates that `downloaded_path` is an existing regular file strictly inside one of our
+/// managed update download directories and carries the expected extension for the host platform.
+pub fn validate_managed_update_path(
+    downloaded_path: &Path,
+    allowed_dirs: &[PathBuf],
+    is_portable: bool,
+) -> Result<PathBuf, String> {
+    validate_managed_update_path_for_platform(
+        downloaded_path,
+        allowed_dirs,
+        is_portable,
+        cfg!(target_os = "macos"),
+    )
 }
 
 #[tauri::command]
@@ -400,7 +468,7 @@ async fn download_app_update(
 
 #[tauri::command]
 fn launch_windows_update(
-    app: AppHandle<Wry>,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] app: AppHandle<Wry>,
     runtime_state: State<'_, DesktopRuntimeState>,
     update_session: State<'_, UpdateSessionState>,
     downloaded_path: String,
@@ -427,26 +495,18 @@ fn launch_windows_update(
         return Err("更新包路径与已校验的下载记录不一致，已拒绝启动".to_string());
     }
 
-    // CD-02：在启动安装器或资源管理器前，强制对磁盘文件再次执行 SHA-256 完整性复检。
+    // CD-02：在启动安装器、挂载 DMG 或定位文件前，强制对磁盘文件再次执行 SHA-256 完整性复检。
     verify_downloaded_file_sha256(&verified_path, &record.expected_sha256)?;
 
-    if actual_portable {
-        #[cfg(target_os = "windows")]
-        {
+    #[cfg(target_os = "windows")]
+    {
+        if actual_portable {
             Command::new("explorer.exe")
                 .arg(format!("/select,{}", verified_path.display()))
                 .spawn()
                 .map_err(|err| format!("打开资源管理器失败：{err}"))?;
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = verified_path;
-            return Err("仅支持在 Windows 平台执行桌面更新".to_string());
-        }
-        Ok(())
-    } else {
-        #[cfg(target_os = "windows")]
-        {
+            Ok(())
+        } else {
             // CD-17(b)：先优雅刷盘并关闭内嵌服务释放文件句柄，再拉起 NSIS 安装程序并退出。
             if let Some(tray_state) = app.try_state::<TrayBehaviorState>() {
                 tray_state.mark_quitting();
@@ -460,11 +520,29 @@ fn launch_windows_update(
             app.exit(0);
             Ok(())
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = verified_path;
-            Err("仅支持在 Windows 平台启动安装程序".to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if actual_portable {
+            Command::new("open")
+                .arg("-R")
+                .arg(&verified_path)
+                .spawn()
+                .map_err(|err| format!("在 Finder 中定位更新包失败：{err}"))?;
+        } else {
+            Command::new("open")
+                .arg(&verified_path)
+                .spawn()
+                .map_err(|err| format!("挂载更新镜像失败：{err}"))?;
         }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = verified_path;
+        Err("当前平台暂不支持自动启动桌面更新".to_string())
     }
 }
 
@@ -502,12 +580,40 @@ fn set_global_shortcuts_enabled(
     shortcuts::apply_media_shortcuts(&app, enabled)
 }
 
+/// Resolves the portable root for a macOS `.app` bundle when `portable.flag` sits next to
+/// `BiliWave.app` (`.../BiliWave.app/Contents/MacOS` -> up 3 levels to `...`).
+pub fn resolve_macos_bundle_portable_root(raw_dir: &Path) -> PathBuf {
+    let contents_macos = Path::new("Contents").join("MacOS");
+    if raw_dir.ends_with(&contents_macos) {
+        if let Some(bundle_parent) = raw_dir
+            .parent()
+            .and_then(|contents| contents.parent())
+            .and_then(|app_bundle| app_bundle.parent())
+        {
+            if bundle_parent.join(biliwave_core::PORTABLE_FLAG_FILE).is_file() {
+                return bundle_parent.to_path_buf();
+            }
+        }
+    }
+    raw_dir.to_path_buf()
+}
+
 fn resolve_executable_dir() -> PathBuf {
-    std::env::current_exe()
+    let raw_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    #[cfg(target_os = "macos")]
+    {
+        resolve_macos_bundle_portable_root(&raw_dir)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        raw_dir
+    }
 }
 
 fn resolve_platform_dirs<R: tauri::Runtime>(app: &tauri::App<R>) -> PlatformDirs {
@@ -517,6 +623,13 @@ fn resolve_platform_dirs<R: tauri::Runtime>(app: &tauri::App<R>) -> PlatformDirs
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| app.path().data_dir().ok());
+    #[cfg(target_os = "macos")]
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| app.path().cache_dir().ok())
+        .or_else(|| app.path().local_data_dir().ok());
+    #[cfg(not(target_os = "macos"))]
     let local = std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -526,6 +639,77 @@ fn resolve_platform_dirs<R: tauri::Runtime>(app: &tauri::App<R>) -> PlatformDirs
         roaming_data_dir: roaming,
         local_cache_dir: local,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn setup_macos_app_menu(app: &AppHandle<Wry>) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    let quit_item = MenuItem::with_id(
+        app,
+        "macos_app_quit",
+        "退出 BiliWave",
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
+    let app_submenu = Submenu::with_items(
+        app,
+        "BiliWave",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some("关于 BiliWave"), None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, Some("隐藏 BiliWave"))?,
+            &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
+            &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &quit_item,
+        ],
+    )?;
+
+    let edit_submenu = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, Some("撤销"))?,
+            &PredefinedMenuItem::redo(app, Some("重做"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, Some("剪切"))?,
+            &PredefinedMenuItem::copy(app, Some("复制"))?,
+            &PredefinedMenuItem::paste(app, Some("粘贴"))?,
+            &PredefinedMenuItem::select_all(app, Some("全选"))?,
+        ],
+    )?;
+
+    let show_main_item = MenuItem::with_id(
+        app,
+        "macos_show_main",
+        "显示主窗口",
+        true,
+        Some("CmdOrCtrl+0"),
+    )?;
+    let window_submenu = Submenu::with_items(
+        app,
+        "窗口",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some("最小化"))?,
+            &PredefinedMenuItem::maximize(app, Some("缩放"))?,
+            &PredefinedMenuItem::close_window(app, Some("关闭窗口"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &show_main_item,
+        ],
+    )?;
+
+    let menu = Menu::with_items(app, &[&app_submenu, &edit_submenu, &window_submenu])?;
+    app.set_menu(menu)?;
+    app.on_menu_event(|app_handle, event| match event.id().as_ref() {
+        "macos_app_quit" => tray::shutdown_and_exit(app_handle),
+        "macos_show_main" => tray::show_and_focus_main_window(app_handle),
+        _ => {}
+    });
+    Ok(())
 }
 
 /// Formats a user-facing Chinese troubleshooting message when desktop startup fails.
@@ -636,7 +820,7 @@ fn setup_application(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn std::error
     let desktop_prefs = load_desktop_prefs(&app_paths.library_file);
     app.state::<TrayBehaviorState>().apply_prefs(&desktop_prefs);
 
-    let credential_store = Arc::new(DpapiCredentialStore::in_data_dir(&app_paths.data_dir)?);
+    let credential_store = Arc::new(DesktopCredentialStore::in_data_dir(&app_paths.data_dir)?);
     let session_token = SessionToken::generate()?;
 
     let mut server_config = ServerConfig::new(session_token)
@@ -692,6 +876,9 @@ fn setup_application(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn std::error
     }
     let window = win_builder.build()?;
     apply_windows_dark_title_bar(&window);
+
+    #[cfg(target_os = "macos")]
+    setup_macos_app_menu(app.handle())?;
 
     tray::setup_tray(app.handle())?;
     shortcuts::apply_media_shortcuts(app.handle(), desktop_prefs.global_shortcuts_enabled);
@@ -768,12 +955,17 @@ pub fn run() {
         }
     };
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            tray::show_and_focus_main_window(app_handle);
+        }
+        RunEvent::Exit => {
             if let Some(server) = app_handle.try_state::<EmbeddedServerState>() {
                 server.shutdown_sync();
             }
         }
+        _ => {}
     });
 }
 
@@ -812,36 +1004,144 @@ mod tests {
     #[test]
     fn update_target_maps_installed_and_portable_runtime_modes() {
         assert_eq!(
-            update_target_for_runtime_mode(RuntimeMode::Installed),
+            update_target_for_platform("windows", "x86_64", RuntimeMode::Installed),
             UpdateTarget::WindowsInstalled
         );
         assert_eq!(
-            update_target_for_runtime_mode(RuntimeMode::Portable),
+            update_target_for_platform("windows", "x86_64", RuntimeMode::Portable),
             UpdateTarget::WindowsPortable
         );
+        assert_eq!(
+            update_target_for_platform("macos", "aarch64", RuntimeMode::Installed),
+            UpdateTarget::MacosArm64
+        );
+        assert_eq!(
+            update_target_for_platform("macos", "aarch64", RuntimeMode::Portable),
+            UpdateTarget::MacosArm64
+        );
+        assert_eq!(
+            update_target_for_platform("macos", "x86_64", RuntimeMode::Installed),
+            UpdateTarget::MacosX64
+        );
+        assert_eq!(
+            update_target_for_platform("macos", "x86_64", RuntimeMode::Portable),
+            UpdateTarget::MacosX64
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                update_target_for_runtime_mode(RuntimeMode::Installed),
+                UpdateTarget::WindowsInstalled
+            );
+            assert_eq!(
+                update_target_for_runtime_mode(RuntimeMode::Portable),
+                UpdateTarget::WindowsPortable
+            );
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            assert_eq!(
+                update_target_for_runtime_mode(RuntimeMode::Installed),
+                UpdateTarget::MacosArm64
+            );
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            assert_eq!(
+                update_target_for_runtime_mode(RuntimeMode::Installed),
+                UpdateTarget::MacosX64
+            );
+        }
     }
 
     #[test]
     fn sanitize_update_asset_name_enforces_safe_names_and_mode_extensions() {
+        // Windows (.exe / .zip)
         assert_eq!(
-            sanitize_update_asset_name("BiliWave_2.2.0_x64-setup.exe", false).unwrap(),
+            sanitize_update_asset_name_for_platform("BiliWave_2.2.0_x64-setup.exe", false, false)
+                .unwrap(),
             "BiliWave_2.2.0_x64-setup.exe"
         );
         assert_eq!(
-            sanitize_update_asset_name("BiliWave_2.2.0_x64-portable.zip", true).unwrap(),
+            sanitize_update_asset_name_for_platform("BiliWave_2.2.0_x64-portable.zip", true, false)
+                .unwrap(),
             "BiliWave_2.2.0_x64-portable.zip"
         );
+        assert!(sanitize_update_asset_name_for_platform(
+            "BiliWave_2.2.0_x64-portable.zip",
+            false,
+            false
+        )
+        .is_err());
+        assert!(sanitize_update_asset_name_for_platform(
+            "BiliWave_2.2.0_x64-setup.exe",
+            true,
+            false
+        )
+        .is_err());
+        assert!(sanitize_update_asset_name_for_platform(
+            "BiliWave_3.1.0_macos-aarch64.dmg",
+            false,
+            false
+        )
+        .is_err());
 
-        // Extension mismatch must fail
-        assert!(sanitize_update_asset_name("BiliWave_2.2.0_x64-portable.zip", false).is_err());
-        assert!(sanitize_update_asset_name("BiliWave_2.2.0_x64-setup.exe", true).is_err());
+        // macOS (.dmg for both installed and portable modes)
+        assert_eq!(
+            sanitize_update_asset_name_for_platform(
+                "BiliWave_3.1.0_macos-aarch64.dmg",
+                false,
+                true
+            )
+            .unwrap(),
+            "BiliWave_3.1.0_macos-aarch64.dmg"
+        );
+        assert_eq!(
+            sanitize_update_asset_name_for_platform("BiliWave_3.1.0_macos-x64.dmg", true, true)
+                .unwrap(),
+            "BiliWave_3.1.0_macos-x64.dmg"
+        );
+        assert!(sanitize_update_asset_name_for_platform(
+            "BiliWave_3.1.0_x64-setup.exe",
+            false,
+            true
+        )
+        .is_err());
+        assert!(sanitize_update_asset_name_for_platform(
+            "BiliWave_3.1.0_x64-portable.zip",
+            true,
+            true
+        )
+        .is_err());
 
-        // Path traversal, directory separators, and shell metacharacters must fail
-        assert!(sanitize_update_asset_name("../evil.exe", false).is_err());
-        assert!(sanitize_update_asset_name("sub\\evil.exe", false).is_err());
-        assert!(sanitize_update_asset_name("sub/evil.zip", true).is_err());
-        assert!(sanitize_update_asset_name("evil&calc.exe", false).is_err());
-        assert!(sanitize_update_asset_name("   ", false).is_err());
+        // Path traversal, directory separators, and shell metacharacters must fail on all OSes
+        for is_macos in [false, true] {
+            let ext = if is_macos { "dmg" } else { "exe" };
+            assert!(
+                sanitize_update_asset_name_for_platform(&format!("../evil.{ext}"), false, is_macos)
+                    .is_err()
+            );
+            assert!(sanitize_update_asset_name_for_platform(
+                &format!("sub\\evil.{ext}"),
+                false,
+                is_macos
+            )
+            .is_err());
+            assert!(sanitize_update_asset_name_for_platform(
+                &format!("sub/evil.{ext}"),
+                true,
+                is_macos
+            )
+            .is_err());
+            assert!(sanitize_update_asset_name_for_platform(
+                &format!("evil&calc.{ext}"),
+                false,
+                is_macos
+            )
+            .is_err());
+            assert!(sanitize_update_asset_name_for_platform("   ", false, is_macos).is_err());
+        }
     }
 
     #[test]
@@ -854,31 +1154,91 @@ mod tests {
 
         let valid_exe = managed_dir.join("BiliWave_2.2.0_x64-setup.exe");
         let valid_zip = managed_dir.join("BiliWave_2.2.0_x64-portable.zip");
+        let valid_dmg = managed_dir.join("BiliWave_3.1.0_macos-aarch64.dmg");
         let outside_exe = outside_dir.join("BiliWave_2.2.0_x64-setup.exe");
+        let outside_dmg = outside_dir.join("BiliWave_3.1.0_macos-aarch64.dmg");
         fs::write(&valid_exe, b"fake-nsis").unwrap();
         fs::write(&valid_zip, b"fake-zip").unwrap();
+        fs::write(&valid_dmg, b"fake-dmg").unwrap();
         fs::write(&outside_exe, b"outside-exe").unwrap();
+        fs::write(&outside_dmg, b"outside-dmg").unwrap();
 
         let allowed = vec![managed_dir.clone()];
 
-        let ok_exe = validate_managed_update_path(&valid_exe, &allowed, false).unwrap();
+        let ok_exe =
+            validate_managed_update_path_for_platform(&valid_exe, &allowed, false, false).unwrap();
         assert_eq!(
             ok_exe.file_name().and_then(|n| n.to_str()),
             Some("BiliWave_2.2.0_x64-setup.exe")
         );
-        let ok_zip = validate_managed_update_path(&valid_zip, &allowed, true).unwrap();
+        let ok_zip =
+            validate_managed_update_path_for_platform(&valid_zip, &allowed, true, false).unwrap();
         assert_eq!(
             ok_zip.file_name().and_then(|n| n.to_str()),
             Some("BiliWave_2.2.0_x64-portable.zip")
         );
+        let ok_dmg =
+            validate_managed_update_path_for_platform(&valid_dmg, &allowed, false, true).unwrap();
+        assert_eq!(
+            ok_dmg.file_name().and_then(|n| n.to_str()),
+            Some("BiliWave_3.1.0_macos-aarch64.dmg")
+        );
+        let ok_dmg_portable =
+            validate_managed_update_path_for_platform(&valid_dmg, &allowed, true, true).unwrap();
+        assert_eq!(
+            ok_dmg_portable.file_name().and_then(|n| n.to_str()),
+            Some("BiliWave_3.1.0_macos-aarch64.dmg")
+        );
 
         // Outside directory must be rejected
-        assert!(validate_managed_update_path(&outside_exe, &allowed, false).is_err());
-        // Mode mismatch must be rejected
-        assert!(validate_managed_update_path(&valid_zip, &allowed, false).is_err());
-        assert!(validate_managed_update_path(&valid_exe, &allowed, true).is_err());
+        assert!(validate_managed_update_path_for_platform(&outside_exe, &allowed, false, false)
+            .is_err());
+        assert!(validate_managed_update_path_for_platform(&outside_dmg, &allowed, false, true)
+            .is_err());
+        // Mode / platform extension mismatch must be rejected
+        assert!(
+            validate_managed_update_path_for_platform(&valid_zip, &allowed, false, false).is_err()
+        );
+        assert!(
+            validate_managed_update_path_for_platform(&valid_exe, &allowed, true, false).is_err()
+        );
+        assert!(
+            validate_managed_update_path_for_platform(&valid_exe, &allowed, false, true).is_err()
+        );
         // Missing file must be rejected
-        assert!(validate_managed_update_path(&managed_dir.join("missing.exe"), &allowed, false).is_err());
+        assert!(validate_managed_update_path_for_platform(
+            &managed_dir.join("missing.exe"),
+            &allowed,
+            false,
+            false
+        )
+        .is_err());
+        assert!(validate_managed_update_path_for_platform(
+            &managed_dir.join("missing.dmg"),
+            &allowed,
+            false,
+            true
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_bundle_portable_root_detects_sibling_portable_flag() {
+        let root = unique_test_dir("macos-portable-root");
+        let macos_bin_dir = root.join("BiliWave.app").join("Contents").join("MacOS");
+        fs::create_dir_all(&macos_bin_dir).unwrap();
+
+        // Without portable.flag next to BiliWave.app, keeps the raw MacOS dir.
+        assert_eq!(
+            resolve_macos_bundle_portable_root(&macos_bin_dir),
+            macos_bin_dir
+        );
+
+        // With portable.flag next to BiliWave.app, resolves to the bundle parent dir.
+        fs::write(root.join(biliwave_core::PORTABLE_FLAG_FILE), b"1").unwrap();
+        assert_eq!(resolve_macos_bundle_portable_root(&macos_bin_dir), root);
 
         let _ = fs::remove_dir_all(&root);
     }

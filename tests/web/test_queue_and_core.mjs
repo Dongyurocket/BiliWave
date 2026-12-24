@@ -416,3 +416,87 @@ test("WA-20 / WA-25: BiliWaveModals 暴露 promptAction 并在弹窗打开时循
 
   env.modals.closeModal("testModal");
 });
+
+// ===================== 6. Extended looksLikeVideoInput & Platform Adaptive Copy =====================
+
+test("BiliWaveCore.looksLikeVideoInput 识别单曲、av号、短链、合集、系列、收藏夹与 YouTube", () => {
+  const core = loadCore();
+  const validInputs = [
+    "BV1xx411c7mD",
+    "av170001",
+    "分享给你 av1234567 快听",
+    "https://b23.tv/abc123",
+    "https://b22.top/xyz789",
+    "https://www.bilibili.com/video/BV1xx411c7mD",
+    "https://www.bilibili.com/medialist/play/ml123456",
+    "https://www.bilibili.com/list/123456?sid=789",
+    "https://space.bilibili.com/12345/favlist?fid=999",
+    "https://space.bilibili.com/12345/channel/collectiondetail?sid=888",
+    "https://space.bilibili.com/12345/channel/seriesdetail?sid=777",
+    "https://space.bilibili.com/12345/lists/666?type=season",
+    "https://youtu.be/dQw4w9WgXcQ",
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  ];
+  for (const input of validInputs) {
+    assert.equal(core.looksLikeVideoInput(input), true, `应识别为视频/合集输入：${input}`);
+  }
+
+  const invalidInputs = [
+    "周杰伦 晴天",
+    "avatar ost",
+    "have12345",
+    "https://example.com/music",
+  ];
+  for (const input of invalidInputs) {
+    assert.equal(core.looksLikeVideoInput(input), false, `不应误判为视频输入：${input}`);
+  }
+});
+
+test("BiliWaveCore.isMacPlatform 与 macOS/Windows 平台自适应文案（yt-dlp / 快捷键 / .dmg 更新）", () => {
+  const macByBridge = loadCore({ windowProps: { __BILIWAVE_DESKTOP__: { platform: "macos" } } });
+  assert.equal(macByBridge.isMacPlatform(), true);
+
+  const winByBridge = loadCore({
+    windowProps: {
+      __BILIWAVE_DESKTOP__: { platform: "windows" },
+      navigator: { platform: "MacIntel" },
+    },
+  });
+  assert.equal(winByBridge.isMacPlatform(), false, "显式 bridge platform 优先于 navigator");
+
+  const macByNav = loadCore({ windowProps: { navigator: { platform: "MacIntel" } } });
+  assert.equal(macByNav.isMacPlatform(), true);
+
+  const winByNav = loadCore({ windowProps: { navigator: { platform: "Win32" } } });
+  assert.equal(winByNav.isMacPlatform(), false);
+
+  const appSource = fs.readFileSync(APP_JS, "utf8");
+  const extractFn = (name) => {
+    const match = appSource.match(new RegExp(`^  function ${name}\\([^]*?^  }`, "m"));
+    assert.ok(match, `缺少函数 ${name}`);
+    return match[0];
+  };
+  const sandbox = { isMacPlatform: () => false };
+  vm.createContext(sandbox);
+  vm.runInContext(["getPlatformCopy", "getUpdateUiCopy"].map(extractFn).join("\n"), sandbox);
+
+  const macCopy = sandbox.getPlatformCopy(true);
+  assert.match(macCopy.ytDlpTitleHtml, /yt-dlp/);
+  assert.doesNotMatch(macCopy.ytDlpTitleHtml, /\.exe/i);
+  assert.match(macCopy.ytDlpPlaceholder, /\/opt\/homebrew\/bin\/yt-dlp/);
+  assert.doesNotMatch(macCopy.ytDlpHintEmptyHtml, /仅支持.*\.exe/);
+  assert.match(macCopy.desktopShortcutsTitle, /Control\+Option/);
+  assert.match(macCopy.importShortcutHint, /⌘\+Enter/);
+
+  const winCopy = sandbox.getPlatformCopy(false);
+  assert.match(winCopy.ytDlpTitleHtml, /yt-dlp\.exe/);
+  assert.match(winCopy.desktopShortcutsTitle, /Ctrl\+Alt/);
+
+  const macUpdate = sandbox.getUpdateUiCopy({ isMac: true, isPortable: false });
+  assert.match(macUpdate.packageLabel, /\.dmg/);
+  assert.equal(macUpdate.launchToast, "已校验并挂载 .dmg，请将 BiliWave.app 拖入应用程序目录覆盖更新");
+  assert.match(macUpdate.readyHint, /BiliWave\.app/);
+
+  const winUpdate = sandbox.getUpdateUiCopy({ isMac: false, isPortable: false });
+  assert.match(winUpdate.packageLabel, /\.exe/);
+});

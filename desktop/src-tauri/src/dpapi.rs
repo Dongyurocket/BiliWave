@@ -124,9 +124,9 @@ impl fmt::Debug for DpapiCredentialStore {
     }
 }
 
-/// Non-destructively backs up a corrupt or undecryptable `credentials.dpapi.json`
-/// to `credentials.dpapi.json.corrupt.<timestamp_ms>` in the same directory (`CD-01`).
-fn backup_corrupt_credentials_file(path: &Path) -> Option<PathBuf> {
+/// Non-destructively backs up a corrupt or undecryptable credentials file
+/// to `<filename>.corrupt.<timestamp_ms>` in the same directory (`CD-01`).
+pub(crate) fn backup_corrupt_credentials_file(path: &Path) -> Option<PathBuf> {
     if !path.is_file() {
         return None;
     }

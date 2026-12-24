@@ -4,7 +4,8 @@
 .DESCRIPTION
     PowerShell 5.1 compatible release checksum aggregator (G-P1-3):
       - Scans `dist/` for release binaries/packages matching `BiliWave_<Version>_*`
-        (Windows NSIS setup EXE, Portable ZIP, Android APK/AAB) or all versions when `-AllVersions` is set.
+        (Windows NSIS setup EXE, Portable ZIP, macOS DMG, Android APK/AAB)
+        covering Windows + macOS + Android, or all versions when `-AllVersions` is set.
       - Writes `<sha256>  <filename>` entries in deterministic lexicographical order using UTF-8 (no BOM) and LF.
       - Fails if no matching release artifacts are found.
 #>
@@ -59,7 +60,7 @@ if (-not (Test-Path -LiteralPath $ResolvedDistDir)) {
     throw "Output directory not found: $ResolvedDistDir"
 }
 
-$AllowedExts = @(".exe", ".zip", ".apk", ".aab", ".msi")
+$AllowedExts = @(".exe", ".zip", ".dmg", ".apk", ".aab", ".msi")
 $Pattern = if ($AllVersions) {
     "^BiliWave_.+"
 } else {

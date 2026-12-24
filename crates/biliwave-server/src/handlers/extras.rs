@@ -669,7 +669,22 @@ pub(crate) async fn resolve_via_ytdlp(
     }))
 }
 
-/// `POST /api/resolve`：解析 B 站链接/av 号，非 B 站链接走可选 `yt-dlp`。
+/// 为批量解析中唯一的单视频结果找回原始 token 上的 `?p=` 页码（`requestedPage`）。
+async fn requested_page_for_batch_item(
+    state: &Arc<AppState>,
+    batch_inputs: &[String],
+    bvid: &str,
+) -> Option<i64> {
+    for token in batch_inputs {
+        let parsed = state.bili.extract_bvid_and_page(token).await;
+        if parsed.bvid.as_deref() == Some(bvid) {
+            return parsed.page;
+        }
+    }
+    None
+}
+
+/// `POST /api/resolve`：解析 B 站单视频/多 P/合集/收藏夹/系列/批量多链接，非 B 站链接走可选 `yt-dlp`。
 pub(crate) async fn resolve(
     State(state): State<Arc<AppState>>,
     body: axum::body::Bytes,
@@ -685,8 +700,93 @@ pub(crate) async fn resolve(
     if raw.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "请粘贴 B 站视频链接或 BV 号");
     }
-    let parsed = state.bili.extract_bvid_and_page(&raw).await;
     let effective = state.effective_settings();
+
+    // 1. 合集 / 收藏夹 / 系列列表链接（如 space.bilibili.com/.../favlist?fid=...&ctype=21 或 collectiondetail?sid=...）
+    if let Some(col_ref) = state.bili.extract_collection_ref(&raw).await {
+        return match state.bili.resolve_collection_ref(&col_ref, &effective).await {
+            Ok(result) => match serde_json::to_value(result) {
+                Ok(mut value) => {
+                    if let Value::Object(object) = &mut value {
+                        object.insert("requestedPage".to_string(), Value::Null);
+                    }
+                    json_response(value)
+                }
+                Err(err) => error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("序列化合集解析结果失败：{err}"),
+                ),
+            },
+            Err(CoreError::InvalidArgument(message)) => {
+                error_response(StatusCode::BAD_REQUEST, message)
+            }
+            Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err)),
+        };
+    }
+
+    // 2. 批量多行 / 多条视频链接或 BV 号输入
+    let batch_inputs = biliwave_core::extract_batch_video_inputs(&raw);
+    if batch_inputs.len() >= 2 {
+        return match state
+            .bili
+            .resolve_batch_inputs(&batch_inputs, &effective)
+            .await
+        {
+            Ok(result) => {
+                // 多条 token 最终仅成功对应 1 条单视频：回退单视频完整结果（含 requestedPage 与 season），
+                // 不能包裹成「批量导入（共 1 首曲目）」。
+                if result.items.len() == 1 && result.items[0].collection_id.is_none() {
+                    let fallback_item = &result.items[0];
+                    let requested_page = requested_page_for_batch_item(
+                        &state,
+                        &batch_inputs,
+                        &fallback_item.bvid,
+                    )
+                    .await;
+                    if let Ok(single) = state
+                        .bili
+                        .resolve_view(Some(&fallback_item.bvid), None, &effective)
+                        .await
+                    {
+                        return match serde_json::to_value(single) {
+                            Ok(mut value) => {
+                                if let Value::Object(object) = &mut value {
+                                    object.insert(
+                                        "requestedPage".to_string(),
+                                        requested_page.map(Value::from).unwrap_or(Value::Null),
+                                    );
+                                }
+                                json_response(value)
+                            }
+                            Err(err) => error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("序列化解析结果失败：{err}"),
+                            ),
+                        };
+                    }
+                }
+                match serde_json::to_value(result) {
+                    Ok(mut value) => {
+                        if let Value::Object(object) = &mut value {
+                            object.insert("requestedPage".to_string(), Value::Null);
+                        }
+                        json_response(value)
+                    }
+                    Err(err) => error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("序列化批量解析结果失败：{err}"),
+                    ),
+                }
+            }
+            Err(CoreError::InvalidArgument(message)) => {
+                error_response(StatusCode::BAD_REQUEST, message)
+            }
+            Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err)),
+        };
+    }
+
+    // 3. 单个 B 站视频 / 多 P 视频（含自动探测所属 ugc_season 合集）
+    let parsed = state.bili.extract_bvid_and_page(&raw).await;
     if parsed.bvid.is_some() || parsed.aid.is_some() {
         return match state
             .bili
@@ -732,12 +832,53 @@ pub(crate) async fn resolve(
     )
 }
 
-/// `GET /api/fav/folders`：读取登录用户的收藏夹目录。
-pub(crate) async fn fav_folders(State(state): State<Arc<AppState>>) -> Response {
+/// `GET /api/fav/folders`：读取登录用户的收藏夹目录；传 `?include_collected=1` 时同步返回「我追的合集/收藏夹」。
+pub(crate) async fn fav_folders(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let effective = state.effective_settings();
-    match state.bili.fetch_fav_folders(&effective).await {
-        Ok(folders) => json_response(json!({ "folders": folders })),
+    let include_collected = params
+        .get("include_collected")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    if !include_collected {
+        return match state.bili.fetch_fav_folders(&effective).await {
+            Ok(folders) => json_response(json!({ "folders": folders })),
+            Err(err) => {
+                let status = match &err {
+                    CoreError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+                    CoreError::Upstream(_) => StatusCode::BAD_GATEWAY,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                error_response(status, core_error_message(&err))
+            }
+        };
+    }
+
+    let (created_res, collected_res) = tokio::join!(
+        state.bili.fetch_fav_folders(&effective),
+        state.bili.fetch_collected_fav_folders(&effective),
+    );
+    match created_res {
+        Ok(folders) => {
+            let collected = collected_res.unwrap_or_default();
+            json_response(json!({
+                "folders": folders,
+                "collectedFolders": collected,
+            }))
+        }
         Err(err) => {
+            // 若自建收藏夹拉取失败但订阅合集成功，仍返回订阅合集而不整体报错。
+            if let Ok(collected) = collected_res {
+                if !collected.is_empty() {
+                    return json_response(json!({
+                        "folders": Vec::<biliwave_core::FavFolder>::new(),
+                        "collectedFolders": collected,
+                    }));
+                }
+            }
             let status = match &err {
                 CoreError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
                 CoreError::Upstream(_) => StatusCode::BAD_GATEWAY,
@@ -748,7 +889,7 @@ pub(crate) async fn fav_folders(State(state): State<Arc<AppState>>) -> Response 
     }
 }
 
-/// `GET /api/fav/items`：读取收藏夹内容分页。
+/// `GET /api/fav/items`：读取收藏夹或订阅合集内容分页（支持 `kind=season`、`mid` 与 `all=1` 全量拉取）。
 pub(crate) async fn fav_items(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -756,13 +897,41 @@ pub(crate) async fn fav_items(
     let Some(media_id) = query_string(&params, "media_id") else {
         return error_response(StatusCode::BAD_REQUEST, "缺少 media_id");
     };
+    let kind = params
+        .get("kind")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("created");
+    let upper_mid = params
+        .get("mid")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0);
+    let fetch_all = params
+        .get("all")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     let page = query_i64(&params, "page", 1).max(1);
     let effective = state.effective_settings();
-    match state
-        .bili
-        .fetch_fav_items(media_id, page, &effective)
-        .await
-    {
+
+    let outcome = if fetch_all {
+        state
+            .bili
+            .fetch_all_collection_items(media_id, kind, upper_mid, &effective)
+            .await
+            .map(|items| biliwave_core::FavItemsPage {
+                items,
+                has_more: false,
+            })
+    } else if kind.eq_ignore_ascii_case("season") {
+        state
+            .bili
+            .fetch_season_items(media_id, upper_mid, page, &effective)
+            .await
+    } else {
+        state.bili.fetch_fav_items(media_id, page, &effective).await
+    };
+
+    match outcome {
         Ok(result) => match serde_json::to_value(result) {
             Ok(value) => json_response(value),
             Err(err) => error_response(

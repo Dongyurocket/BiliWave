@@ -250,34 +250,83 @@ pub(crate) async fn import_tracks(
         .filter(|value| !value.is_empty());
 
     let effective = state.effective_settings();
-    let mut items: Vec<TrackImportItem> = Vec::with_capacity(raw_items.len());
+    let mut parsed_items: Vec<TrackImportItem> = Vec::with_capacity(raw_items.len());
     for raw in &raw_items {
-        let mut item = match TrackImportItem::from_value(raw) {
+        let item = match TrackImportItem::from_value(raw) {
             Ok(item) => item,
             Err(err) => return error_response(StatusCode::BAD_REQUEST, core_error_message(&err)),
         };
-        if item.source == "bilibili" && !item.bvid.is_empty() && item.cid == 0 {
-            if let Ok(view) = state
-                .bili
-                .resolve_view(Some(&item.bvid), None, &effective)
-                .await
-            {
-                if let Some(first) = view.items.into_iter().next() {
-                    item.source = first.source;
-                    item.bvid = first.bvid;
-                    item.cid = first.cid;
-                    item.page = first.page;
-                    item.title = first.title;
-                    item.artist = first.artist;
-                    item.album = first.album.unwrap_or_default();
-                    item.cover = first.cover;
-                    item.duration = first.duration;
-                    item.source_url = first.source_url;
-                }
+        parsed_items.push(item);
+    }
+
+    // 针对缺失 cid 的 B 站条目做受限并发补齐（Semaphore=4），同时完整保留调用方传入的合集归组元数据与序号。
+    let needs_cid = parsed_items
+        .iter()
+        .any(|item| item.source == "bilibili" && !item.bvid.is_empty() && item.cid == 0);
+    let items: Vec<TrackImportItem> = if !needs_cid {
+        parsed_items
+    } else {
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, mut item) in parsed_items.into_iter().enumerate() {
+            if item.source == "bilibili" && !item.bvid.is_empty() && item.cid == 0 {
+                let bili = state.bili.clone();
+                let eff = effective.clone();
+                let sem_clone = Arc::clone(&sem);
+                tasks.spawn(async move {
+                    let _permit = sem_clone.acquire_owned().await;
+                    if let Ok(view) = bili.resolve_view(Some(&item.bvid), None, &eff).await {
+                        if let Some(first) = view.items.into_iter().next() {
+                            let preserve_page =
+                                item.collection_id.is_some() && item.page > 1;
+                            let prev_album = item.album.clone();
+                            item.source = first.source;
+                            item.bvid = first.bvid;
+                            item.cid = first.cid;
+                            if !preserve_page {
+                                item.page = first.page;
+                            }
+                            if item.title.is_empty() || item.title == "Untitled" {
+                                item.title = first.title;
+                            } else if item.collection_id.is_none() {
+                                item.title = first.title;
+                            }
+                            if item.artist.is_empty() || item.artist == "Unknown" {
+                                item.artist = first.artist;
+                            } else if item.collection_id.is_none() {
+                                item.artist = first.artist;
+                            }
+                            item.album = if !prev_album.trim().is_empty() {
+                                prev_album
+                            } else {
+                                first.album.unwrap_or_default()
+                            };
+                            if item.cover.is_empty() || item.collection_id.is_none() {
+                                item.cover = first.cover;
+                            }
+                            if item.duration <= 0 || item.collection_id.is_none() {
+                                item.duration = first.duration;
+                            }
+                            if item.source_url.is_empty() || item.collection_id.is_none() {
+                                item.source_url = first.source_url;
+                            }
+                        }
+                    }
+                    (idx, item)
+                });
+            } else {
+                tasks.spawn(async move { (idx, item) });
             }
         }
-        items.push(item);
-    }
+        let mut ordered = Vec::with_capacity(raw_items.len());
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(pair) = joined {
+                ordered.push(pair);
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        ordered.into_iter().map(|(_, item)| item).collect()
+    };
 
     let result = {
         let mut store = lock_unpoison(&state.store);

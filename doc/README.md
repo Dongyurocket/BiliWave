@@ -6,7 +6,7 @@
 
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
-- [GLOSSARY.md](../GLOSSARY.md) — Windows 与 Android 双端共享领域术语表（含三列表与 4 态播放模式定义）
+- [GLOSSARY.md](../GLOSSARY.md) — Windows / macOS / Android 跨端共享领域术语表（含三列表与 4 态播放模式定义）
 - [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.0.0` → `[Unreleased]`）
 
 ## 架构决策（ADR）与交付记录
@@ -15,7 +15,7 @@
   - [ADR-001-route-b-shared-rust-core.md](adr/ADR-001-route-b-shared-rust-core.md) — 路线 B 共享 Rust 核心与端原生轻壳
   - [ADR-002-api-and-library-contract-compatibility.md](adr/ADR-002-api-and-library-contract-compatibility.md) — 38 路由冻结与 `library.json` v1 兼容契约
   - [ADR-003-local-security-and-credential-seam.md](adr/ADR-003-local-security-and-credential-seam.md) — 本地服务安全边界与凭据抽象接缝
-  - [ADR-004-data-dirs-and-packaging-policy.md](adr/ADR-004-data-dirs-and-packaging-policy.md) — 数据目录布局与双端分发策略
+  - [ADR-004-data-dirs-and-packaging-policy.md](adr/ADR-004-data-dirs-and-packaging-policy.md) — 数据目录布局与三端分发/签名策略
 - `doc/changes/` — 里程碑交付与实测数据：
   - [2026-12-22-route-b-v2-delivery.md](changes/2026-12-22-route-b-v2-delivery.md) — BiliWave v2.0.0（路线 B）双端实施与实测验收记录
 
@@ -23,7 +23,7 @@
 
 ### 进行中
 
-- （当前无进行中专题规划）
+- [2026-12-24-collaborator-merge-and-macos-release-plan.md](plan/2026-12-24-collaborator-merge-and-macos-release-plan.md) — BiliWave v3.1.0 合作者成果合并吸收与 macOS 正式版发布计划（代码与自动化流水线 Batch M1–M5 及 M6 文档/ADR 同步已全部落地并完成 Windows 侧全量离线验收；待 macOS CI / 实机跑通后归档发版）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
 

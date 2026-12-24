@@ -11,6 +11,7 @@
     fmtViews,
     escapeHtml,
     looksLikeVideoInput,
+    isMacPlatform,
     debounce,
     showToast,
     prefersReducedMotion,
@@ -25,10 +26,36 @@
   } = window.BiliWaveCore;
 
   const {
-    closeModal,
-    closeTopModal,
     isAnyModalOpen,
   } = window.BiliWaveModals;
+
+  const modalCanCloseGuards = new Map();
+
+  function canCloseModal(id) {
+    const guard = modalCanCloseGuards.get(id);
+    return typeof guard === "function" ? !!guard() : true;
+  }
+
+  function isTopModalCloseBlocked() {
+    for (const [id, guard] of modalCanCloseGuards.entries()) {
+      const el = $(id);
+      if (el && el.style.display && el.style.display !== "none" && !guard()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function closeModal(id, opts = {}) {
+    if (!opts?.force && !canCloseModal(id)) return false;
+    window.BiliWaveModals.closeModal(id);
+    return true;
+  }
+
+  function closeTopModal() {
+    if (isTopModalCloseBlocked()) return false;
+    return window.BiliWaveModals.closeTopModal();
+  }
 
   function syncModalBackground() {
     const blocked = isAnyModalOpen();
@@ -38,14 +65,34 @@
   }
 
   function registerModal(id, options = {}) {
+    const hasCanClose = typeof options.canClose === "function";
+    if (hasCanClose) {
+      modalCanCloseGuards.set(id, options.canClose);
+    } else {
+      modalCanCloseGuards.delete(id);
+    }
+    const { canClose, ...restOptions } = options;
+    const passBackdropToBase = !hasCanClose && restOptions.closeOnBackdrop !== false;
     // 遮罩、Escape 和关闭按钮共用此回调，在弹窗栈恢复焦点前解除 inert。
     window.BiliWaveModals.registerModal(id, {
-      ...options,
+      ...restOptions,
+      closeOnBackdrop: passBackdropToBase,
       onClose() {
         syncModalBackground();
         options.onClose?.();
       },
     });
+    if (hasCanClose && restOptions.closeOnBackdrop !== false) {
+      const el = $(id);
+      if (el && !el.dataset.guardedBackdropBound) {
+        el.dataset.guardedBackdropBound = "1";
+        el.addEventListener("click", (e) => {
+          if (e.target === el) {
+            closeModal(id);
+          }
+        });
+      }
+    }
   }
 
   function openModal(id, show = window.BiliWaveModals.openModal) {
@@ -1540,16 +1587,96 @@
     }
   }
 
+  function getPlatformCopy(mac = isMacPlatform()) {
+    if (mac) {
+      return {
+        isMac: true,
+        ytDlpTitleHtml: `外部 <code>yt-dlp</code> 路径（可选）`,
+        ytDlpPlaceholder: "例如：/opt/homebrew/bin/yt-dlp（留空禁用）",
+        ytDlpAriaLabel: "外部 yt-dlp 路径",
+        ytDlpHintReadyHtml: `<span class="sb-status-ok">已就绪</span>：外部 <code>yt-dlp</code> 可用，已支持解析 YouTube 等非 B 站链接。`,
+        ytDlpHintInvalidHtml: `<span class="sb-status-warn">未生效</span>：当前配置的路径无效或文件不可执行，请检查后重新保存。`,
+        ytDlpHintEmptyHtml: `配置本机 <code>yt-dlp</code> 可执行文件路径（如 <code>/opt/homebrew/bin/yt-dlp</code>）后，可解析 YouTube 等非 B 站外部链接（留空表示未启用）。`,
+        desktopShortcutsTitle: "全局后台快捷键（Control+Option+Space / ← / →）",
+        desktopTrayDesc: "开启后点击关闭按钮将继续在后台播放，点击顶部菜单栏图标或 Dock 图标可恢复主界面。",
+        trayFirstTimeFallback: "BiliWave 已最小化到菜单栏继续后台播放，点击顶部菜单栏图标或 Dock 图标可恢复主界面。",
+        importShortcutHint: "支持：单曲 / 多P / 合集(collectiondetail·lists·favlist) / 多行 BV 批量（多行 ⌘+Enter 解析）",
+      };
+    }
+    return {
+      isMac: false,
+      ytDlpTitleHtml: `外部 <code>yt-dlp.exe</code> 路径（可选）`,
+      ytDlpPlaceholder: "例如：C:\\Tools\\yt-dlp.exe（留空禁用）",
+      ytDlpAriaLabel: "外部 yt-dlp.exe 路径",
+      ytDlpHintReadyHtml: `<span class="sb-status-ok">已就绪</span>：外部 <code>yt-dlp.exe</code> 可用，已支持解析 YouTube 等非 B 站链接。`,
+      ytDlpHintInvalidHtml: `<span class="sb-status-warn">未生效</span>：当前配置的路径无效或非 <code>.exe</code> 可执行文件，请检查后重新保存。`,
+      ytDlpHintEmptyHtml: `配置本机 <code>yt-dlp.exe</code> 可执行文件路径后，可解析 YouTube 等非 B 站外部链接（出于安全限制仅支持 <code>.exe</code>，留空表示未启用）。`,
+      desktopShortcutsTitle: "全局后台快捷键（Ctrl+Alt+Space / ← / →）",
+      desktopTrayDesc: "开启后点击关闭按钮将继续在后台播放，右键右下角托盘图标可彻底退出。",
+      trayFirstTimeFallback: "BiliWave 已最小化到系统托盘继续后台播放，点击右下角托盘图标可恢复主界面。",
+      importShortcutHint: "支持：单曲 / 多P / 合集(collectiondetail·lists·favlist) / 多行 BV 批量（多行 Ctrl+Enter 解析）",
+    };
+  }
+
+  function getUpdateUiCopy({ isMac = isMacPlatform(), isPortable = false } = {}) {
+    if (isMac) {
+      return {
+        packageLabel: isPortable ? "macOS 便携版 (.dmg)" : "macOS 安装镜像 (.dmg)",
+        downloadedBtnLabel: isPortable ? "在 Finder 中显示" : "挂载 .dmg 安装更新",
+        readyHint: isPortable
+          ? "更新镜像已下载并通过校验。点击「在 Finder 中显示」定位 .dmg 文件；挂载后请先退出 BiliWave，再将新版 BiliWave.app 替换当前位置，注意保留同级 portable.flag 与 ./data。"
+          : "更新镜像已下载并通过校验。点击「挂载 .dmg 安装更新」将打开 .dmg，请将 BiliWave.app 拖入应用程序目录覆盖更新，曲库与登录态会自动保留。",
+        launchToast: isPortable
+          ? "已校验并在 Finder 中定位 .dmg，请退出 BiliWave 后将新版 BiliWave.app 替换当前位置并保留 portable.flag 与 ./data"
+          : "已校验并挂载 .dmg，请将 BiliWave.app 拖入应用程序目录覆盖更新",
+      };
+    }
+    return {
+      packageLabel: isPortable ? "便携版 (.zip)" : "安装版 (.exe)",
+      downloadedBtnLabel: isPortable ? "打开所在文件夹" : "立即安装并重启",
+      readyHint: isPortable
+        ? "便携版压缩包已下载至下载目录。点击「打开所在文件夹」定位文件；请先关闭 BiliWave 再解压覆盖，注意保留 ./data 与 portable.flag。"
+        : "安装包已下载并通过校验。点击「立即安装并重启」将启动安装程序并自动退出当前应用，曲库与登录态会自动保留。",
+      launchToast: isPortable
+        ? "已打开更新包所在文件夹，请关闭程序后解压覆盖并保留 ./data"
+        : "正在启动安装程序并退出 BiliWave…",
+    };
+  }
+
+  function applyPlatformAdaptiveCopy(mac = isMacPlatform()) {
+    const copy = getPlatformCopy(mac);
+    const ytTitle = $("ytDlpTitle");
+    if (ytTitle) ytTitle.innerHTML = copy.ytDlpTitleHtml;
+    const ytInput = $("ytDlpPathInput");
+    if (ytInput) {
+      ytInput.placeholder = copy.ytDlpPlaceholder;
+      ytInput.setAttribute("aria-label", copy.ytDlpAriaLabel);
+    }
+    const scTitle = $("desktopShortcutsTitle");
+    if (scTitle) scTitle.textContent = copy.desktopShortcutsTitle;
+    const trayDesc = $("desktopTrayDesc");
+    if (trayDesc) trayDesc.textContent = copy.desktopTrayDesc;
+    const importHint = $("importShortcutHint");
+    if (importHint) importHint.textContent = copy.importShortcutHint;
+    if (mac) {
+      document.querySelectorAll("#shortcutModal kbd[data-mac-kbd]").forEach((el) => {
+        el.textContent = el.dataset.macKbd;
+      });
+    }
+    updateYtDlpStatusHint();
+  }
+
   function updateYtDlpStatusHint() {
     const hint = $("ytDlpStatusHint");
     if (!hint) return;
+    const copy = getPlatformCopy();
     const configuredPath = (state.settings.ytDlpPath || "").trim();
     if (state.capabilities.ytDlpConfigured) {
-      hint.innerHTML = `<span class="sb-status-ok">已就绪</span>：外部 <code>yt-dlp.exe</code> 可用，已支持解析 YouTube 等非 B 站链接。`;
+      hint.innerHTML = copy.ytDlpHintReadyHtml;
     } else if (configuredPath) {
-      hint.innerHTML = `<span class="sb-status-warn">未生效</span>：当前配置的路径无效或非 <code>.exe</code> 可执行文件，请检查后重新保存。`;
+      hint.innerHTML = copy.ytDlpHintInvalidHtml;
     } else {
-      hint.innerHTML = `配置本机 <code>yt-dlp.exe</code> 可执行文件路径后，可解析 YouTube 等非 B 站外部链接（出于安全限制仅支持 <code>.exe</code>，留空表示未启用）。`;
+      hint.innerHTML = copy.ytDlpHintEmptyHtml;
     }
   }
 
@@ -1599,7 +1726,32 @@
     return result;
   }
 
+  function isCrossBvCollectionTrack(track) {
+    return !!(track && String(track.collectionId || "").trim());
+  }
+
+  function formatTrackLibrarySubtitle(track, albumHint = "") {
+    if (!track) return "";
+    const artist = String(track.artist || "");
+    const bvid = String(track.bvid || "").trim();
+    const showPartPage = !isCrossBvCollectionTrack(track) && Number(track.page) > 1;
+    const bvidPart = bvid ? ` · ${bvid}${showPartPage ? ` P${track.page}` : ""}` : "";
+    const albumPart = albumHint ? ` · 合集：${albumHint}` : "";
+    return `${artist}${bvidPart}${albumPart}`;
+  }
+
+  function formatQueueTrackSubtitle(track) {
+    if (!track) return "";
+    const artist = String(track.artist || "");
+    const showPartPage = !isCrossBvCollectionTrack(track) && Number(track.page) > 1;
+    if (showPartPage) {
+      return artist ? `P${track.page} · ${artist}` : `P${track.page}`;
+    }
+    return artist;
+  }
+
   function playbackSubtitle(track) {
+    if (isCrossBvCollectionTrack(track)) return track.artist;
     const multiPart = track.page > 1 || track.isMultiPart || multiPartBvids.has(track.bvid);
     return track.isPreview && track.page > 0 && multiPart
       ? `P${track.page} · ${track.artist}`
@@ -3393,6 +3545,10 @@
     $("recommendSection").classList.toggle("fav-feed", isFav);
     $("headerControls").style.display = isDiscover ? "none" : "flex";
     $("favControls").style.display = isFav ? "flex" : "none";
+    const hasCollectedFavs = state.favFolders.some((f) => !!f.kind);
+    if ($("favCategoryBar")) {
+      $("favCategoryBar").style.display = isFav && hasCollectedFavs ? "flex" : "none";
+    }
     $("favStrip").style.display = isFav && state.favFolders.length ? "flex" : "none";
     $("favBatchBar").style.display = isFav && state.favSelectMode ? "flex" : "none";
     $("recommendControls").style.display = isRec ? "flex" : "none";
@@ -3653,7 +3809,7 @@
                 <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M13.8 3.6a1.8 1.8 0 0 1 2.6 2.6L7.2 15.4l-3.4.8.8-3.4 9.2-9.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
               </button>
             </div>
-            <div class="tr-artist">${escapeHtml(t.artist)}${t.bvid ? ` · ${escapeHtml(t.bvid)}${t.page > 1 ? ` P${t.page}` : ""}` : ""}${unit.albumHint ? ` · 合集：${escapeHtml(unit.albumHint)}` : ""}</div>
+            <div class="tr-artist">${escapeHtml(formatTrackLibrarySubtitle(t, unit.albumHint))}</div>
           </div>
         </div>
         <div class="tr-badges">
@@ -3806,7 +3962,7 @@
         </div>
         <div class="sq-meta">
           <div class="sq-t">${escapeHtml(qt.title)}</div>
-          <div class="sq-a">${escapeHtml(qt.artist)}</div>
+          <div class="sq-a">${escapeHtml(formatQueueTrackSubtitle(qt))}</div>
         </div>
         <span class="sq-dur">${qt.duration ? fmtTime(qt.duration) : ""}</span>
         <button class="sq-remove-btn" type="button" data-qremove="${idx}" title="从播放队列移出" aria-label="从播放队列移出 ${escapeHtml(qt.title)}">×</button>
@@ -6018,7 +6174,9 @@
   function initialFavState() {
     return {
       favFolders: [],
+      favCategory: "all",
       favSelectedFolderId: null,
+      favSelectedFolderKind: "",
       favItems: [],
       favPage: 0,
       favHasMore: false,
@@ -6035,13 +6193,20 @@
     ++favSeq;
     Object.assign(state, initialFavState());
     state.favExpired = expired;
+    if (typeof batchSubState !== "undefined") {
+      batchSubState.selectedKeys.clear();
+      batchSubState.filter = "";
+    }
     $("favCreatePl").checked = false;
     $("favStrip").replaceChildren();
     if (state.view === "bili_fav") renderStage();
   }
 
   function currentFavFolder() {
-    return state.favFolders.find((folder) => folder.id === state.favSelectedFolderId);
+    return state.favFolders.find((folder) =>
+      folder.id === state.favSelectedFolderId &&
+      (!state.favSelectedFolderKind || (folder.kind || "created") === state.favSelectedFolderKind)
+    ) || state.favFolders.find((folder) => folder.id === state.favSelectedFolderId);
   }
 
   function getVisibleFavItems() {
@@ -6100,11 +6265,15 @@
   async function loadFavFolders(force = false) {
     if (!state.settings.hasCookie || state.favExpired || state.favImporting) return;
     if (!force && state.favFolders.length) {
-      if (!state.favPage && !state.favLoading) return loadFavItems(state.favSelectedFolderId);
+      if (!state.favPage && !state.favLoading) {
+        const cur = currentFavFolder();
+        return loadFavItems(state.favSelectedFolderId, false, cur?.kind || "");
+      }
       return;
     }
     const seq = ++favSeq;
     const previousId = state.favSelectedFolderId;
+    const previousKind = state.favSelectedFolderKind;
     setFavSelectMode(false);
     state.favLoading = true;
     state.favError = "";
@@ -6114,12 +6283,20 @@
     state.favHasMore = false;
     renderStage();
     try {
-      const res = await api("/api/fav/folders");
+      const res = await api("/api/fav/folders?include_collected=1");
       if (seq !== favSeq) return;
-      state.favFolders = res.folders || [];
-      const folder = state.favFolders.find((f) => f.id === previousId) || state.favFolders[0];
-      if (folder) return loadFavItems(folder.id);
+      const created = res.folders || [];
+      const collected = res.collectedFolders || [];
+      state.favFolders = [...created, ...collected];
+      if (state.favCategory === "collected" && !collected.length) {
+        state.favCategory = "all";
+      }
+      const folder = state.favFolders.find((f) =>
+        f.id === previousId && (!previousKind || (f.kind || "created") === previousKind)
+      ) || state.favFolders.find((f) => !f.invalid) || state.favFolders[0];
+      if (folder) return loadFavItems(folder.id, false, folder.kind || "");
       state.favSelectedFolderId = null;
+      state.favSelectedFolderKind = "";
       state.favLoading = false;
       renderStage();
     } catch (err) {
@@ -6127,13 +6304,17 @@
     }
   }
 
-  async function loadFavItems(folderId, append = false) {
+  async function loadFavItems(folderId, append = false, explicitKind = "") {
     if (state.favImporting || !state.settings.hasCookie) return;
     if (append && (state.favLoading || !state.favHasMore)) return;
     const seq = ++favSeq;
+    const targetFolder = state.favFolders.find((f) =>
+      f.id === folderId && (!explicitKind || (f.kind || "") === explicitKind)
+    ) || state.favFolders.find((f) => f.id === folderId);
     if (!append) {
       setFavSelectMode(false);
       state.favSelectedFolderId = folderId;
+      state.favSelectedFolderKind = explicitKind || targetFolder?.kind || "";
       state.favItems = [];
       state.favPage = 0;
       state.favHasMore = false;
@@ -6144,7 +6325,15 @@
     state.favError = "";
     renderStage();
     try {
-      const res = await api(`/api/fav/items?media_id=${encodeURIComponent(folderId)}&page=${page}`);
+      const kindToUse = explicitKind || state.favSelectedFolderKind || targetFolder?.kind || "";
+      let reqUrl = `/api/fav/items?media_id=${encodeURIComponent(folderId)}&page=${page}`;
+      if (kindToUse === "season") {
+        reqUrl += "&kind=season";
+        if (targetFolder?.upperMid) {
+          reqUrl += `&mid=${encodeURIComponent(targetFolder.upperMid)}`;
+        }
+      }
+      const res = await api(reqUrl);
       if (seq !== favSeq) return;
       const merged = mergeDiscoverItems(state.favItems, res.items);
       state.favHasMore = !!res.hasMore && (!append || merged.length > state.favItems.length);
@@ -6180,40 +6369,85 @@
     const folder = currentFavFolder();
     const visible = getVisibleFavItems();
     const busy = state.favLoading || state.favImporting;
-    $("heroKicker").textContent = "B 站个人收藏";
+    const isSeason = folder?.kind === "season";
+    const isCollected = !!folder?.kind;
+    $("heroKicker").textContent = isSeason
+      ? "我追的 B 站合集"
+      : isCollected
+        ? "我追的 B 站收藏夹"
+        : "B 站个人收藏与订阅合集";
     $("heroTitle").textContent = folder?.title || "B 站收藏夹";
+    const upperTag = folder?.upperName ? `UP：${folder.upperName} · ` : "";
     $("heroSub").textContent = !state.settings.hasCookie || state.favExpired
-      ? "登录 B 站账号后，可直接试听个人收藏夹或批量导入曲库"
+      ? "登录 B 站账号后，可直接试听或批量导入个人收藏夹与「我追的合集/收藏夹」"
       : folder
-        ? `已加载 ${state.favItems.length} 首有效视频（收藏夹共 ${folder.count} 项）· 已在曲库 ${state.favItems.filter(findLibraryTrackForItem).length} 首`
-        : state.favLoading ? "正在读取收藏夹…" : "";
+        ? `${upperTag}已加载 ${state.favItems.length} 首有效视频（共 ${folder.count} 项）· 已在曲库 ${state.favItems.filter(findLibraryTrackForItem).length} 首`
+        : state.favLoading ? "正在读取收藏夹与订阅合集…" : "";
     $("favPlayBtn").disabled = busy || !visible.length;
+    if ($("favImportWholeBtn")) {
+      $("favImportWholeBtn").disabled = busy || !folder || !!folder.invalid || folder.count <= 0;
+      $("favImportWholeBtn").textContent = isSeason ? "导入整套合集" : "导入整套";
+    }
+    if ($("favBatchFoldersBtn")) {
+      $("favBatchFoldersBtn").disabled = busy || !state.settings.hasCookie || state.favExpired || !state.favFolders.length;
+    }
     $("favSelectBtn").disabled = busy || !state.favItems.length;
-    $("favSelectBtn").textContent = state.favSelectMode ? "退出多选" : "批量导入";
+    $("favSelectBtn").textContent = state.favSelectMode ? "退出多选" : "多选单曲";
     $("favSelectBtn").setAttribute("aria-pressed", String(state.favSelectMode));
     $("favRefreshBtn").disabled = busy || !state.settings.hasCookie || state.favExpired;
     if (state.favSelectMode) syncFavBatchBar();
 
+    const createdList = state.favFolders.filter((f) => !f.kind);
+    const collectedList = state.favFolders.filter((f) => !!f.kind);
+    if (!collectedList.length && state.favCategory === "collected") {
+      state.favCategory = "all";
+    }
+    if ($("favCategoryBar")) {
+      $("favCategoryBar").style.display = collectedList.length ? "flex" : "none";
+      if ($("favCatCountAll")) $("favCatCountAll").textContent = `(${state.favFolders.length})`;
+      if ($("favCatCountCollected")) $("favCatCountCollected").textContent = `(${collectedList.length})`;
+      if ($("favCatCountCreated")) $("favCatCountCreated").textContent = `(${createdList.length})`;
+      document.querySelectorAll("#favCategoryBar [data-favcat]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.favcat === (state.favCategory || "all"));
+      });
+    }
+
+    const filteredFolders = state.favCategory === "collected"
+      ? collectedList
+      : state.favCategory === "created"
+        ? createdList
+        : state.favFolders;
+
     const strip = $("favStrip");
     const scrollLeft = strip.scrollLeft;
     strip.replaceChildren();
-    for (const entry of state.favFolders) {
+    for (const entry of filteredFolders) {
       const pill = document.createElement("button");
-      pill.className = entry === folder ? "up-pill active" : "up-pill";
-      pill.setAttribute("aria-pressed", String(entry === folder));
-      pill.textContent = `${entry.title} (${entry.count})`;
+      const active = entry === folder;
+      pill.className = `up-pill${active ? " active" : ""}${entry.invalid ? " is-invalid" : ""}`;
+      pill.setAttribute("aria-pressed", String(active));
+      if (entry.kind === "season") {
+        pill.innerHTML = `<span class="fav-pill-badge">合集</span>${escapeHtml(entry.title)} (${entry.count})`;
+      } else if (entry.kind === "collected_folder") {
+        pill.innerHTML = `<span class="fav-pill-badge">订阅</span>${escapeHtml(entry.title)} (${entry.count})`;
+      } else {
+        pill.textContent = `${entry.title} (${entry.count})`;
+      }
+      if (entry.upperName) {
+        pill.title = `${entry.title} · UP: ${entry.upperName} (${entry.count})`;
+      }
       pill.disabled = state.favImporting;
-      pill.onclick = () => loadFavItems(entry.id);
+      pill.onclick = () => loadFavItems(entry.id, false, entry.kind || "");
       strip.appendChild(pill);
     }
     strip.scrollLeft = scrollLeft;
 
     if (state.search.trim() && folder) {
       $("filterStatusBar").style.display = "flex";
-      $("filterStatusText").textContent = `收藏夹内筛选：${state.search.trim()} · ${visible.length} 首匹配`;
+      $("filterStatusText").textContent = `当前列表内筛选：${state.search.trim()} · ${visible.length} 首匹配`;
     }
     const [message, label, action] = favEmptyState();
-    renderCardsIntoRecommendGrid(visible, "正在读取收藏夹…", {
+    renderCardsIntoRecommendGrid(visible, "正在读取收藏夹与合集…", {
       loading: state.favLoading,
       selectionMode: state.favSelectMode,
       selectedKeys: state.favSelectedKeys,
@@ -6234,10 +6468,20 @@
 
   async function importFavSelection() {
     if (state.favImporting || state.favLoading || !state.favSelectMode) return;
-    const items = state.favItems.filter((item) => state.favSelectedKeys.has(buildPreviewTrackId(item.bvid, item.cid)));
-    if (!items.length) return;
+    const rawSelected = state.favItems.filter((item) => state.favSelectedKeys.has(buildPreviewTrackId(item.bvid, item.cid)));
+    if (!rawSelected.length) return;
     const revision = authRevision;
-    const folderTitle = currentFavFolder().title;
+    const folder = currentFavFolder();
+    const folderTitle = folder?.title || "收藏夹";
+    const items = folder?.kind === "season"
+      ? rawSelected.map((item, idx) => ({
+          ...item,
+          page: idx + 1,
+          album: folderTitle,
+          collectionId: `bili_season_${folder.id}`,
+          collectionTitle: folderTitle,
+        }))
+      : rawSelected;
     const createPl = $("favCreatePl").checked;
     let imported = false;
     state.favImporting = true;
@@ -6252,7 +6496,7 @@
       if (revision === authRevision) setFavSelectMode(false);
       await loadLibrary();
       if (revision !== authRevision) return;
-      showToast(`已从收藏夹导入 ${data.added.length} 首曲目${data.playlist ? "并创建歌单" : ""}`);
+      showToast(`已从${folder?.kind === "season" ? "合集" : "收藏夹"}导入 ${data.added.length} 首曲目${data.playlist ? "并创建歌单" : ""}`);
     } catch (err) {
       if (revision !== authRevision) return;
       const action = imported ? "已导入，曲库刷新失败" : "导入失败";
@@ -6264,6 +6508,344 @@
         if (revision !== authRevision && !state.favFolders.length) loadFavFolders(true);
       }
     }
+  }
+
+  function favFolderCompositeKey(folder) {
+    return `${folder.kind || "created"}:${folder.id}`;
+  }
+
+  async function fetchAllItemsForFolderEntry(folder) {
+    let url = `/api/fav/items?media_id=${encodeURIComponent(folder.id)}&all=1`;
+    if (folder.kind === "season") {
+      url += "&kind=season";
+      if (folder.upperMid) url += `&mid=${encodeURIComponent(folder.upperMid)}`;
+    } else if (folder.kind) {
+      url += `&kind=${encodeURIComponent(folder.kind)}`;
+    }
+    const res = await api(url);
+    return Array.isArray(res?.items) ? res.items : [];
+  }
+
+  async function importWholeCurrentFavFolder() {
+    const folder = currentFavFolder();
+    if (!folder || state.favImporting || state.favLoading) return;
+    if (folder.invalid || folder.count <= 0) {
+      return showToast("该合集或收藏夹为空或已失效");
+    }
+    const revision = authRevision;
+    const btn = $("favImportWholeBtn");
+    state.favImporting = true;
+    renderStage();
+    await withBusy(btn, "拉取整套中…", async () => {
+      try {
+        const allItems = await fetchAllItemsForFolderEntry(folder);
+        if (revision !== authRevision) return;
+        if (!allItems.length) {
+          showToast("未获取到有效音频条目");
+          return;
+        }
+        const colPrefix = folder.kind === "season" ? "bili_season" : "bili_fav";
+        const colId = `${colPrefix}_${folder.id}`;
+        const colTitle = (folder.title || "B站合集").trim();
+        const enriched = allItems.map((item, idx) => ({
+          ...item,
+          page: idx + 1,
+          album: colTitle,
+          collectionId: colId,
+          collectionTitle: colTitle,
+        }));
+        const data = await api("/api/tracks/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: enriched, newPlaylistName: null }),
+        });
+        if (revision !== authRevision) return;
+        await loadLibrary();
+        if (revision !== authRevision) return;
+        showToast(`已整套导入《${colTitle}》共 ${data.added.length} 首（已收拢为曲库合集）`);
+      } catch (err) {
+        if (revision !== authRevision) return;
+        showToast(`整套导入失败：${err.message}`);
+      } finally {
+        state.favImporting = false;
+        if (state.view === "bili_fav") {
+          if (revision === authRevision) {
+            renderStage();
+          } else if (state.settings.hasCookie && !state.favExpired && !state.favFolders.length) {
+            loadFavFolders(true);
+          }
+        }
+      }
+    });
+  }
+
+  const batchSubState = {
+    tab: "collected",
+    filter: "",
+    selectedKeys: new Set(),
+    running: false,
+    loadingDirs: false,
+  };
+
+  function getBatchSubVisibleFolders() {
+    const q = batchSubState.filter.trim().toLowerCase();
+    return state.favFolders.filter((folder) => {
+      if (batchSubState.tab === "collected" && !folder.kind) return false;
+      if (batchSubState.tab === "created" && !!folder.kind) return false;
+      if (!q) return true;
+      return [folder.title, folder.upperName]
+        .some((v) => String(v || "").toLowerCase().includes(q));
+    });
+  }
+
+  function syncBatchSubSummaryUI() {
+    let selectedFolders = 0;
+    let totalTracks = 0;
+    for (const folder of state.favFolders) {
+      if (batchSubState.selectedKeys.has(favFolderCompositeKey(folder)) && !folder.invalid && folder.count > 0) {
+        selectedFolders++;
+        totalTracks += Number(folder.count || 0);
+      }
+    }
+    if ($("batchSubSummary")) {
+      $("batchSubSummary").textContent = `已选 ${selectedFolders} 个 · 约 ${totalTracks} 首`;
+    }
+    if ($("confirmBatchSubscribedBtn") && !batchSubState.running) {
+      $("confirmBatchSubscribedBtn").disabled = selectedFolders === 0 || batchSubState.loadingDirs;
+      $("confirmBatchSubscribedBtn").textContent = selectedFolders > 0
+        ? `批量导入 (${selectedFolders} 个)`
+        : "开始批量导入";
+    }
+    if ($("closeBatchSubscribedModalBtn")) {
+      $("closeBatchSubscribedModalBtn").disabled = !!batchSubState.running;
+    }
+    if ($("cancelBatchSubscribedBtn")) {
+      $("cancelBatchSubscribedBtn").disabled = !!batchSubState.running;
+    }
+  }
+
+  function renderBatchSubscribedModal() {
+    document.querySelectorAll("#batchSubTabGroup [data-bsubtab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.bsubtab === batchSubState.tab);
+    });
+    const listEl = $("batchSubList");
+    if (!listEl) return;
+    listEl.replaceChildren();
+
+    if (batchSubState.loadingDirs) {
+      listEl.innerHTML = `<div class="batch-sub-empty">正在读取你的 B 站收藏夹与「我追的合集/收藏夹」…</div>`;
+      syncBatchSubSummaryUI();
+      return;
+    }
+
+    const visible = getBatchSubVisibleFolders();
+    if (!visible.length) {
+      const emptyMsg = !state.favFolders.length
+        ? "当前账号下暂无收藏夹或订阅合集"
+        : batchSubState.tab === "collected"
+          ? "暂无订阅的「我追的合集/收藏夹」，可切换到「全部」查看自建收藏夹"
+          : "没有匹配的合集或收藏夹";
+      listEl.innerHTML = `<div class="batch-sub-empty">${escapeHtml(emptyMsg)}</div>`;
+      syncBatchSubSummaryUI();
+      return;
+    }
+
+    for (const folder of visible) {
+      const key = favFolderCompositeKey(folder);
+      const disabled = !!folder.invalid || folder.count <= 0 || batchSubState.running;
+      const checked = !folder.invalid && folder.count > 0 && batchSubState.selectedKeys.has(key);
+      const row = document.createElement("label");
+      row.className = `batch-sub-item${checked ? " is-selected" : ""}${disabled ? " is-disabled" : ""}`;
+      const badgeClass = folder.kind === "season"
+        ? "batch-sub-kind is-season"
+        : folder.kind === "collected_folder"
+          ? "batch-sub-kind is-collected"
+          : "batch-sub-kind";
+      const badgeLabel = folder.kind === "season"
+        ? "合集"
+        : folder.kind === "collected_folder"
+          ? "订阅夹"
+          : "自建夹";
+      const subText = folder.invalid
+        ? "该合集已失效"
+        : folder.upperName
+          ? `UP 主：${folder.upperName}`
+          : (folder.kind ? "订阅列表" : "我创建的收藏夹");
+
+      row.innerHTML = `
+        <input type="checkbox" class="batch-sub-cb" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""} />
+        <span class="${badgeClass}">${badgeLabel}</span>
+        <div class="batch-sub-main">
+          <div class="batch-sub-title">${escapeHtml(folder.title)}</div>
+          <div class="batch-sub-meta">${escapeHtml(subText)}</div>
+        </div>
+        <span class="batch-sub-count">${folder.count} 首</span>
+      `;
+      const cb = row.querySelector(".batch-sub-cb");
+      cb.onchange = () => {
+        if (disabled) return;
+        if (cb.checked) batchSubState.selectedKeys.add(key);
+        else batchSubState.selectedKeys.delete(key);
+        row.classList.toggle("is-selected", cb.checked);
+        syncBatchSubSummaryUI();
+      };
+      listEl.appendChild(row);
+    }
+    syncBatchSubSummaryUI();
+  }
+
+  async function reloadBatchSubscribedFolders() {
+    if (batchSubState.running || batchSubState.loadingDirs) return false;
+    if (!state.settings.hasCookie || state.favExpired) return false;
+    const revision = authRevision;
+    batchSubState.loadingDirs = true;
+    renderBatchSubscribedModal();
+    try {
+      const res = await api("/api/fav/folders?include_collected=1");
+      if (revision !== authRevision) return false;
+      state.favFolders = [...(res.folders || []), ...(res.collectedFolders || [])];
+      return true;
+    } catch (err) {
+      if (revision !== authRevision) return false;
+      showToast(`刷新目录失败：${err.message}`);
+      return false;
+    } finally {
+      batchSubState.loadingDirs = false;
+      if (revision === authRevision) {
+        renderBatchSubscribedModal();
+      }
+    }
+  }
+
+  async function openBatchSubscribedModal() {
+    if (!state.settings.hasCookie || state.favExpired) {
+      closeModal("importModal");
+      openLoginModal(false);
+      showToast("请先登录 B 站账号，即可一键读取「我追的合集/收藏夹」");
+      return;
+    }
+    const revision = authRevision;
+    closeModal("importModal");
+    batchSubState.filter = "";
+    if ($("batchSubFilterInput")) $("batchSubFilterInput").value = "";
+    if ($("batchSubProgress")) $("batchSubProgress").style.display = "none";
+    openModal("batchSubscribedModal");
+
+    if (!state.favFolders.length) {
+      await reloadBatchSubscribedFolders();
+      if (revision !== authRevision) return;
+    }
+    const hasCollected = state.favFolders.some((f) => !!f.kind);
+    batchSubState.tab = hasCollected ? "collected" : "all";
+    renderBatchSubscribedModal();
+  }
+
+  async function confirmBatchSubscribedImport() {
+    if (batchSubState.running) return;
+    const targets = state.favFolders.filter((folder) =>
+      !folder.invalid && folder.count > 0 && batchSubState.selectedKeys.has(favFolderCompositeKey(folder))
+    );
+    if (!targets.length) return showToast("请至少勾选 1 个合集或收藏夹");
+
+    const revision = authRevision;
+    const foldAsCollection = !!$("batchSubFoldCollection")?.checked;
+    const createPlaylists = !!$("batchSubCreatePlaylists")?.checked;
+    const progWrap = $("batchSubProgress");
+    const progFill = $("batchSubProgressFill");
+    const progText = $("batchSubProgressText");
+
+    batchSubState.running = true;
+    if (progWrap) progWrap.style.display = "flex";
+    renderBatchSubscribedModal();
+
+    let importedFolders = 0;
+    let importedTracks = 0;
+    const failedNames = [];
+    let abortedByAuth = false;
+
+    await withBusy($("confirmBatchSubscribedBtn"), "批量导入中…", async () => {
+      try {
+        for (let i = 0; i < targets.length; i++) {
+          if (revision !== authRevision) {
+            abortedByAuth = true;
+            break;
+          }
+          const folder = targets[i];
+          const pct = Math.round((i / targets.length) * 100);
+          if (progFill) progFill.style.width = `${pct}%`;
+          if (progText) {
+            progText.textContent = `正在拉取并导入 (${i + 1} / ${targets.length})：《${folder.title}》（共 ${folder.count} 项）…`;
+          }
+          try {
+            const rawItems = await fetchAllItemsForFolderEntry(folder);
+            if (revision !== authRevision) {
+              abortedByAuth = true;
+              break;
+            }
+            if (!rawItems.length) {
+              failedNames.push(`${folder.title}(空)`);
+              continue;
+            }
+            const colPrefix = folder.kind === "season" ? "bili_season" : "bili_fav";
+            const colId = `${colPrefix}_${folder.id}`;
+            const colTitle = (folder.title || "B站合集").trim();
+            const payloadItems = foldAsCollection
+              ? rawItems.map((item, idx) => ({
+                  ...item,
+                  page: idx + 1,
+                  album: colTitle,
+                  collectionId: colId,
+                  collectionTitle: colTitle,
+                }))
+              : rawItems;
+            const res = await api("/api/tracks/import", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                items: payloadItems,
+                newPlaylistName: createPlaylists ? colTitle.slice(0, 28) : null,
+              }),
+            });
+            if (revision !== authRevision) {
+              abortedByAuth = true;
+              break;
+            }
+            importedFolders++;
+            importedTracks += (res?.added?.length || payloadItems.length);
+          } catch (err) {
+            if (revision !== authRevision) {
+              abortedByAuth = true;
+              break;
+            }
+            failedNames.push(folder.title);
+          }
+        }
+        if (abortedByAuth || revision !== authRevision) {
+          return;
+        }
+        if (progFill) progFill.style.width = "100%";
+        await loadLibrary();
+        if (revision !== authRevision) return;
+        batchSubState.selectedKeys.clear();
+        batchSubState.running = false;
+        closeModal("batchSubscribedModal", { force: true });
+        if (importedFolders > 0) {
+          const failNote = failedNames.length ? `（${failedNames.length} 个跳过/失败）` : "";
+          showToast(`已批量添加 ${importedFolders} 个合集/收藏夹，共 ${importedTracks} 首曲目${failNote}`);
+        } else {
+          showToast(`批量添加未成功：${failedNames.join("、") || "无有效条目"}`);
+        }
+      } finally {
+        batchSubState.running = false;
+        if (progWrap) progWrap.style.display = "none";
+        syncBatchSubSummaryUI();
+        if (revision !== authRevision) {
+          closeModal("batchSubscribedModal", { force: true });
+        } else if (state.view === "bili_fav") {
+          renderStage();
+        }
+      }
+    });
   }
 
   // ===================== Track Actions, Trim & Modals =====================
@@ -6494,13 +7076,16 @@
   };
   $("trimResetBtn").onclick = () => saveTrackTrim(0, 0);
 
-  // Import Flow (L-02 unified img_proxy + W-08 withBusy)
+  // Import Flow (L-02 unified img_proxy + W-08 withBusy + Season/Fav/Batch resolve)
   function openImportModal(prefill = "", opts = {}) {
     openModal("importModal");
     $("resolvePreview").style.display = "none";
     $("resolveStatus").style.display = "none";
+    if ($("rpSeasonSwitchBar")) $("rpSeasonSwitchBar").style.display = "none";
     $("modalUrlInput").value = prefill;
     state.resolvedBatch = null;
+    state.resolvedPrimaryVideo = null;
+    state.showingSeasonFromVideo = false;
     // 「检查并补齐分 P」：记录已在库的 bvid，解析后自动标注已入库分 P 并只勾选新增。
     state.importPendingOptions = opts && typeof opts === "object" ? { ...opts } : null;
     const sel = $("rpTargetPlaylist");
@@ -6512,7 +7097,12 @@
       sel.appendChild(opt);
     });
     setTimeout(() => $("modalUrlInput").focus(), 40);
-    if (prefill) resolveInputUrl(prefill);
+    if (opts?.preResolved) {
+      state.resolvedPrimaryVideo = opts.preResolved;
+      renderResolvedBatchPreview(opts.preResolved);
+    } else if (prefill) {
+      resolveInputUrl(prefill);
+    }
   }
 
   /** 已入库的同 bvid 分 P 索引（用于导入弹窗标注与增量追更）。 */
@@ -6528,6 +7118,139 @@
     return index;
   }
 
+  function matchesCollectionKind(kind) {
+    return kind === "season" || kind === "fav" || kind === "series";
+  }
+
+  function renderResolvedBatchPreview(res, parentSeasonHolder = null) {
+    state.resolvedBatch = res;
+    if (parentSeasonHolder) {
+      state.resolvedPrimaryVideo = parentSeasonHolder;
+    }
+    const st = $("resolveStatus");
+    if (st) st.style.display = "none";
+
+    // 若单视频携带所属 ugc_season 合集，提供一键切换导入整套合集按钮
+    const switchBar = $("rpSeasonSwitchBar");
+    const switchText = $("rpSeasonSwitchText");
+    const switchBtn = $("rpSeasonSwitchBtn");
+    const holderWithSeason = state.resolvedPrimaryVideo?.season ? state.resolvedPrimaryVideo : (res.season ? res : null);
+    if (switchBar && switchText && switchBtn && holderWithSeason?.season) {
+      const seasonInfo = holderWithSeason.season;
+      switchBar.style.display = "flex";
+      if (state.showingSeasonFromVideo) {
+        switchText.textContent = `当前预览所属合集《${seasonInfo.title}》（共 ${seasonInfo.items.length} 首）`;
+        switchBtn.textContent = "切回仅当前视频";
+        switchBtn.onclick = () => {
+          state.showingSeasonFromVideo = false;
+          renderResolvedBatchPreview(holderWithSeason, holderWithSeason);
+        };
+      } else {
+        switchText.textContent = `检测到该视频属于合集《${seasonInfo.title}》（共 ${seasonInfo.items.length} 首）`;
+        switchBtn.textContent = "切换为导入整套合集";
+        switchBtn.onclick = () => {
+          state.showingSeasonFromVideo = true;
+          renderResolvedBatchPreview({
+            title: seasonInfo.title,
+            artist: seasonInfo.artist || holderWithSeason.artist,
+            cover: seasonInfo.cover || holderWithSeason.cover,
+            isMultiPart: seasonInfo.items.length > 1,
+            items: seasonInfo.items,
+            collectionId: seasonInfo.collectionId,
+            collectionKind: "season",
+          }, holderWithSeason);
+        };
+      }
+    } else if (switchBar) {
+      switchBar.style.display = "none";
+    }
+
+    $("rpTitle").textContent = res.title;
+    $("rpArtist").textContent = `${res.artist} · ${res.items.length} 首`;
+    const rpImg = $("rpCover");
+    const rpWrap = rpImg?.closest(".rp-cover-wrap");
+    if (res.cover) {
+      rpImg.classList.remove("img-broken");
+      if (rpWrap) rpWrap.classList.remove("is-fallback");
+      rpImg.src = mediaUrl(`/api/img_proxy?url=${encodeURIComponent(res.cover)}`);
+    } else {
+      rpImg.removeAttribute("src");
+      rpImg.classList.add("img-broken");
+      if (rpWrap) rpWrap.classList.add("is-fallback");
+    }
+    $("rpPartsHead").style.display = res.isMultiPart ? "flex" : "none";
+    $("rpPartsCount").textContent = res.items.length;
+    $("rpSelectAll").checked = true;
+    // DEC-3：多 P / 合集导入默认不再自动建同名歌单（用户确有需要可手动勾选）。
+    $("rpCreatePlaylist").checked = false;
+
+    const albumRow = $("rpAlbumRow");
+    const albumInput = $("rpAlbumInput");
+    const multiHint = $("rpMultiHint");
+    const isCrossBvCollection = !!res.collectionId || matchesCollectionKind(res.collectionKind);
+    const isBatchLinks = res.collectionKind === "batch";
+    const resolvedBvid = !isCrossBvCollection && !isBatchLinks ? (res.items[0]?.bvid || "") : "";
+    const existingParts = getLibraryPartsIndex(resolvedBvid);
+    const isRefill = !!state.importPendingOptions?.libraryBvid && !isCrossBvCollection && !isBatchLinks;
+
+    if (albumRow && albumInput) {
+      albumRow.style.display = res.isMultiPart ? "flex" : "none";
+      if (isBatchLinks) {
+        albumInput.value = "";
+        albumInput.placeholder = "可选：填写名称则收拢为 1 个合集，留空则按独立单曲导入";
+      } else {
+        albumInput.value = res.isMultiPart ? (res.title || "") : "";
+        albumInput.placeholder = "默认取合集或原视频标题，可自行修改";
+      }
+    }
+    if (multiHint) {
+      if (!res.isMultiPart) {
+        multiHint.style.display = "none";
+        multiHint.textContent = "";
+      } else if (isCrossBvCollection) {
+        multiHint.style.display = "block";
+        multiHint.textContent = `已解析整套 B 站${res.collectionKind === "fav" ? "收藏夹" : res.collectionKind === "series" ? "系列" : "合集"} · 共 ${res.items.length} 首，将自动归拢为 1 个可展开曲库合集。`;
+      } else if (isBatchLinks) {
+        multiHint.style.display = "block";
+        multiHint.textContent = `已批量解析多条链接 · 共 ${res.items.length} 首曲目；填写上方「合集名称」可收拢为 1 个合集，留空则分别作为独立单曲入库。`;
+      } else {
+        multiHint.style.display = "block";
+        multiHint.innerHTML = isRefill
+          ? `检测到多 P 合集 · 共 ${res.items.length} 集 · 已在库 ${existingParts.size ? new Set([...existingParts.values()].map((t) => t.id)).size : 0} 集，默认只勾选新增未入库的分 P。`
+          : `检测到多 P 合集 · 共 ${res.items.length} 集，将作为 1 个可展开合集加入曲库。`;
+      }
+    }
+
+    const listEl = $("rpPartsList");
+    listEl.innerHTML = "";
+    res.items.forEach((item, i) => {
+      const alreadyInLibrary = res.isMultiPart && (
+        (isCrossBvCollection || isBatchLinks)
+          ? !!findLibraryTrackForItem(item)
+          : (existingParts.has(Number(item.cid) || 0) || existingParts.has(`page:${Number(item.page)}`))
+      );
+      let checked;
+      if (!res.isMultiPart) checked = true;
+      else if (isRefill) checked = !alreadyInLibrary;
+      else checked = !res.requestedPage || item.page === res.requestedPage;
+      const prefix = res.isMultiPart
+        ? ((isBatchLinks || isCrossBvCollection) ? `${i + 1}. ` : `P${item.page} · `)
+        : "";
+      const row = document.createElement("label");
+      row.className = `rp-part-item${alreadyInLibrary ? " is-in-library" : ""}`;
+      row.innerHTML = `
+        <input type="checkbox" class="rp-part-cb" data-idx="${i}" ${checked ? "checked" : ""} ${alreadyInLibrary && isRefill ? "disabled" : ""} />
+        <span class="p-title">${prefix}${escapeHtml(item.title)}</span>
+        ${alreadyInLibrary ? `<span class="p-tag">已入库</span>` : ""}
+        <span class="p-dur">${fmtTime(item.duration)}</span>
+      `;
+      listEl.appendChild(row);
+    });
+    const enabledCbs = [...listEl.querySelectorAll(".rp-part-cb:not(:disabled)")];
+    $("rpSelectAll").checked = enabledCbs.length > 0 && enabledCbs.every((cb) => cb.checked);
+    $("resolvePreview").style.display = "flex";
+  }
+
   async function resolveInputUrl(raw) {
     const text = (raw || $("modalUrlInput").value).trim();
     if (!text) return;
@@ -6535,78 +7258,14 @@
       const st = $("resolveStatus");
       st.className = "resolve-status";
       st.style.display = "block";
-      st.textContent = "正在解析最高音质音频流…";
+      st.textContent = "正在解析音频与合集列表…";
       $("resolvePreview").style.display = "none";
+      if ($("rpSeasonSwitchBar")) $("rpSeasonSwitchBar").style.display = "none";
       try {
         const res = await resolveVideo(text);
-        state.resolvedBatch = res;
-        st.style.display = "none";
-        $("rpTitle").textContent = res.title;
-        $("rpArtist").textContent = `${res.artist} · ${res.items.length} 首`;
-        // Unified cover proxy across both v1 server.py and v2 desktop (L-02)
-        const rpImg = $("rpCover");
-        const rpWrap = rpImg?.closest(".rp-cover-wrap");
-        if (res.cover) {
-          rpImg.classList.remove("img-broken");
-          if (rpWrap) rpWrap.classList.remove("is-fallback");
-          rpImg.src = mediaUrl(`/api/img_proxy?url=${encodeURIComponent(res.cover)}`);
-        } else {
-          rpImg.removeAttribute("src");
-          rpImg.classList.add("img-broken");
-          if (rpWrap) rpWrap.classList.add("is-fallback");
-        }
-        $("rpPartsHead").style.display = res.isMultiPart ? "flex" : "none";
-        $("rpPartsCount").textContent = res.items.length;
-        $("rpSelectAll").checked = true;
-        // DEC-3：多 P 导入默认不再自动建同名歌单（用户确有需要可手动勾选）。
-        $("rpCreatePlaylist").checked = false;
-
-        // 多 P：可编辑合集名称（写入 album），并提示将作为 1 个可展开合集入库。
-        const albumRow = $("rpAlbumRow");
-        const albumInput = $("rpAlbumInput");
-        const multiHint = $("rpMultiHint");
-        const resolvedBvid = res.items[0]?.bvid || "";
-        const existingParts = getLibraryPartsIndex(resolvedBvid);
-        const isRefill = !!state.importPendingOptions?.libraryBvid;
-        if (albumRow && albumInput) {
-          albumRow.style.display = res.isMultiPart ? "flex" : "none";
-          albumInput.value = res.isMultiPart ? (res.title || "") : "";
-        }
-        if (multiHint) {
-          if (!res.isMultiPart) {
-            multiHint.style.display = "none";
-            multiHint.textContent = "";
-          } else {
-            multiHint.style.display = "block";
-            multiHint.innerHTML = isRefill
-              ? `检测到多 P 合集 · 共 ${res.items.length} 集 · 已在库 ${existingParts.size ? new Set([...existingParts.values()].map((t) => t.id)).size : 0} 集，默认只勾选新增未入库的分 P。`
-              : `检测到多 P 合集 · 共 ${res.items.length} 集，将作为 1 个可展开合集加入曲库。`;
-          }
-        }
-
-        const listEl = $("rpPartsList");
-        listEl.innerHTML = "";
-        res.items.forEach((item, i) => {
-          const alreadyInLibrary = res.isMultiPart && (
-            existingParts.has(Number(item.cid) || 0) || existingParts.has(`page:${Number(item.page)}`)
-          );
-          let checked;
-          if (!res.isMultiPart) checked = true;
-          else if (isRefill) checked = !alreadyInLibrary;
-          else checked = !res.requestedPage || item.page === res.requestedPage;
-          const row = document.createElement("label");
-          row.className = `rp-part-item${alreadyInLibrary ? " is-in-library" : ""}`;
-          row.innerHTML = `
-            <input type="checkbox" class="rp-part-cb" data-idx="${i}" ${checked ? "checked" : ""} ${alreadyInLibrary && isRefill ? "disabled" : ""} />
-            <span class="p-title">${res.isMultiPart ? `P${item.page} · ` : ""}${escapeHtml(item.title)}</span>
-            ${alreadyInLibrary ? `<span class="p-tag">已入库</span>` : ""}
-            <span class="p-dur">${fmtTime(item.duration)}</span>
-          `;
-          listEl.appendChild(row);
-        });
-        const enabledCbs = [...listEl.querySelectorAll(".rp-part-cb:not(:disabled)")];
-        $("rpSelectAll").checked = enabledCbs.length > 0 && enabledCbs.every((cb) => cb.checked);
-        $("resolvePreview").style.display = "flex";
+        state.resolvedPrimaryVideo = res;
+        state.showingSeasonFromVideo = false;
+        renderResolvedBatchPreview(res);
       } catch (err) {
         st.className = "resolve-status error";
         st.textContent = err.message;
@@ -6620,33 +7279,46 @@
     if (!cbs.length) return showToast("请至少勾选 1 首曲目");
     await withBusy($("rpConfirmImportBtn"), "导入中…", async () => {
       try {
+        const batch = state.resolvedBatch;
         const albumInput = $("rpAlbumInput");
-        const albumName = state.resolvedBatch.isMultiPart && albumInput
+        const albumName = batch.isMultiPart && albumInput
           ? String(albumInput.value || "").trim()
           : "";
-        const selected = cbs.map((cb) => {
-          const item = state.resolvedBatch.items[Number(cb.dataset.idx)];
+        const isBatchLinks = batch.collectionKind === "batch";
+        const explicitColId = batch.collectionId
+          || (isBatchLinks && albumName ? `bili_batch_${Date.now()}` : "");
+        const selected = cbs.map((cb, orderIdx) => {
+          const item = batch.items[Number(cb.dataset.idx)];
           if (!item) return item;
-          // 多 P 合集名写入 album，分组引擎据此推导合集标题。
-          return albumName ? { ...item, album: albumName } : item;
+          const next = { ...item };
+          if (albumName) {
+            next.album = albumName;
+          }
+          if (explicitColId) {
+            next.collectionId = explicitColId;
+            next.collectionTitle = albumName || batch.title || item.collectionTitle || "";
+            if (isBatchLinks) next.page = orderIdx + 1;
+          }
+          return next;
         });
-        const createPl = state.resolvedBatch.isMultiPart && $("rpCreatePlaylist").checked;
+        const createPl = batch.isMultiPart && $("rpCreatePlaylist").checked;
         const targetPl = $("rpTargetPlaylist").value || null;
+        const playlistBaseName = (albumName || batch.title || "导入歌单").slice(0, 32);
         const data = await api("/api/tracks/import", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             items: selected,
             playlistId: createPl ? null : targetPl,
-            newPlaylistName: createPl ? state.resolvedBatch.title.slice(0, 32) : null,
+            newPlaylistName: createPl ? playlistBaseName : null,
           }),
         });
         closeModal("importModal");
         state.importPendingOptions = null;
         await loadLibrary();
-        const isMulti = !!state.resolvedBatch?.isMultiPart;
-        showToast(isMulti
-          ? `已作为 1 个合集导入 ${data.added.length} 集`
+        const folded = (!!explicitColId || (!isBatchLinks && batch.isMultiPart)) && data.added.length > 1;
+        showToast(folded
+          ? `已作为 1 个合集导入 ${data.added.length} 首曲目`
           : `已导入 ${data.added.length} 首曲目`);
         if (data.added.length) {
           if (data.playlist) switchView(data.playlist.id);
@@ -6673,7 +7345,11 @@
     try {
       showToast("正在解析链接…");
       const res = await resolveVideo(raw);
-      if (res.isMultiPart && !res.requestedPage) { openImportModal(raw); return; }
+      // D-04：多 P 或合集链接打开导入弹窗；单视频即使带 res.season 也保持一键静默入库。
+      if (res.isMultiPart && !res.requestedPage) {
+        openImportModal(raw, { preResolved: res });
+        return;
+      }
       const items = res.requestedPage ? res.items.filter((x) => x.page === res.requestedPage) : [res.items[0]];
       const data = await api("/api/tracks/import", {
         method: "POST",
@@ -6681,8 +7357,11 @@
         body: JSON.stringify({ items: items.length ? items : [res.items[0]] }),
       });
       await loadLibrary();
+      const seasonTitle = res.season?.title ? String(res.season.title).trim() : "";
       if (data.added && data.added.length) {
-        showToast(`已添加：${data.added[0].title}`);
+        showToast(seasonTitle
+          ? `已添加：${data.added[0].title}（检测到所属合集《${seasonTitle}》，可在导入窗口整套导入）`
+          : `已添加：${data.added[0].title}`);
         let list = getVisibleTracksForPlayback();
         let idx = list.findIndex((t) => t.id === data.added[0].id);
         if (idx < 0) {
@@ -6695,6 +7374,8 @@
         } else {
           playTrackFromList(data.added, 0);
         }
+      } else if (seasonTitle) {
+        showToast(`检测到所属合集《${seasonTitle}》，可在导入窗口整套导入`);
       }
     } catch (err) {
       showToast(err.message);
@@ -7735,6 +8416,12 @@
 
   // Register all modals uniformly (backdrop close + Esc stack) (W-08)
   registerModal("importModal");
+  registerModal("batchSubscribedModal", {
+    canClose: () => !batchSubState.running,
+    onClose: () => {
+      if (!batchSubState.running) batchSubState.filter = "";
+    },
+  });
   registerModal("settingsModal");
   registerModal("loginModal", { onClose: stopQrPoll });
   registerModal("editTrackModal", { onClose: () => { editingTrackId = null; } });
@@ -7787,7 +8474,18 @@
   $("openImportBtn").onclick = () => openImportModal();
   $("closeImportModalBtn").onclick = () => closeModal("importModal");
   $("modalResolveBtn").onclick = () => resolveInputUrl();
-  $("modalUrlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") resolveInputUrl(); });
+  $("modalUrlInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !$("modalUrlInput").value.includes("\n")) {
+      e.preventDefault();
+      resolveInputUrl();
+    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      resolveInputUrl();
+    }
+  });
+  if ($("openBatchSubscribedFromImportBtn")) {
+    $("openBatchSubscribedFromImportBtn").onclick = () => openBatchSubscribedModal();
+  }
   $("rpSelectAll").addEventListener("change", (e) => {
     document.querySelectorAll(".rp-part-cb:not(:disabled)").forEach((cb) => {
       cb.checked = e.target.checked;
@@ -8224,6 +8922,86 @@
   $("topFavImportBtn").onclick = () => switchView("bili_fav");
   $("topQuickLinkBtn").onclick = () => openImportModal();
   $("favPlayBtn").onclick = () => playDiscoverFeed(getVisibleFavItems(), 0);
+  if ($("favImportWholeBtn")) $("favImportWholeBtn").onclick = importWholeCurrentFavFolder;
+  if ($("favBatchFoldersBtn")) $("favBatchFoldersBtn").onclick = openBatchSubscribedModal;
+  document.querySelectorAll("#favCategoryBar [data-favcat]").forEach((btn) => {
+    btn.onclick = () => {
+      const nextCat = btn.dataset.favcat || "all";
+      if (state.favCategory === nextCat) return;
+      state.favCategory = nextCat;
+      const cur = currentFavFolder();
+      const visibleFolders = nextCat === "collected"
+        ? state.favFolders.filter((f) => !!f.kind)
+        : nextCat === "created"
+          ? state.favFolders.filter((f) => !f.kind)
+          : state.favFolders;
+      if (!visibleFolders.includes(cur) && visibleFolders.length) {
+        const nextFolder = visibleFolders.find((f) => !f.invalid) || visibleFolders[0];
+        loadFavItems(nextFolder.id, false, nextFolder.kind || "");
+      } else {
+        renderStage();
+      }
+    };
+  });
+  if ($("closeBatchSubscribedModalBtn")) {
+    $("closeBatchSubscribedModalBtn").onclick = () => {
+      closeModal("batchSubscribedModal");
+    };
+  }
+  if ($("cancelBatchSubscribedBtn")) {
+    $("cancelBatchSubscribedBtn").onclick = () => {
+      closeModal("batchSubscribedModal");
+    };
+  }
+  document.querySelectorAll("#batchSubTabGroup [data-bsubtab]").forEach((btn) => {
+    btn.onclick = () => {
+      if (batchSubState.running) return;
+      batchSubState.tab = btn.dataset.bsubtab || "collected";
+      renderBatchSubscribedModal();
+    };
+  });
+  if ($("batchSubFilterInput")) {
+    $("batchSubFilterInput").addEventListener("input", (e) => {
+      batchSubState.filter = e.target.value;
+      renderBatchSubscribedModal();
+    });
+  }
+  if ($("batchSubSelectSeasonsBtn")) {
+    $("batchSubSelectSeasonsBtn").onclick = () => {
+      if (batchSubState.running) return;
+      for (const folder of state.favFolders) {
+        if (folder.kind === "season" && !folder.invalid && folder.count > 0) {
+          batchSubState.selectedKeys.add(favFolderCompositeKey(folder));
+        }
+      }
+      batchSubState.tab = "collected";
+      renderBatchSubscribedModal();
+    };
+  }
+  if ($("batchSubSelectVisibleBtn")) {
+    $("batchSubSelectVisibleBtn").onclick = () => {
+      if (batchSubState.running) return;
+      for (const folder of getBatchSubVisibleFolders()) {
+        if (!folder.invalid && folder.count > 0) {
+          batchSubState.selectedKeys.add(favFolderCompositeKey(folder));
+        }
+      }
+      renderBatchSubscribedModal();
+    };
+  }
+  if ($("batchSubClearBtn")) {
+    $("batchSubClearBtn").onclick = () => {
+      if (batchSubState.running) return;
+      batchSubState.selectedKeys.clear();
+      renderBatchSubscribedModal();
+    };
+  }
+  if ($("batchSubReloadBtn")) {
+    $("batchSubReloadBtn").onclick = () => reloadBatchSubscribedFolders();
+  }
+  if ($("confirmBatchSubscribedBtn")) {
+    $("confirmBatchSubscribedBtn").onclick = confirmBatchSubscribedImport;
+  }
   $("favRefreshBtn").onclick = () => loadFavFolders(true);
   $("favSelectBtn").onclick = () => {
     setFavSelectMode(!state.favSelectMode);
@@ -8276,6 +9054,7 @@
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (isTopModalCloseBlocked()) { e.preventDefault(); return; }
       if (closeTopModal()) { e.preventDefault(); return; }
       if (resetDropOverlay()) { e.preventDefault(); return; }
       if (state.view === "bili_fav" && state.favSelectMode && !state.favImporting) {
@@ -8494,8 +9273,11 @@
       const isDownloaded = !!(downloadedUpdatePath && downloadedUpdateVersion === result.latestVersion);
       const canDirectDownload = !!(result.downloadUrl && result.assetName);
 
+      const isMac = isMacPlatform();
+      const updateCopy = getUpdateUiCopy({ isMac, isPortable });
+
       $("updateVersionLine").textContent = `v${result.currentVersion} → v${result.latestVersion}`;
-      const metaParts = [isPortable ? "便携版 (.zip)" : "安装版 (.exe)"];
+      const metaParts = [updateCopy.packageLabel];
       if (result.assetSizeBytes) metaParts.push(fmtBytes(result.assetSizeBytes));
       if (result.expectedSha256) metaParts.push("SHA-256 校验");
       $("updateMetaLine").textContent = metaParts.join(" · ");
@@ -8514,14 +9296,12 @@
         readyHint.style.display = "none";
       } else if (isDownloaded) {
         actionBtn.disabled = false;
-        actionBtn.textContent = isPortable ? "打开所在文件夹" : "立即安装并重启";
+        actionBtn.textContent = updateCopy.downloadedBtnLabel;
         progressWrap.style.display = "flex";
         $("updateProgressBarFill").style.width = "100%";
         $("updateProgressText").textContent = "下载完成，完整性校验通过";
         readyHint.style.display = "block";
-        readyHint.textContent = isPortable
-          ? "便携版压缩包已下载至下载目录。点击「打开所在文件夹」定位文件；请先关闭 BiliWave 再解压覆盖，注意保留 ./data 与 portable.flag。"
-          : "安装包已下载并通过校验。点击「立即安装并重启」将启动安装程序并自动退出当前应用，曲库与登录态会自动保留。";
+        readyHint.textContent = updateCopy.readyHint;
       } else {
         actionBtn.disabled = false;
         actionBtn.textContent = canDirectDownload ? "立即更新" : "浏览器下载";
@@ -8619,15 +9399,12 @@
 
       if (downloadedUpdatePath && downloadedUpdateVersion === result.latestVersion) {
         try {
+          const updateCopy = getUpdateUiCopy({ isMac: isMacPlatform(), isPortable });
           await invoke("launch_windows_update", {
             downloadedPath: downloadedUpdatePath,
             isPortable,
           });
-          if (isPortable) {
-            showToast("已打开更新包所在文件夹，请关闭程序后解压覆盖并保留 ./data");
-          } else {
-            showToast("正在启动安装程序并退出 BiliWave…");
-          }
+          showToast(updateCopy.launchToast);
         } catch (err) {
           const msg = typeof err === "string" ? err : (err?.message || "启动更新失败");
           showToast(`启动更新失败：${msg}`);
@@ -8717,7 +9494,7 @@
       saveSettings({ trayHintShown: true });
       const msg = typeof event?.payload === "string" && event.payload
         ? event.payload
-        : "BiliWave 已最小化到系统托盘继续后台播放，点击右下角托盘图标可恢复主界面。";
+        : getPlatformCopy().trayFirstTimeFallback;
       if (document.visibilityState === "visible") {
         showToast(msg);
       } else {
@@ -8725,6 +9502,9 @@
       }
     }).catch(() => {});
   }
+
+  // Apply platform-specific copy (Windows vs macOS) on startup
+  applyPlatformAdaptiveCopy();
 
   // ===================== Batch C4: Collection Progress Lifecycle =====================
 

@@ -117,6 +117,99 @@ jobs:
             dist/build-manifest.json
           if-no-files-found: error
 
+  build-macos:
+    name: Build macOS (${{ matrix.arch_label }})
+    needs: verify-version
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_label: aarch64
+          - target: x86_64-apple-darwin
+            arch_label: x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build (desktop/src-tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+          key: ${{ matrix.target }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Import Apple Developer signing certificate (optional)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            echo "[macos] APPLE_CERTIFICATE secret not configured; proceeding with ad-hoc signing (D-03 Option A)."
+            exit 0
+          fi
+          if [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "::error::APPLE_CERTIFICATE is set but APPLE_CERTIFICATE_PASSWORD is missing."
+            exit 1
+          fi
+          CERT_PATH="$RUNNER_TEMP/biliwave-signing-cert.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/biliwave-signing.keychain-db"
+          KC_PASS="${KEYCHAIN_PASSWORD:-biliwave-ci-temp-keychain}"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN_PATH"
+          echo "BILIWAVE_MACOS_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+      - name: Build and package macOS DMG (${{ matrix.arch_label }})
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          chmod +x scripts/build_macos.sh
+          ./scripts/build_macos.sh --target "${{ matrix.target }}" --output-dir dist
+
+      - name: Clean up temporary Apple signing materials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/biliwave-signing-cert.p12"
+          if [ -n "${BILIWAVE_MACOS_KEYCHAIN:-}" ] && [ -f "$BILIWAVE_MACOS_KEYCHAIN" ]; then
+            security delete-keychain "$BILIWAVE_MACOS_KEYCHAIN" || true
+          fi
+
+      - name: Upload macOS artifacts (${{ matrix.arch_label }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts-${{ matrix.arch_label }}
+          path: |
+            dist/BiliWave_${{ needs.verify-version.outputs.version }}_macos-${{ matrix.arch_label }}.dmg
+            dist/build-manifest-macos-${{ matrix.arch_label }}.json
+          if-no-files-found: error
+
   build-android:
     name: Build Android (Signed Release APK)
     needs: verify-version
@@ -234,7 +327,7 @@ jobs:
 
   publish-release:
     name: Generate Unified SHA256SUMS & Publish Release
-    needs: [verify-version, build-windows, build-android]
+    needs: [verify-version, build-windows, build-macos, build-android]
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -244,6 +337,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: windows-artifacts
+          path: dist
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-artifacts-*
+          merge-multiple: true
           path: dist
 
       - name: Download Android artifacts
@@ -274,6 +374,10 @@ jobs:
           files: |
             dist/BiliWave_${{ needs.verify-version.outputs.version }}_x64-setup.exe
             dist/BiliWave_${{ needs.verify-version.outputs.version }}_x64-portable.zip
+            dist/BiliWave_${{ needs.verify-version.outputs.version }}_macos-aarch64.dmg
+            dist/BiliWave_${{ needs.verify-version.outputs.version }}_macos-x64.dmg
             dist/BiliWave_${{ needs.verify-version.outputs.version }}_android-arm64.apk
             dist/SHA256SUMS.txt
             dist/build-manifest.json
+            dist/build-manifest-macos-aarch64.json
+            dist/build-manifest-macos-x64.json

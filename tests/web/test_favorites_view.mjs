@@ -18,6 +18,10 @@ const functions = [
   "initialFavState", "currentFavFolder", "getVisibleFavItems", "setFavSelectMode",
   "toggleFavSelection", "selectFavItems", "resetFavState", "leaveFavView",
   "handleFavError", "loadFavFolders", "loadFavItems", "importFavSelection",
+  "favFolderCompositeKey", "fetchAllItemsForFolderEntry", "importWholeCurrentFavFolder",
+  "getBatchSubVisibleFolders", "syncBatchSubSummaryUI", "reloadBatchSubscribedFolders",
+  "confirmBatchSubscribedImport", "quickResolveAndPlay",
+  "canCloseModal", "isTopModalCloseBlocked", "closeModal", "closeTopModal", "registerModal",
   "buildPreviewTrackId", "findLibraryTrackForItem", "mergeDiscoverItems",
   "getDiscoverSource", "resolveCurrentSourceView", "syncLibraryViewToolbar",
   "refreshAuthStatusInBackground", "favEmptyState", "renderCardsIntoRecommendGrid",
@@ -235,4 +239,237 @@ test("共享卡片默认试听和右键菜单，多选时点击、回车和空�
   assert.equal(card["aria-pressed"], "true");
   card.oncontextmenu({ preventDefault() {} });
   assert.deepEqual(calls, [["play", 0], ["menu", "BV1"]]);
+});
+
+test("新增收藏夹分类条、整套导入、批量合集弹窗与多行导入 DOM 契约存在", () => {
+  assert.match(html, /id="favCategoryBar"/);
+  assert.match(html, /id="favImportWholeBtn"/);
+  assert.match(html, /id="favBatchFoldersBtn"/);
+  assert.match(html, /id="batchSubscribedModal"/);
+  assert.match(html, /<textarea[^>]+id="modalUrlInput"/);
+  assert.match(html, /id="rpSeasonSwitchBar"/);
+});
+
+test("订阅合集与分类筛选：加载含 collectedFolders，联合键定位同 id 不同 kind，支持搜索过滤", async () => {
+  const ctx = setup();
+  const created = [{ id: 100, title: "自建收藏", count: 5 }];
+  const collected = [
+    { id: 100, kind: "season", title: "追更音乐合集", count: 12, upperName: "音乐君", upperMid: 9988 },
+    { id: 200, kind: "collected_folder", title: "他人收藏夹", count: 8, upperName: "精选UP" },
+  ];
+  const urls = [];
+  ctx.api = async (url) => {
+    urls.push(url);
+    if (url.startsWith("/api/fav/folders")) return { folders: created, collectedFolders: collected };
+    return { items: [items[0]], hasMore: false };
+  };
+  await ctx.loadFavFolders(true);
+  assert.equal(urls[0], "/api/fav/folders?include_collected=1");
+  assert.equal(ctx.state.favFolders.length, 3);
+
+  await ctx.loadFavItems(100, false, "season");
+  assert.equal(urls[urls.length - 1], "/api/fav/items?media_id=100&page=1&kind=season&mid=9988");
+  assert.equal(ctx.currentFavFolder().kind, "season");
+  assert.equal(ctx.currentFavFolder().title, "追更音乐合集");
+
+  ctx.batchSubState = { tab: "collected", filter: "", selectedKeys: new Set(), running: false, loadingDirs: false };
+  assert.deepEqual([...ctx.getBatchSubVisibleFolders().map((f) => f.title)], ["追更音乐合集", "他人收藏夹"]);
+  ctx.batchSubState.filter = "音乐君";
+  assert.deepEqual([...ctx.getBatchSubVisibleFolders().map((f) => f.title)], ["追更音乐合集"]);
+  ctx.batchSubState.tab = "created";
+  ctx.batchSubState.filter = "";
+  assert.deepEqual([...ctx.getBatchSubVisibleFolders().map((f) => f.title)], ["自建收藏"]);
+});
+
+test("authRevision 竞态中断：importWholeCurrentFavFolder 在登出后中止导入且不刷视图", async () => {
+  const ctx = setup();
+  const pending = createDeferred();
+  const calls = [];
+  let stageRenders = 0;
+  let libraryLoads = 0;
+  ctx.withBusy = async (_btn, _label, fn) => fn();
+  ctx.renderStage = () => { stageRenders++; };
+  ctx.loadLibrary = async () => { libraryLoads++; };
+  ctx.api = (url) => {
+    calls.push(url);
+    return pending.promise;
+  };
+  const running = ctx.importWholeCurrentFavFolder();
+  const rendersBeforeLogout = stageRenders;
+  ctx.resetFavState(true);
+  const rendersAfterLogout = stageRenders;
+  pending.resolve({ items: [items[0], items[1]] });
+  await running;
+
+  assert.equal(calls.length, 1, "登出后不应继续提交 /api/tracks/import");
+  assert.equal(libraryLoads, 0, "登出后不应刷新旧账号曲库");
+  assert.equal(ctx.state.favImporting, false);
+  assert.equal(rendersAfterLogout, rendersBeforeLogout + 1);
+  assert.equal(stageRenders, rendersAfterLogout, "登出后 finally 不应再次覆盖视图");
+});
+
+test("authRevision 竞态中断：confirmBatchSubscribedImport 与目录刷新在切号后立即终止后续循环", async () => {
+  const ctx = setup();
+  const f1 = { id: 1, kind: "season", title: "合集A", count: 2, upperMid: 11 };
+  const f2 = { id: 2, kind: "season", title: "合集B", count: 2, upperMid: 22 };
+  ctx.state.favFolders = [f1, f2];
+  ctx.batchSubState = {
+    tab: "collected",
+    filter: "",
+    selectedKeys: new Set(["season:1", "season:2"]),
+    running: false,
+    loadingDirs: false,
+  };
+  const modalsClosed = [];
+  const toasts = [];
+  const apiCalls = [];
+  let libraryLoads = 0;
+  const firstFetch = createDeferred();
+  ctx.withBusy = async (_btn, _label, fn) => fn();
+  ctx.renderBatchSubscribedModal = () => {};
+  ctx.closeModal = (id, opts) => { modalsClosed.push([id, !!opts?.force]); };
+  ctx.showToast = (msg) => { toasts.push(msg); };
+  ctx.loadLibrary = async () => { libraryLoads++; };
+  ctx.api = (url) => {
+    apiCalls.push(url);
+    return firstFetch.promise;
+  };
+  const job = ctx.confirmBatchSubscribedImport();
+  assert.equal(ctx.batchSubState.running, true);
+  ctx.resetFavState(true);
+  firstFetch.resolve({ items: [items[0]] });
+  await job;
+
+  assert.equal(apiCalls.length, 1, "切号后应立即跳出循环，不拉取第二个合集也不调用 import");
+  assert.equal(libraryLoads, 0);
+  assert.equal(ctx.batchSubState.running, false);
+  assert.deepEqual(toasts, []);
+  assert.ok(modalsClosed.some(([id, force]) => id === "batchSubscribedModal" && force));
+
+  // 测试弹窗内刷新目录的 authRevision 保护
+  ctx.state.settings.hasCookie = true;
+  ctx.state.favExpired = false;
+  ctx.state.favFolders = [];
+  const reloadDeferred = createDeferred();
+  ctx.api = () => reloadDeferred.promise;
+  const reloading = ctx.reloadBatchSubscribedFolders();
+  ctx.resetFavState(true);
+  reloadDeferred.resolve({ folders: [{ id: 9, title: "旧账号夹", count: 1 }], collectedFolders: [] });
+  const ok = await reloading;
+  assert.equal(ok, false);
+  assert.equal(ctx.state.favFolders.length, 0, "旧目录响应不得回填到新状态");
+  assert.equal(ctx.batchSubState.loadingDirs, false);
+});
+
+test("D-04：quickResolveAndPlay 遇到带 res.season 的单视频时静默入库并 Toast 提示合集", async () => {
+  const ctx = setup();
+  const openedModals = [];
+  const toasts = [];
+  const importedBodies = [];
+  ctx.openImportModal = (...args) => openedModals.push(args);
+  ctx.showToast = (msg) => toasts.push(msg);
+  ctx.loadLibrary = async () => {};
+  ctx.getVisibleTracksForPlayback = () => [{ id: "tr_1", title: "单曲甲" }];
+  ctx.playTrackFromList = () => {};
+  ctx.resolveVideo = async () => ({
+    title: "单曲甲",
+    artist: "UP",
+    isMultiPart: false,
+    items: [{ bvid: "BV1single001", cid: 101, page: 1, title: "单曲甲", artist: "UP" }],
+    season: {
+      title: "精选现场合集",
+      collectionId: "bili_season_77",
+      items: [{ bvid: "BV1single001", cid: 101, page: 1, title: "单曲甲" }],
+    },
+  });
+  ctx.api = async (url, opts) => {
+    importedBodies.push([url, JSON.parse(opts.body)]);
+    return { added: [{ id: "tr_1", title: "单曲甲" }] };
+  };
+
+  await ctx.quickResolveAndPlay("BV1single001");
+  assert.equal(openedModals.length, 0, "单视频含 res.season 不应强行弹导入窗");
+  assert.equal(importedBodies.length, 1);
+  assert.ok(
+    toasts.some((m) => m.includes("检测到所属合集《精选现场合集》，可在导入窗口整套导入")),
+    `Toast 应提示所属合集，实际：${JSON.stringify(toasts)}`,
+  );
+
+  // 真多 P / 合集链接仍打开导入弹窗并透传 preResolved
+  const multiRes = {
+    title: "整套合集",
+    isMultiPart: true,
+    items: [items[0], items[1]],
+    collectionId: "bili_season_88",
+  };
+  ctx.resolveVideo = async () => multiRes;
+  await ctx.quickResolveAndPlay("https://space.bilibili.com/1/channel/collectiondetail?sid=88");
+  assert.equal(openedModals.length, 1);
+  assert.equal(openedModals[0][1].preResolved, multiRes);
+});
+
+test("运行中防误关：batchSubscribedModal 导入期间拦截遮罩点击与 Esc，且不影响其他弹窗", () => {
+  const ctx = setup();
+  const baseCalls = [];
+  const clickListeners = new Map();
+  const modals = {
+    batchSubscribedModal: {
+      id: "batchSubscribedModal",
+      style: { display: "grid" },
+      dataset: {},
+      addEventListener(evt, fn) {
+        if (evt === "click") clickListeners.set("batchSubscribedModal", fn);
+      },
+    },
+    settingsModal: {
+      id: "settingsModal",
+      style: { display: "none" },
+      dataset: {},
+      addEventListener(evt, fn) {
+        if (evt === "click") clickListeners.set("settingsModal", fn);
+      },
+    },
+  };
+  ctx.modalCanCloseGuards = new Map();
+  ctx.batchSubState = { running: true };
+  ctx.$ = (id) => modals[id] || null;
+  ctx.syncModalBackground = () => {};
+  ctx.window = {
+    BiliWaveModals: {
+      registerModal(id, opts) {
+        baseCalls.push(["register", id, opts.closeOnBackdrop]);
+      },
+      closeModal(id) {
+        baseCalls.push(["close", id]);
+        if (modals[id]) modals[id].style.display = "none";
+      },
+      closeTopModal() {
+        baseCalls.push(["closeTop"]);
+        return true;
+      },
+    },
+  };
+
+  ctx.registerModal("batchSubscribedModal", { canClose: () => !ctx.batchSubState.running });
+  ctx.registerModal("settingsModal");
+
+  assert.deepEqual(baseCalls[0], ["register", "batchSubscribedModal", false]);
+  assert.deepEqual(baseCalls[1], ["register", "settingsModal", true]);
+
+  // running === true 时：遮罩点击、Esc(closeTopModal) 与 closeModal 均被拦截
+  assert.equal(ctx.isTopModalCloseBlocked(), true);
+  clickListeners.get("batchSubscribedModal")({ target: modals.batchSubscribedModal });
+  assert.equal(ctx.closeTopModal(), false);
+  assert.equal(ctx.closeModal("batchSubscribedModal"), false);
+  assert.equal(modals.batchSubscribedModal.style.display, "grid");
+
+  // 不影响其他弹窗
+  assert.equal(ctx.closeModal("settingsModal"), true);
+
+  // running === false 后恢复正常关闭
+  ctx.batchSubState.running = false;
+  assert.equal(ctx.isTopModalCloseBlocked(), false);
+  clickListeners.get("batchSubscribedModal")({ target: modals.batchSubscribedModal });
+  assert.equal(modals.batchSubscribedModal.style.display, "none");
+  assert.equal(ctx.closeTopModal(), true);
 });

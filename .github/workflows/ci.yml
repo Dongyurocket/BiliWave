@@ -120,6 +120,36 @@ jobs:
           cargo test --manifest-path desktop/src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  macos-desktop-check:
+    name: macOS Rust Workspace, Tauri Desktop & Build Script
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build (root workspace)
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache Rust build (desktop/src-tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Validate macOS build script syntax
+        run: |
+          bash -n scripts/build_macos.sh
+
+      - name: Run root workspace check
+        run: |
+          cargo check --workspace
+
+      - name: Run Tauri desktop shell tests
+        run: |
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
   contract-tests:
     name: Python vs Rust Dual-Run Contract Tests
     runs-on: windows-latest

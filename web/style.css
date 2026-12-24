@@ -4010,3 +4010,301 @@ body.sheet-open .batch-action-bar {
   .col-play-btn { padding: 0 10px; }
   .col-cover-stack { width: 58px; height: 43px; }
 }
+
+/* ===================== Subscribed Collections & Multi-Collection Batch Import ===================== */
+.fav-batch-folders-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-color: rgba(46, 197, 255, 0.32);
+}
+.fav-batch-folders-trigger svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent-cyan, #2ec5ff);
+}
+.fav-category-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 10px;
+  flex-wrap: wrap;
+}
+.fav-category-bar .seg-btn em {
+  font-style: normal;
+  opacity: 0.72;
+  margin-left: 3px;
+  font-size: 11px;
+}
+.fav-category-tip {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.up-pill .fav-pill-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  margin-right: 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(46, 197, 255, 0.16);
+  color: var(--accent-cyan, #2ec5ff);
+}
+.up-pill.active .fav-pill-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: inherit;
+}
+.up-pill.is-invalid {
+  opacity: 0.48;
+}
+
+.modal-input-row-multi {
+  align-items: stretch;
+}
+.modal-batch-textarea {
+  flex: 1;
+  min-height: 54px;
+  max-height: 140px;
+  resize: vertical;
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  background: var(--surface-input, rgba(255, 255, 255, 0.05));
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.48;
+  outline: none;
+}
+.modal-batch-textarea:focus {
+  border-color: var(--accent);
+}
+.import-shortcut-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.import-shortcut-hint {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.rp-season-switch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: 11px;
+  background: rgba(46, 197, 255, 0.11);
+  border: 1px solid rgba(46, 197, 255, 0.28);
+  font-size: 12.5px;
+  color: var(--text-1);
+}
+.rp-season-switch-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tiny-pill-btn.primary-tint {
+  background: rgba(46, 197, 255, 0.22);
+  border-color: rgba(46, 197, 255, 0.45);
+  color: var(--text-1);
+  flex-shrink: 0;
+}
+
+.batch-sub-modal-card {
+  width: min(680px, 92vw);
+  max-height: 86vh;
+}
+.batch-sub-subtitle {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--text-3);
+  font-weight: 400;
+}
+.batch-sub-body {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.batch-sub-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.batch-sub-filter {
+  flex: 1;
+  min-width: 170px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  background: var(--surface-input, rgba(255, 255, 255, 0.05));
+  color: var(--text-1);
+  font-size: 12.5px;
+  outline: none;
+}
+.batch-sub-filter:focus {
+  border-color: var(--accent);
+}
+.batch-sub-quick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.batch-sub-quick-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.batch-sub-summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.batch-sub-list {
+  max-height: 300px;
+  min-height: 160px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  background: rgba(128, 128, 140, 0.05);
+}
+.batch-sub-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.14s ease;
+}
+.batch-sub-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.batch-sub-item.is-selected {
+  background: rgba(46, 197, 255, 0.12);
+}
+.batch-sub-item.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.batch-sub-kind {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-2);
+}
+.batch-sub-kind.is-season {
+  background: rgba(46, 197, 255, 0.18);
+  color: var(--accent-cyan, #2ec5ff);
+}
+.batch-sub-kind.is-collected {
+  background: rgba(250, 45, 72, 0.16);
+  color: var(--accent, #fa2d48);
+}
+.batch-sub-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.batch-sub-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.batch-sub-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.batch-sub-count {
+  flex-shrink: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.batch-sub-empty {
+  padding: 36px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-3);
+}
+.batch-sub-options {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 4px 2px;
+}
+.batch-sub-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(46, 197, 255, 0.08);
+}
+.batch-sub-progress-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(128, 128, 140, 0.22);
+  overflow: hidden;
+}
+.batch-sub-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent, #fa2d48), var(--accent-cyan, #2ec5ff));
+  transition: width 0.2s ease;
+}
+.batch-sub-progress-text {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+@media (max-width: 720px) {
+  .rp-season-switch-bar {
+    flex-wrap: wrap;
+  }
+  .rp-season-switch-text {
+    white-space: normal;
+  }
+  .batch-sub-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .batch-sub-filter {
+    min-width: 0;
+    width: 100%;
+  }
+}

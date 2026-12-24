@@ -2,7 +2,7 @@
 //!
 //! - 通过 GitHub Releases API（默认 `Dongyurocket/BiliWave/releases/latest`）检测新版本；
 //! - 严格解析稳定版 SemVer（支持可选 `v`/`V` 前缀，默认忽略预发布版本，绝不提供降级）；
-//! - 按目标平台匹配标准发布资产（`android-arm64.apk` / `x64-setup.exe` / `x64-portable.zip`）
+//! - 按目标平台匹配标准发布资产（`android-arm64.apk` / `x64-setup.exe` / `x64-portable.zip` / `macos-aarch64.dmg` / `macos-x64.dmg`）
 //!   并从同 Release 的 `SHA256SUMS.txt` 提取预期 SHA-256 摘要；
 //! - 仅允许 HTTPS 访问官方 GitHub 下载域名白名单，并在重定向每一跳强制复验；
 //! - 流式下载至 `.part` 临时文件并同步计算 SHA-256，校验失败立即删除临时文件并拒绝安装。
@@ -123,6 +123,12 @@ pub enum UpdateTarget {
     /// Windows x64 便携版（`portable.zip`）。
     #[serde(rename = "windows_portable")]
     WindowsPortable,
+    /// macOS Apple Silicon（`aarch64`）DMG 镜像。
+    #[serde(rename = "macos_arm64")]
+    MacosArm64,
+    /// macOS Intel（`x86_64`）DMG 镜像。
+    #[serde(rename = "macos_x64")]
+    MacosX64,
 }
 
 impl UpdateTarget {
@@ -134,8 +140,12 @@ impl UpdateTarget {
                 Ok(Self::WindowsInstalled)
             }
             "windows_portable" | "windows-portable" | "portable" => Ok(Self::WindowsPortable),
+            "macos_arm64" | "macos-arm64" | "macos_aarch64" | "macos-aarch64" => {
+                Ok(Self::MacosArm64)
+            }
+            "macos_x64" | "macos-x64" | "macos_x86_64" | "macos-x86_64" => Ok(Self::MacosX64),
             other => Err(CoreError::InvalidArgument(format!(
-                "不支持的更新目标平台：{other}（支持 android_arm64、windows_installed、windows_portable）"
+                "不支持的更新目标平台：{other}（支持 android_arm64、windows_installed、windows_portable、macos_arm64、macos_x64）"
             ))),
         }
     }
@@ -150,6 +160,8 @@ impl UpdateTarget {
             Self::AndroidArm64 => format!("BiliWave_{clean}_android-arm64.apk"),
             Self::WindowsInstalled => format!("BiliWave_{clean}_x64-setup.exe"),
             Self::WindowsPortable => format!("BiliWave_{clean}_x64-portable.zip"),
+            Self::MacosArm64 => format!("BiliWave_{clean}_macos-aarch64.dmg"),
+            Self::MacosX64 => format!("BiliWave_{clean}_macos-x64.dmg"),
         }
     }
 
@@ -159,6 +171,8 @@ impl UpdateTarget {
             Self::AndroidArm64 => "_android-arm64.apk",
             Self::WindowsInstalled => "_x64-setup.exe",
             Self::WindowsPortable => "_x64-portable.zip",
+            Self::MacosArm64 => "_macos-aarch64.dmg",
+            Self::MacosX64 => "_macos-x64.dmg",
         }
     }
 }
@@ -1237,5 +1251,147 @@ mod tests {
         assert!(res.has_update);
         assert!(!res.sha256_verified);
         assert_eq!(res.expected_sha256, None);
+    }
+
+    #[test]
+    fn update_target_parse_and_naming_support_macos_arm64_and_x64() {
+        for raw in ["macos_arm64", "macos-arm64", "macos_aarch64", "MACOS-AARCH64"] {
+            assert_eq!(UpdateTarget::parse(raw).unwrap(), UpdateTarget::MacosArm64);
+        }
+        for raw in ["macos_x64", "macos-x64", "macos_x86_64", "MACOS-X86_64"] {
+            assert_eq!(UpdateTarget::parse(raw).unwrap(), UpdateTarget::MacosX64);
+        }
+        assert!(UpdateTarget::parse("macos_universal").is_err());
+
+        assert_eq!(
+            UpdateTarget::MacosArm64.expected_asset_name("v3.1.0"),
+            "BiliWave_3.1.0_macos-aarch64.dmg"
+        );
+        assert_eq!(
+            UpdateTarget::MacosX64.expected_asset_name("3.1.0"),
+            "BiliWave_3.1.0_macos-x64.dmg"
+        );
+        assert_eq!(UpdateTarget::MacosArm64.asset_suffix(), "_macos-aarch64.dmg");
+        assert_eq!(UpdateTarget::MacosX64.asset_suffix(), "_macos-x64.dmg");
+    }
+
+    #[tokio::test]
+    async fn check_latest_release_matches_macos_targets_and_parses_dmg_sha256() {
+        let arm64_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+        let x64_sha = "5555555555555555555555555555555555555555555555555555555555555555";
+        let sums_body = format!(
+            "{arm64_sha}  BiliWave_3.1.0_macos-aarch64.dmg\n\
+             {x64_sha}  BiliWave_3.1.0_macos-x64.dmg\n"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_task = base_url.clone();
+        let sums_for_task = sums_body.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base = base_for_task.clone();
+                let sums = sums_for_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let (status, ct, body) = match path {
+                        "/releases/latest" => (
+                            200,
+                            "application/json",
+                            serde_json::json!({
+                                "tag_name": "v3.1.0",
+                                "html_url": "https://github.com/Dongyurocket/BiliWave/releases/tag/v3.1.0",
+                                "body": "## v3.1.0\n- macOS DMG 支持",
+                                "published_at": "2026-12-24T12:00:00Z",
+                                "draft": false,
+                                "prerelease": false,
+                                "assets": [
+                                    {
+                                        "name": "BiliWave_3.1.0_macos-aarch64.dmg",
+                                        "size": 5_200_000,
+                                        "browser_download_url": format!("{base}/dl/BiliWave_3.1.0_macos-aarch64.dmg")
+                                    },
+                                    {
+                                        "name": "BiliWave_3.1.0_macos-x64.dmg",
+                                        "size": 5_400_000,
+                                        "browser_download_url": format!("{base}/dl/BiliWave_3.1.0_macos-x64.dmg")
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "size": sums.len(),
+                                        "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                                    }
+                                ]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        "/dl/SHA256SUMS.txt" => (200, "text/plain", sums.into_bytes()),
+                        _ => (404, "text/plain", b"not found".to_vec()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let http = build_default_http_client().unwrap();
+        let endpoints = UpdateEndpoints::for_local_mock(format!("{base_url}/releases/latest"));
+
+        let arm64 = check_latest_release_with_endpoints(
+            &http,
+            "3.0.0",
+            UpdateTarget::MacosArm64,
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        assert!(arm64.has_update);
+        assert!(arm64.sha256_verified);
+        assert_eq!(
+            arm64.asset_name.as_deref(),
+            Some("BiliWave_3.1.0_macos-aarch64.dmg")
+        );
+        assert_eq!(arm64.asset_size_bytes, Some(5_200_000));
+        assert_eq!(arm64.expected_sha256.as_deref(), Some(arm64_sha));
+
+        let x64 = check_latest_release_with_endpoints(
+            &http,
+            "3.0.0",
+            UpdateTarget::MacosX64,
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        assert!(x64.has_update);
+        assert!(x64.sha256_verified);
+        assert_eq!(
+            x64.asset_name.as_deref(),
+            Some("BiliWave_3.1.0_macos-x64.dmg")
+        );
+        assert_eq!(x64.asset_size_bytes, Some(5_400_000));
+        assert_eq!(x64.expected_sha256.as_deref(), Some(x64_sha));
     }
 }

@@ -18,6 +18,8 @@
          10. android/app/src/main/jniLibs/{arm64-v8a,x86_64}/libbiliwave_ffi.so
              (embedded `biliwave-core <version> (UniFFI + rustls-tls)` marker; skip via -SkipNativeSo)
          11. web/index.html (#aboutVersionBadge must be `--` or match canonical version)
+         12. desktop/src-tauri/icons/icon.icns (exists and non-empty for macOS bundle)
+         13. desktop/src-tauri/tauri.macos.conf.json (valid JSON; must not override an inconsistent version)
       - Exits 0 if all manifests match; exits 1 with a drift summary otherwise.
 #>
 [CmdletBinding()]
@@ -71,6 +73,8 @@ $DesktopPkgPath = Join-Path $RepoRoot "desktop\package.json"
 $DesktopLockPath = Join-Path $RepoRoot "desktop\package-lock.json"
 $TauriCargoPath = Join-Path $RepoRoot "desktop\src-tauri\Cargo.toml"
 $TauriConfPath = Join-Path $RepoRoot "desktop\src-tauri\tauri.conf.json"
+$TauriMacosConfPath = Join-Path $RepoRoot "desktop\src-tauri\tauri.macos.conf.json"
+$MacosIconPath = Join-Path $RepoRoot "desktop\src-tauri\icons\icon.icns"
 $AndroidGradlePath = Join-Path $RepoRoot "android\app\build.gradle.kts"
 $WebIndexPath = Join-Path $RepoRoot "web\index.html"
 
@@ -226,6 +230,39 @@ if (Test-Path -LiteralPath $WebIndexPath) {
     }
 }
 Add-Check -File "web/index.html" -Field "#aboutVersionBadge" -Actual $AboutBadgeVal -Expected ("-- or v{0}" -f $CanonicalVersion) -Match $AboutBadgeOk
+
+# 12. desktop/src-tauri/icons/icon.icns (macOS app icon must exist and be non-empty)
+$MacosIconActual = "<missing>"
+$MacosIconOk = $false
+if (Test-Path -LiteralPath $MacosIconPath) {
+    $iconLen = (Get-Item -LiteralPath $MacosIconPath).Length
+    $MacosIconActual = "{0} bytes" -f $iconLen
+    $MacosIconOk = ($iconLen -gt 0)
+}
+Add-Check -File "desktop/src-tauri/icons/icon.icns" -Field "file size" -Actual $MacosIconActual -Expected "> 0 bytes" -Match $MacosIconOk
+
+# 13. desktop/src-tauri/tauri.macos.conf.json (valid JSON and no conflicting version override)
+$MacosConfActual = "<missing>"
+$MacosConfOk = $false
+if (Test-Path -LiteralPath $TauriMacosConfPath) {
+    try {
+        $macosJson = Get-Content -LiteralPath $TauriMacosConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $macosJson) {
+            $MacosConfActual = "<empty JSON>"
+            $MacosConfOk = $false
+        } elseif ($macosJson.PSObject.Properties.Name -contains "version" -and ($null -ne $macosJson.version)) {
+            $MacosConfActual = [string]$macosJson.version
+            $MacosConfOk = ($MacosConfActual -eq $CanonicalVersion)
+        } else {
+            $MacosConfActual = "<inherited>"
+            $MacosConfOk = $true
+        }
+    } catch {
+        $MacosConfActual = "<invalid JSON>"
+        $MacosConfOk = $false
+    }
+}
+Add-Check -File "desktop/src-tauri/tauri.macos.conf.json" -Field "version" -Actual $MacosConfActual -Expected ("<inherited> or {0}" -f $CanonicalVersion) -Match $MacosConfOk
 
 $Drifted = @($Results | Where-Object { -not $_.ok })
 $AllOk = ($Drifted.Count -eq 0)

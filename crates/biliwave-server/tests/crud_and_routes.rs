@@ -2129,3 +2129,445 @@ async fn cd15_scoped_hmac_media_token_authorizes_target_route_only() {
         .unwrap();
     assert_eq!(non_media_resp.status().as_u16(), 401);
 }
+
+#[tokio::test]
+async fn subscribed_seasons_and_batch_resolve_work_end_to_end() {
+    let mock = MockServer::start(|req| match req.path.as_str() {
+        "/x/v3/fav/folder/created/list-all" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {"list": [{"id": 100, "title": "自建收藏夹", "media_count": 1}]}
+            }),
+        ),
+        "/x/v3/fav/folder/collected/list" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "count": 2,
+                    "has_more": false,
+                    "list": [
+                        {
+                            "id": 889900,
+                            "type": 21,
+                            "attr": 0,
+                            "title": "周杰伦写过的歌钢琴版",
+                            "media_count": 2,
+                            "upper": {"mid": 556677, "name": "钢琴UP"}
+                        },
+                        {
+                            "id": 776655,
+                            "type": 11,
+                            "attr": 22,
+                            "title": "City pop 萨克斯",
+                            "media_count": 3,
+                            "upper": {"mid": 998877, "name": "萨克斯UP"}
+                        }
+                    ]
+                }
+            }),
+        ),
+        "/x/space/fav/season/list" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "info": {
+                        "id": 889900,
+                        "title": "周杰伦写过的歌钢琴版",
+                        "media_count": 2,
+                        "upper": {"name": "钢琴UP"}
+                    },
+                    "medias": [
+                        {
+                            "bvid": "BV1aa411c7mA",
+                            "title": "安静 钢琴版",
+                            "cover": "https://i0.hdslb.com/a.jpg",
+                            "upper": {"name": "钢琴UP"},
+                            "duration": 245,
+                            "ugc": {"first_cid": 90001}
+                        },
+                        {
+                            "bvid": "BV1bb411c7mB",
+                            "title": "晴天 钢琴版",
+                            "cover": "https://i0.hdslb.com/b.jpg",
+                            "upper": {"name": "钢琴UP"},
+                            "duration": 268,
+                            "ugc": {"first_cid": 90002}
+                        },
+                        {
+                            "bvid": "BV1cc411c7mC",
+                            "title": "已失效视频",
+                            "cover": "https://i0.hdslb.com/c.jpg",
+                            "duration": 10
+                        },
+                        {
+                            "bvid": "BV1dd411c7mD",
+                            "title": "已删除视频",
+                            "attr": 9,
+                            "duration": 10
+                        }
+                    ]
+                }
+            }),
+        ),
+        "/x/web-interface/view" => {
+            let is_second = req.query.contains("BV1bb411c7mB");
+            let (bvid, cid, title) = if is_second {
+                ("BV1bb411c7mB", 90002, "晴天 钢琴版")
+            } else {
+                ("BV1aa411c7mA", 90001, "安静 钢琴版")
+            };
+            json_response(
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "bvid": bvid,
+                        "cid": cid,
+                        "title": title,
+                        "pic": "https://i0.hdslb.com/a.jpg",
+                        "duration": 240,
+                        "owner": {"name": "钢琴UP"},
+                        "pages": [{"cid": cid, "page": 1, "part": title, "duration": 240}]
+                    }
+                }),
+            )
+        }
+        _ => json_response(404, json!({"code": -404})),
+    })
+    .await;
+
+    let cred_store = std::sync::Arc::new(biliwave_core::MemoryCredentialStore::new());
+    biliwave_core::CredentialStore::save(&*cred_store, "SESSDATA", "placeholder-sess").unwrap();
+    biliwave_core::CredentialStore::save(&*cred_store, "DedeUserID", "123456").unwrap();
+
+    let env = TestLayout::new("subscribed-seasons")
+        .start(|config| {
+            config
+                .with_endpoints(biliwave_core::BiliEndpoints::new(
+                    mock.base_url.clone(),
+                    mock.base_url.clone(),
+                ))
+                .with_credential_store(cred_store.clone())
+        })
+        .await;
+
+    // 1. include_collected=1 同时返回自建收藏夹与我追的合集/收藏夹
+    let (status, dirs) = env
+        .get_json("/api/fav/folders?include_collected=1")
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(dirs["folders"].as_array().unwrap().len(), 1);
+    let collected = dirs["collectedFolders"].as_array().unwrap();
+    assert_eq!(collected.len(), 2);
+    assert_eq!(collected[0]["kind"], "season");
+    assert_eq!(collected[0]["title"], "周杰伦写过的歌钢琴版");
+    assert_eq!(collected[1]["kind"], "collected_folder");
+
+    // 2. 拉取整套订阅合集（含 ugc.first_cid）
+    let (status, season_all) = env
+        .get_json("/api/fav/items?media_id=889900&kind=season&all=1")
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(season_all["hasMore"], false);
+    let season_items = season_all["items"].as_array().unwrap();
+    assert_eq!(season_items.len(), 2);
+    assert_eq!(season_items[0]["cid"], 90001);
+    assert_eq!(season_items[1]["cid"], 90002);
+    assert!(season_items.iter().all(|item| item["title"] != "已失效视频"));
+
+    // 3. 直接粘贴订阅合集页面链接解析整套合集（自动附带 collectionId 与 collectionTitle）
+    let (status, resolved_col) = env
+        .post_json(
+            "/api/resolve",
+            json!({"input": "https://space.bilibili.com/123456/favlist?fid=889900&ftype=collect&ctype=21"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(resolved_col["collectionId"], "bili_season_889900");
+    assert_eq!(resolved_col["collectionKind"], "season");
+    assert_eq!(resolved_col["items"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        resolved_col["items"][0]["collectionTitle"],
+        "周杰伦写过的歌钢琴版"
+    );
+
+    // 4. 多行批量粘贴多个 BV 号一次性并发解析
+    let (status, resolved_batch) = env
+        .post_json(
+            "/api/resolve",
+            json!({"input": "BV1aa411c7mA\nhttps://www.bilibili.com/video/BV1bb411c7mB"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(resolved_batch["collectionKind"], "batch");
+    let batch_items = resolved_batch["items"].as_array().unwrap();
+    assert_eq!(batch_items.len(), 2);
+    assert_eq!(batch_items[0]["bvid"], "BV1aa411c7mA");
+    assert_eq!(batch_items[1]["bvid"], "BV1bb411c7mB");
+}
+
+#[tokio::test]
+async fn share_text_with_unrelated_url_does_not_take_batch_branch_and_keeps_season() {
+    let mock = MockServer::start(|req| match req.path.as_str() {
+        "/x/web-interface/view" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "bvid": "BV1seas00001",
+                    "title": "季节单曲",
+                    "pic": "https://i0.hdslb.com/season-cover.jpg",
+                    "duration": 200,
+                    "owner": {"name": "季节UP"},
+                    "pages": [{"cid": 11001, "page": 1, "part": "季节单曲", "duration": 200}],
+                    "ugc_season": {
+                        "id": 770,
+                        "title": "四季合集",
+                        "cover": "https://i0.hdslb.com/season-collection.jpg",
+                        "sections": [{
+                            "episodes": [
+                                {
+                                    "bvid": "BV1seas00001",
+                                    "cid": 11001,
+                                    "title": "季节单曲",
+                                    "arc": {"title": "季节单曲", "pic": "https://i0.hdslb.com/season-cover.jpg", "duration": 200}
+                                },
+                                {
+                                    "bvid": "BV1seas00002",
+                                    "cid": 11002,
+                                    "title": "春季篇",
+                                    "arc": {"title": "春季篇", "pic": "https://i0.hdslb.com/season-cover2.jpg", "duration": 180}
+                                }
+                            ]
+                        }]
+                    }
+                }
+            }),
+        ),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+    let env = TestLayout::new("share-text-season")
+        .start(|config| {
+            config.with_endpoints(BiliEndpoints::new(
+                mock.base_url.clone(),
+                mock.base_url.clone(),
+            ))
+        })
+        .await;
+
+    // 分享文案里的无关外链不得被当作视频 token：仍走单视频分支并保留 ugc_season 元信息。
+    let share_text = "【B站分享】快听 https://www.bilibili.com/video/BV1seas00001?p=1 超好听！\
+                      活动页 https://example.com/activity/2026?from=share 另见 https://is.gd/abc";
+    assert_eq!(
+        biliwave_core::extract_batch_video_inputs(share_text).len(),
+        1
+    );
+    let (status, resolved) = env
+        .post_json("/api/resolve", json!({"input": share_text}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(resolved["title"], "季节单曲");
+    assert_eq!(resolved["requestedPage"], 1);
+    assert!(resolved.get("collectionKind").is_none());
+    assert_eq!(resolved["season"]["collectionId"], "bili_season_770");
+    assert_eq!(resolved["season"]["title"], "四季合集");
+    assert_eq!(resolved["season"]["items"].as_array().unwrap().len(), 2);
+
+    // 多条 token 最终仅成功 1 条单视频时，回退单视频完整元信息（含 requestedPage 与 season）。
+    let mixed = "https://www.bilibili.com/blackboard/activity-2026.html\nhttps://www.bilibili.com/video/BV1seas00001?p=1";
+    assert_eq!(biliwave_core::extract_batch_video_inputs(mixed).len(), 2);
+    let (status, fallback) = env
+        .post_json("/api/resolve", json!({"input": mixed}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(fallback["title"], "季节单曲");
+    assert_eq!(fallback["requestedPage"], 1);
+    assert!(fallback.get("collectionKind").is_none());
+    assert_eq!(fallback["season"]["collectionId"], "bili_season_770");
+    assert!(!fallback["title"].as_str().unwrap().contains("批量导入"));
+}
+
+#[tokio::test]
+async fn cross_bv_collection_cid_zero_page_five_ensure_cid_uses_page_one() {
+    let mock = MockServer::start(|req| match req.path.as_str() {
+        "/x/web-interface/view" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "bvid": "BV1cross0001",
+                    "title": "跨BV合集曲目",
+                    "pic": "https://i0.hdslb.com/cross.jpg",
+                    "duration": 200,
+                    "owner": {"name": "合集UP"},
+                    "pages": [
+                        {"cid": 1101, "page": 1, "part": "真正的第一分P", "duration": 100},
+                        {"cid": 5505, "page": 5, "part": "第五分P", "duration": 100}
+                    ]
+                }
+            }),
+        ),
+        "/x/web-interface/nav" => json_response(200, nav_payload()),
+        "/x/player/wbi/playurl" => json_response(
+            200,
+            json!({
+                "code": 0,
+                "data": {
+                    "quality": 80,
+                    "accept_quality": [80],
+                    "accept_description": ["720P 准高清"],
+                    "dash": {
+                        "audio": [{"id": 30280, "bandwidth": 132000, "baseUrl": "http://127.0.0.1/audio.m4a"}]
+                    }
+                }
+            }),
+        ),
+        _ => text_response(404, "not found"),
+    })
+    .await;
+
+    let layout = TestLayout::new("cross-bv-ensure-cid");
+    std::fs::create_dir_all(&layout.data_dir).unwrap();
+    let document = json!({
+        "version": 1,
+        "tracks": [{
+            "id": "tr_crossbv0001",
+            "source": "bilibili",
+            "bvid": "BV1cross0001",
+            "cid": 0,
+            "page": 5,
+            "title": "跨BV合集曲目",
+            "artist": "合集UP",
+            "album": "跨BV合集",
+            "cover": "",
+            "duration": 200,
+            "sourceUrl": "https://www.bilibili.com/video/BV1cross0001",
+            "favorite": false,
+            "trimStart": 0.0,
+            "trimEnd": 0.0,
+            "playCount": 0,
+            "addedAt": 1,
+            "collectionId": "bili_season_9001",
+            "collectionTitle": "跨BV合集"
+        }],
+        "playlists": [],
+        "settings": {}
+    });
+    std::fs::write(layout.data_dir.join("library.json"), document.to_string()).unwrap();
+    let env = layout
+        .start(|config| {
+            config.with_endpoints(BiliEndpoints::new(
+                mock.base_url.clone(),
+                mock.base_url.clone(),
+            ))
+        })
+        .await;
+
+    let (status, _) = env
+        .get_json("/api/tracks/tr_crossbv0001/qualities")
+        .await;
+    assert_eq!(status, 200);
+    let (_, library) = env.get_json("/api/library").await;
+    let track = library["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|track| track["id"] == "tr_crossbv0001")
+        .unwrap();
+    assert_eq!(track["cid"], 1101, "collectionId 曲目 cid=0 时应按 P1 解析，不得串到 P5");
+    assert_ne!(track["cid"], 5505);
+    let playurl_queries: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/x/player/wbi/playurl")
+        .map(|request| request.query)
+        .collect();
+    assert!(!playurl_queries.is_empty());
+    assert!(playurl_queries.iter().any(|query| query.contains("cid=1101")));
+    assert!(!playurl_queries.iter().any(|query| query.contains("cid=5505")));
+}
+
+#[tokio::test]
+async fn d05_existing_single_track_gets_collection_meta_when_whole_collection_is_imported() {
+    let env = TestLayout::new("d05-collection-backfill").start(|config| config).await;
+    let (status, imported) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "bilibili",
+                    "bvid": "BV1d05e2e001",
+                    "cid": 73001,
+                    "page": 1,
+                    "title": "我的收藏单曲",
+                    "artist": "原唱歌手",
+                    "duration": 200
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let track_id = imported["added"][0]["id"].as_str().unwrap().to_string();
+    let added_at = imported["added"][0]["addedAt"].clone();
+
+    let (status, patched) = env
+        .patch_json(
+            &format!("/api/tracks/{track_id}"),
+            json!({
+                "favorite": true,
+                "playCount": 12,
+                "trimStart": 1.5,
+                "trimEnd": 180.0,
+                "title": "我改过的标题",
+                "artist": "我改过的歌手"
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(patched["track"]["favorite"], true);
+
+    // 整套合集再次导入命中已入库单曲：补挂 collectionId/collectionTitle，且不覆盖用户数据。
+    let (status, reimported) = env
+        .post_json(
+            "/api/tracks/import",
+            json!({
+                "items": [{
+                    "source": "bilibili",
+                    "bvid": "BV1d05e2e001",
+                    "cid": 73001,
+                    "page": 1,
+                    "title": "合集里的标题",
+                    "artist": "合集UP主",
+                    "album": "合集专辑",
+                    "collectionId": "bili_season_7001",
+                    "collectionTitle": "整套合集"
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let updated = &reimported["added"][0];
+    assert_eq!(updated["id"], track_id.as_str());
+    assert_eq!(updated["collectionId"], "bili_season_7001");
+    assert_eq!(updated["collectionTitle"], "整套合集");
+    assert_eq!(updated["album"], "合集专辑");
+    assert_eq!(updated["playCount"], 12);
+    assert_eq!(updated["favorite"], true);
+    assert_eq!(updated["trimStart"], 1.5);
+    assert_eq!(updated["trimEnd"], 180.0);
+    assert_eq!(updated["title"], "我改过的标题");
+    assert_eq!(updated["artist"], "我改过的歌手");
+    assert_eq!(updated["addedAt"], added_at);
+
+    let (_, library) = env.get_json("/api/library").await;
+    assert_eq!(library["tracks"].as_array().unwrap().len(), 1);
+    let disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
+    assert_eq!(disk["tracks"][0]["collectionId"], "bili_season_7001");
+    assert_eq!(disk["tracks"][0]["playCount"], 12);
+    assert_eq!(disk["tracks"][0]["favorite"], true);
+}

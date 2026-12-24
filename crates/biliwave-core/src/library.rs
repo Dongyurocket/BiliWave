@@ -1160,11 +1160,21 @@ impl LibraryStore {
         let mut added: Vec<Track> = Vec::with_capacity(items.len());
         let mut new_tracks: Vec<Track> = Vec::new();
         for raw in items {
-            let existing = if raw.source == "bilibili" && !raw.bvid.is_empty() && raw.cid != 0 {
-                self.document
-                    .tracks
+            let existing_doc_index =
+                if raw.source == "bilibili" && !raw.bvid.is_empty() && raw.cid != 0 {
+                    self.document.tracks.iter().position(|track| {
+                        track.bvid == raw.bvid
+                            && track.cid == raw.cid
+                            && track.is_chapter != Some(true)
+                    })
+                } else {
+                    None
+                };
+            let existing = if let Some(index) = existing_doc_index {
+                Some(self.document.tracks[index].clone())
+            } else if raw.source == "bilibili" && !raw.bvid.is_empty() && raw.cid != 0 {
+                new_tracks
                     .iter()
-                    .chain(new_tracks.iter())
                     .find(|track| {
                         track.bvid == raw.bvid
                             && track.cid == raw.cid
@@ -1175,7 +1185,7 @@ impl LibraryStore {
                 None
             };
 
-            let track = if let Some(found) = existing {
+            let mut track = if let Some(found) = existing {
                 found
             } else {
                 let mut extra = BTreeMap::new();
@@ -1225,6 +1235,47 @@ impl LibraryStore {
                 new_tracks.push(track.clone());
                 track
             };
+
+            // D-05 方案 A：已入库的普通单曲再被「导入整套合集」命中时，就地补挂合集归组元数据；
+            // 只补 collectionId/collectionTitle 及空的 album，严禁覆盖播放次数、收藏状态与裁剪等用户数据。
+            if let Some(index) = existing_doc_index {
+                let existing_collection_id = track
+                    .extra
+                    .get("collectionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let incoming_collection_id = raw
+                    .collection_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                if track.is_chapter != Some(true)
+                    && existing_collection_id.is_none()
+                    && incoming_collection_id.is_some()
+                {
+                    let collection_id = incoming_collection_id.unwrap().to_string();
+                    track.extra.insert(
+                        "collectionId".to_string(),
+                        Value::String(collection_id),
+                    );
+                    if let Some(collection_title) = raw
+                        .collection_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        track.extra.insert(
+                            "collectionTitle".to_string(),
+                            Value::String(collection_title.to_string()),
+                        );
+                    }
+                    if track.album.trim().is_empty() && !raw.album.trim().is_empty() {
+                        track.album = raw.album.clone();
+                    }
+                    self.document.tracks[index] = track.clone();
+                }
+            }
 
             added.push(track.clone());
 
@@ -2786,6 +2837,95 @@ mod tests {
         let reloaded_first = reloaded.get_track(&first_id).unwrap();
         assert_eq!(reloaded_first.album, "三体（重命名合集）");
         assert!(reloaded_first.extra.is_empty());
+    }
+
+    #[test]
+    fn import_tracks_backfills_collection_meta_for_existing_single_track_and_preserves_user_state() {
+        let (_tmp, paths, _cache, mut store) = new_store("library-d05-collection-backfill");
+        let first = TrackImportItem {
+            bvid: "BV1d05case01".to_string(),
+            cid: 88001,
+            page: 1,
+            title: "我的单曲".to_string(),
+            artist: "原唱歌手".to_string(),
+            duration: 200,
+            ..TrackImportItem::default()
+        };
+        let imported = store.import_tracks(&[first], None, None).unwrap();
+        let track_id = imported.added[0].id.clone();
+        let patched = store
+            .patch_track(
+                &track_id,
+                serde_json::json!({
+                    "favorite": true,
+                    "playCount": 7,
+                    "trimStart": 1.25,
+                    "trimEnd": 199.0,
+                    "title": "我改过的标题",
+                    "artist": "我改过的歌手"
+                }),
+            )
+            .unwrap();
+        let original_added_at = patched.added_at;
+
+        // 整套合集再次导入：同一 bvid+cid 命中已存在的普通单曲，应就地补挂 collectionId/collectionTitle。
+        let from_collection = TrackImportItem {
+            bvid: "BV1d05case01".to_string(),
+            cid: 88001,
+            page: 1,
+            title: "合集里的标题".to_string(),
+            artist: "合集UP主".to_string(),
+            album: "合集专辑名".to_string(),
+            collection_id: Some("bili_season_4242".to_string()),
+            collection_title: Some("整套合集".to_string()),
+            ..TrackImportItem::default()
+        };
+        let result = store.import_tracks(&[from_collection], None, None).unwrap();
+        assert_eq!(result.added.len(), 1);
+        let updated = &result.added[0];
+        assert_eq!(updated.id, track_id);
+        assert_eq!(
+            updated.extra.get("collectionId").and_then(Value::as_str),
+            Some("bili_season_4242")
+        );
+        assert_eq!(
+            updated.extra.get("collectionTitle").and_then(Value::as_str),
+            Some("整套合集")
+        );
+        assert_eq!(updated.album, "合集专辑名");
+        // 用户数据一律不得覆盖。
+        assert_eq!(updated.play_count, 7);
+        assert!(updated.favorite);
+        assert_eq!(updated.trim_start, 1.25);
+        assert_eq!(updated.trim_end, 199.0);
+        assert_eq!(updated.title, "我改过的标题");
+        assert_eq!(updated.artist, "我改过的歌手");
+        assert_eq!(updated.added_at, original_added_at);
+        assert_eq!(store.tracks().len(), 1, "不得新增重复曲目");
+
+        // 已有非空 collectionId 的曲目不会被其它合集覆盖。
+        let other_collection = TrackImportItem {
+            bvid: "BV1d05case01".to_string(),
+            cid: 88001,
+            page: 1,
+            collection_id: Some("bili_season_9999".to_string()),
+            collection_title: Some("别的合集".to_string()),
+            ..TrackImportItem::default()
+        };
+        let again = store.import_tracks(&[other_collection], None, None).unwrap();
+        assert_eq!(
+            again.added[0].extra.get("collectionId").and_then(Value::as_str),
+            Some("bili_season_4242")
+        );
+
+        let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
+        let reloaded_track = reloaded.get_track(&track_id).unwrap();
+        assert_eq!(reloaded_track.play_count, 7);
+        assert!(reloaded_track.favorite);
+        assert_eq!(
+            reloaded_track.extra.get("collectionId").and_then(Value::as_str),
+            Some("bili_season_4242")
+        );
     }
 
     #[test]

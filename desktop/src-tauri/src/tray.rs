@@ -7,7 +7,9 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, CloseRequestApi, Emitter, Manager, Runtime, Window, Wry};
 
 use crate::bridge::EmbeddedServerState;
@@ -256,6 +258,23 @@ pub fn shutdown_and_exit<R: Runtime>(app: &AppHandle<R>) {
     app.exit(0);
 }
 
+/// Returns whether left-clicking the tray icon should open the menu directly.
+///
+/// On macOS, menu bar icons natively open their menu on left click; disabling
+/// simultaneous window toggling prevents menu/window flicker.
+pub fn tray_shows_menu_on_left_click_for_os(is_macos: bool) -> bool {
+    is_macos
+}
+
+/// Returns the first-time hide-to-tray notification copy tailored to the host OS.
+pub fn tray_minimized_hint_message_for_os(is_macos: bool) -> &'static str {
+    if is_macos {
+        "BiliWave 已最小化到顶部菜单栏继续后台播放，点击菜单栏图标或程序坞图标可恢复主界面。"
+    } else {
+        "BiliWave 已最小化到系统托盘继续后台播放，点击右下角托盘图标可恢复主界面。"
+    }
+}
+
 /// Initializes the system tray icon and dynamic Chinese context menu.
 pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
     let now_playing_item =
@@ -294,7 +313,9 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("BiliWave")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(tray_shows_menu_on_left_click_for_os(cfg!(
+            target_os = "macos"
+        )))
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_TOGGLE_WINDOW => toggle_main_window(app),
             MENU_PLAY_PAUSE => emit_media_action(app, "toggle"),
@@ -302,8 +323,11 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
             MENU_NEXT_TRACK => emit_media_action(app, "next"),
             MENU_QUIT => shutdown_and_exit(app),
             _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
+        });
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -313,6 +337,7 @@ pub fn setup_tray(app: &AppHandle<Wry>) -> tauri::Result<()> {
                 toggle_main_window(tray.app_handle());
             }
         });
+    }
 
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
@@ -347,7 +372,7 @@ pub fn handle_window_close_requested<R: Runtime>(window: &Window<R>, api: &Close
         if first_time_hide {
             let _ = app.emit(
                 EVENT_TRAY_MINIMIZED_FIRST_TIME,
-                "BiliWave 已最小化到系统托盘继续后台播放，点击右下角托盘图标可恢复主界面。",
+                tray_minimized_hint_message_for_os(cfg!(target_os = "macos")),
             );
             if let Some(tray) = app.tray_by_id(TRAY_ID) {
                 let _ = tray.set_tooltip(Some("BiliWave · 已最小化到托盘继续后台播放"));
@@ -504,5 +529,13 @@ mod tests {
         );
         assert!(tooltip.chars().count() < 100);
         assert!(tooltip.contains('…'));
+    }
+
+    #[test]
+    fn tray_left_click_policy_and_hint_copy_adapt_to_macos_and_windows() {
+        assert!(tray_shows_menu_on_left_click_for_os(true));
+        assert!(!tray_shows_menu_on_left_click_for_os(false));
+        assert!(tray_minimized_hint_message_for_os(true).contains("菜单栏"));
+        assert!(tray_minimized_hint_message_for_os(false).contains("系统托盘"));
     }
 }

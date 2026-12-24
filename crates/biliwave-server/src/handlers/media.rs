@@ -138,6 +138,22 @@ fn insert_str_header(headers: &mut HeaderMap, name: &'static str, value: impl As
     }
 }
 
+/// 返回 `ensure_cid` 应使用的 page：跨 BV 合集条目的 `page` 是合集内序号而非原视频分 P 号，
+/// 当 `cid == 0` 时必须按 P1 解析，避免把单视频错播成原视频第 N 分 P。
+fn ensure_cid_page(track: &Track) -> i64 {
+    let has_collection = track
+        .extra
+        .get("collectionId")
+        .and_then(|value| value.as_str())
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    if track.cid == 0 && has_collection {
+        1
+    } else {
+        track.page
+    }
+}
+
 /// 以流式方式返回文件内容并支持单段 HTTP Range（200/206/416）及 `HEAD` 仅返回元数据头。
 async fn file_response(
     path: &FsPath,
@@ -602,7 +618,7 @@ pub(crate) async fn track_qualities(
     if cid <= 0 && !track.bvid.is_empty() {
         if let Ok(resolved_cid) = state
             .bili
-            .ensure_cid(&track.bvid, track.cid, track.page, &effective)
+            .ensure_cid(&track.bvid, track.cid, ensure_cid_page(&track), &effective)
             .await
         {
             cid = resolved_cid;
@@ -716,7 +732,7 @@ pub(crate) async fn video_stream(
     if cid <= 0 {
         if let Ok(resolved_cid) = state
             .bili
-            .ensure_cid(&track.bvid, track.cid, track.page, &effective)
+            .ensure_cid(&track.bvid, track.cid, ensure_cid_page(&track), &effective)
             .await
         {
             cid = resolved_cid;
@@ -961,7 +977,7 @@ pub(crate) async fn stream(
             if cid <= 0 && !track.bvid.is_empty() {
                 if let Ok(resolved_cid) = state
                     .bili
-                    .ensure_cid(&track.bvid, track.cid, track.page, &effective)
+                    .ensure_cid(&track.bvid, track.cid, ensure_cid_page(&track), &effective)
                     .await
                 {
                     cid = resolved_cid;
@@ -1304,4 +1320,34 @@ async fn preview_stream(
         Some(final_info.mime.clone()),
         cancel,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collection_track(cid: i64, page: i64, collection_id: Option<&str>) -> Track {
+        let mut track = Track {
+            cid,
+            page,
+            ..Track::default()
+        };
+        if let Some(collection_id) = collection_id {
+            track.extra.insert(
+                "collectionId".to_string(),
+                serde_json::Value::String(collection_id.to_string()),
+            );
+        }
+        track
+    }
+
+    #[test]
+    fn ensure_cid_page_uses_page_one_for_cross_bv_collection_track_with_zero_cid() {
+        assert_eq!(ensure_cid_page(&collection_track(0, 5, Some("bili_season_1"))), 1);
+        // 同 BV 多 P 的真实分 P 号保持原样。
+        assert_eq!(ensure_cid_page(&collection_track(0, 5, None)), 5);
+        // cid 已有效时无需走 ensure_cid，page 原样。
+        assert_eq!(ensure_cid_page(&collection_track(123, 5, Some("bili_season_1"))), 5);
+        assert_eq!(ensure_cid_page(&collection_track(0, 5, Some("   "))), 5);
+    }
 }
