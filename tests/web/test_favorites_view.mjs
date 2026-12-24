@@ -104,10 +104,20 @@ test("队列来源定位到收藏夹，空曲库操作栏只在曲库显示", ()
   assert.equal(ctx.toolbar.style.display, "flex");
 });
 
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 test("后台检测登出后清空多选与缓存，未完成的目录请求不能回填", async () => {
   const ctx = setup();
   const { state } = ctx;
-  const pending = Promise.withResolvers();
+  const pending = createDeferred();
   ctx.api = () => pending.promise;
   const loading = ctx.loadFavFolders(true);
   ctx.setFavSelectMode(true);
@@ -126,7 +136,7 @@ test("后台检测登出后清空多选与缓存，未完成的目录请求不�
 
 test("切夹与离开视图使慢响应失效，重复分页终止加载", async () => {
   const ctx = setup();
-  const pending = Promise.withResolvers();
+  const pending = createDeferred();
   ctx.api = () => pending.promise;
   const first = ctx.loadFavItems(7);
   const urls = [];
