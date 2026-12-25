@@ -16,6 +16,7 @@ interface BiliWaveCoreGateway {
 
     // Library & Tracks
     suspend fun loadLibrary(): LibrarySnapshot
+    suspend fun acknowledgeCorruptReset(): LibrarySnapshot = loadLibrary()
     suspend fun resolveBilibiliUrl(input: String): List<ResolvedBiliCandidate>
     suspend fun resolveBilibiliInputV2(input: String): ResolveInputOutcome {
         val items = resolveBilibiliUrl(input)
@@ -33,9 +34,19 @@ interface BiliWaveCoreGateway {
         playlistId: String? = null,
         newPlaylistName: String? = null,
     ): List<TrackItem>
+    suspend fun importTracksV2(
+        items: List<TrackImportInput>,
+        playlistId: String? = null,
+        newPlaylistName: String? = null,
+    ): TrackImportOutcome = TrackImportOutcome(
+        added = importTracks(items, playlistId, newPlaylistName),
+        playlist = null,
+    )
     suspend fun patchTrack(trackId: String, patch: TrackPatch): TrackItem
     suspend fun deleteTrack(trackId: String)
     suspend fun cleanTrackNames(): Int
+    suspend fun cleanTrackNamesByIds(trackIds: List<String> = emptyList()): CleanTrackNamesOutcome =
+        CleanTrackNamesOutcome(cleaned = cleanTrackNames())
 
     // Playlists
     suspend fun createPlaylist(name: String, trackIds: List<String> = emptyList()): PlaylistItem
@@ -126,6 +137,10 @@ interface BiliWaveCoreGateway {
     // Cross-platform sanitized library.json v1 export/import (ADR-002 & ADR-003)
     suspend fun exportSanitizedLibraryJson(): String
     suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot
+    suspend fun importSanitizedLibraryJson(
+        rawJson: String,
+        mode: LibraryImportMode,
+    ): LibrarySnapshot = importSanitizedLibraryJson(rawJson)
 
     // Application update check (GitHub Releases via biliwave-core::update)
     suspend fun checkUpdate(
@@ -134,17 +149,18 @@ interface BiliWaveCoreGateway {
     ): UpdateCheckInfo
 }
 
-/** Use title-aware matching for generic parts while retaining manually supplied lyrics. */
+/** Use title-aware matching for generic parts while retaining manually supplied lyrics (`BW-016`). */
 internal suspend fun BiliWaveCoreGateway.playbackLyrics(track: TrackItem, refresh: Boolean): LyricDocument {
     if (track.isPreview) {
         return getPreviewLyrics(track.bvid, track.cid, track.lyricsTitle, track.artist)
     }
     if (!track.hasGenericPartTitle()) return getLyrics(track.id, refresh)
 
-    // Saved lyrics carry the user's offset (including an explicit zero).
-    if (!refresh && track.lyricOffset != null) {
-        val saved = getLyrics(track.id)
-        if (saved.source == "custom") return saved
+    // BW-016: Trust core's explicit `isCustom` flag (removing broken `source == "custom"` string match
+    // and `lyricOffset != null` gate) so user-pasted / user-selected lyrics are never dropped.
+    if (!refresh) {
+        val saved = getLyrics(track.id, refresh = false)
+        if (saved.isCustom) return saved
     }
     val offset = track.lyricOffset ?: 0.0
     if (track.bvid.isNotBlank()) {

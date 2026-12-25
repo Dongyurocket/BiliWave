@@ -9,9 +9,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class UpdateManagerTest {
 
@@ -190,10 +200,38 @@ class UpdateManagerTest {
         val original = Locale.getDefault()
         try {
             Locale.setDefault(Locale.GERMANY)
-            assertEquals("2.5 MB", UpdateManager.formatFileSize((2.5 * 1024 * 1024).toLong()))
-            assertEquals("512 KB", UpdateManager.formatFileSize(512L * 1024L))
-        } finally {
-            Locale.setDefault(original)
+        assertEquals("2.5 MB", UpdateManager.formatFileSize((2.5 * 1024 * 1024).toLong()))
+        assertEquals("512 KB", UpdateManager.formatFileSize(512L * 1024L))
+    } finally {
+        Locale.setDefault(original)
+    }
+    }
+
+    @Test
+    fun withCancellableHttpConnectionDisconnectsActiveConnectionDuringBlockingRead() = runBlocking {
+        val disconnected = AtomicBoolean(false)
+        val unblocked = CountDownLatch(1)
+        val fakeConn = object : HttpURLConnection(URL("https://github.com/test.apk")) {
+            override fun disconnect() {
+                disconnected.set(true)
+                unblocked.countDown()
+            }
+            override fun usingProxy(): Boolean = false
+            override fun connect() = Unit
         }
+        val activeConn = AtomicReference<HttpURLConnection?>(fakeConn)
+        val enteredBlockingRead = CompletableDeferred<Unit>()
+        val job = launch(Dispatchers.IO) {
+            UpdateManager.withCancellableHttpConnection(activeConn) {
+                enteredBlockingRead.complete(Unit)
+                // Simulate a blocking socket input.read() that only unblocks when disconnect() is invoked
+                assertTrue(unblocked.await(5, TimeUnit.SECONDS))
+            }
+        }
+        enteredBlockingRead.await()
+        assertFalse(disconnected.get())
+        job.cancel()
+        job.join()
+        assertTrue("BW-085: cancelling download coroutine must disconnect active HttpURLConnection", disconnected.get())
     }
 }

@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "BiliWave 双端共享核心（纯 Rust，无平台 GUI 依赖）"
 
 [dependencies]
@@ -16,7 +15,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 

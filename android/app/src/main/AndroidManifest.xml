@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
@@ -23,6 +24,7 @@
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:enableOnBackInvokedCallback="true"
+        tools:targetApi="tiramisu"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -48,11 +50,15 @@
             </intent-filter>
         </activity>
 
-        <!-- AndroidX Media3 Foreground MediaSessionService -->
+        <!-- AndroidX Media3 Foreground MediaSessionService.
+             Must be exported so SystemUI media controls, lockscreen playback resumption,
+             Bluetooth AVRCP, and Android Auto can bind via MediaSessionService; onConnect()
+             only grants DEFAULT_PLAYER_COMMANDS + SET_PAUSE_AT_END (verified BW-092). -->
         <service
             android:name=".playback.BiliWavePlaybackService"
             android:exported="true"
-            android:foregroundServiceType="mediaPlayback">
+            android:foregroundServiceType="mediaPlayback"
+            tools:ignore="ExportedService">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>

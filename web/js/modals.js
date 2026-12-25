@@ -7,6 +7,19 @@
   const registry = new Map();
   const openStack = [];
 
+  function isImeComposing(e) {
+    const fromCore = global.BiliWaveCore?.isImeComposing;
+    if (typeof fromCore === "function") return fromCore(e);
+    return Boolean(e?.isComposing || e?.keyCode === 229);
+  }
+
+  function syncModalStackDepth() {
+    for (let i = 0; i < openStack.length; i += 1) {
+      const entry = registry.get(openStack[i]);
+      if (entry && entry.el) entry.el.style.zIndex = String(60 + i * 2);
+    }
+  }
+
   function isElementVisible(el) {
     return !!(el && el.style.display && el.style.display !== "none");
   }
@@ -45,6 +58,7 @@
     const existingIdx = openStack.indexOf(id);
     if (existingIdx >= 0) openStack.splice(existingIdx, 1);
     openStack.push(id);
+    syncModalStackDepth();
   }
 
   function closeModal(id) {
@@ -55,6 +69,7 @@
     el.style.display = "none";
     const idx = openStack.indexOf(id);
     if (idx >= 0) openStack.splice(idx, 1);
+    syncModalStackDepth();
     if (wasVisible && entry && entry.onClose) {
       entry.onClose();
     }
@@ -102,6 +117,18 @@
       return true;
     }
     return false;
+  }
+
+  function getTopModalId() {
+    for (let i = openStack.length - 1; i >= 0; i -= 1) {
+      const entry = registry.get(openStack[i]);
+      if (entry && isElementVisible(entry.el)) return openStack[i];
+    }
+    const entries = Array.from(registry.values()).reverse();
+    for (const entry of entries) {
+      if (isElementVisible(entry.el)) return entry.id;
+    }
+    return null;
   }
 
   let confirmResolver = null;
@@ -263,7 +290,7 @@
     if (okBtn) okBtn.addEventListener("click", () => finish(inputEl ? inputEl.value : ""));
     if (inputEl) {
       inputEl.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" && !isImeComposing(e)) {
           e.preventDefault();
           finish(inputEl.value);
         }
@@ -319,6 +346,7 @@
     openModal,
     closeModal,
     closeTopModal,
+    getTopModalId,
     isAnyModalOpen,
     confirmAction,
     promptAction,

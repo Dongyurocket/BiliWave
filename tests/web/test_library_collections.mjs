@@ -15,6 +15,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
@@ -166,11 +167,6 @@ function multiPart({ bvid, count, album = "", titlePrefix = "第", addedAtBase =
     duration,
     addedAt: addedAtBase + i,
   }));
-}
-
-const tests = [];
-function test(name, fn) {
-  tests.push({ name, fn });
 }
 
 // ===================== 1. 归组键与成组门槛 =====================
@@ -719,32 +715,4 @@ test("跨 BV 合集曲目副标题不显示伪 P{n}，真同 BV 多 P 正常显�
   assert.equal(sandbox.playbackSubtitle({ ...trueMultiPart, isPreview: true }), "P5 · 多PUP");
 });
 
-// ===================== Runner =====================
-
-let passed = 0;
-const failures = [];
-
-for (const { name, fn } of tests) {
-  try {
-    fn();
-    passed += 1;
-    console.log(`  PASS  ${name}`);
-  } catch (err) {
-    failures.push({ name, err });
-    console.log(`  FAIL  ${name}`);
-    console.log(`        ${err && err.message ? err.message : err}`);
-  }
-}
-
-console.log("");
-console.log(`合集引擎离线单测：${passed}/${tests.length} PASS`);
-if (failures.length) {
-  console.log(`${failures.length} 项失败：`);
-  failures.forEach(({ name, err }) => {
-    console.log(`- ${name}`);
-    if (err && err.stack) console.log(err.stack.split("\n").slice(0, 4).join("\n"));
-  });
-  process.exitCode = 1;
-} else {
-  console.log("全部 PASS");
-}
+// 以上测试均通过 node:test 用例粒度执行（BW-093）。

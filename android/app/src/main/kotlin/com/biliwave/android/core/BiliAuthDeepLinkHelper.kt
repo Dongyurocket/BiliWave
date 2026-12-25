@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.graphics.createBitmap
+import androidx.core.net.toUri
 import com.biliwave.android.ui.components.QrCodeEncoder
 import com.biliwave.android.ui.components.QrMatrix
 import java.net.URLEncoder
@@ -74,14 +76,14 @@ object BiliAuthDeepLinkHelper {
         val appIntents = buildList {
             if (installedPkg != null) {
                 add(
-                    Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)).apply {
+                    Intent(Intent.ACTION_VIEW, deepLink.toUri()).apply {
                         setPackage(installedPkg)
                         if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     },
                 )
             }
             add(
-                Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)).apply {
+                Intent(Intent.ACTION_VIEW, deepLink.toUri()).apply {
                     if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 },
             )
@@ -97,7 +99,7 @@ object BiliAuthDeepLinkHelper {
             }
         }
 
-        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+        val browserIntent = Intent(Intent.ACTION_VIEW, clean.toUri()).apply {
             if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         val openedBrowser = runCatching {
@@ -168,7 +170,7 @@ object BiliAuthDeepLinkHelper {
                 android.content.pm.PackageManager.PERMISSION_GRANTED) { "请允许存储权限后再保存二维码" }
         }
         val (size, pixels) = renderQrMatrixToPixels(matrix)
-        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(size, size)
         bitmap.setPixels(pixels, 0, size, 0, 0, size, size)
 
         val resolver = context.applicationContext.contentResolver

@@ -49,7 +49,7 @@ class ThemePreferencesStore(context: Context) {
     fun setThemeMode(mode: AppThemeMode) {
         if (_state.value.mode == mode) return
         _state.value = _state.value.copy(mode = mode)
-        prefs.edit().putString(KEY_THEME_MODE, mode.wireValue).apply()
+        prefs.edit { putString(KEY_THEME_MODE, mode.wireValue) }
     }
 
     fun setListSwipeGesturesEnabled(enabled: Boolean) {
@@ -60,7 +60,7 @@ class ThemePreferencesStore(context: Context) {
     fun setDynamicColor(enabled: Boolean) {
         if (_state.value.dynamicColor == enabled) return
         _state.value = _state.value.copy(dynamicColor = enabled)
-        prefs.edit().putBoolean(KEY_DYNAMIC_COLOR, enabled).apply()
+        prefs.edit { putBoolean(KEY_DYNAMIC_COLOR, enabled) }
     }
 
     companion object {

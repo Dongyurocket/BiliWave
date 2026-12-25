@@ -1,7 +1,6 @@
 package com.biliwave.android.ui
 
 import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -36,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,13 +45,12 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,6 +63,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -81,6 +81,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.biliwave.android.CoreInitState
 import com.biliwave.android.core.UpdateCheckInfo
@@ -88,23 +89,29 @@ import com.biliwave.android.playback.QueueSourceType
 import com.biliwave.android.ui.components.BatchSubscribedCollectionsSheet
 import com.biliwave.android.ui.components.BiliWaveModalSheet
 import com.biliwave.android.ui.components.BiliWavePrimaryButton
+import com.biliwave.android.ui.components.BiliWaveSecondaryButton
 import com.biliwave.android.ui.components.BiliWaveToastBanner
 import com.biliwave.android.ui.components.BiliWaveUndoBanner
 import com.biliwave.android.ui.components.FullNowPlayingSheet
 import com.biliwave.android.ui.components.LibrarySkeletonList
 import com.biliwave.android.ui.components.LocalListSwipeGesturesEnabled
+import com.biliwave.android.ui.components.LocalSheetOverlayFeedback
 import com.biliwave.android.ui.components.LocalSwipeRowCoordinator
 import com.biliwave.android.ui.components.MiniPlayerBar
 import com.biliwave.android.ui.components.PlaybackQueueBottomSheet
 import com.biliwave.android.ui.components.PlayerOverlayHost
+import com.biliwave.android.ui.components.SheetOverlayFeedbackController
 import com.biliwave.android.ui.components.SwipeRowCoordinator
 import com.biliwave.android.ui.components.ToastNotice
 import com.biliwave.android.ui.components.ToastNoticePolicy
 import com.biliwave.android.ui.screens.DiscoverScreen
+import com.biliwave.android.ui.screens.DiscoverScreenActions
 import com.biliwave.android.ui.screens.ImportMusicBottomSheet
 import com.biliwave.android.ui.screens.LibraryScreen
 import com.biliwave.android.ui.screens.PlaylistsScreen
+import com.biliwave.android.ui.screens.PlaylistsScreenActions
 import com.biliwave.android.ui.screens.SettingsScreen
+import com.biliwave.android.ui.screens.SettingsScreenActions
 import com.biliwave.android.ui.theme.BiliWaveMotion
 import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveSpacing
@@ -155,6 +162,32 @@ internal fun shouldShowColdStartSkeleton(
     thresholdMs: Long = COLD_START_SKELETON_DELAY_MS,
 ): Boolean = elapsedMs >= thresholdMs
 
+/**
+ * Pure JVM-testable banner placement rule (`BW-088`):
+ * places toasts in the top safe zone whenever the fullscreen player is expanded so toasts
+ * never overlap the fullscreen seekbar or transport controls.
+ */
+internal enum class ToastBannerPlacement {
+    TOP_SAFE_AREA,
+    ABOVE_IME,
+    ABOVE_MULTI_SELECT_BAR,
+    ABOVE_BOTTOM_CHROME,
+    BOTTOM_DEFAULT,
+}
+
+internal fun resolveToastBannerPlacement(
+    fullscreenPlayerExpanded: Boolean,
+    imeVisible: Boolean,
+    anyMultiSelectActive: Boolean,
+    showBottomChrome: Boolean,
+): ToastBannerPlacement = when {
+    fullscreenPlayerExpanded -> ToastBannerPlacement.TOP_SAFE_AREA
+    imeVisible -> ToastBannerPlacement.ABOVE_IME
+    anyMultiSelectActive -> ToastBannerPlacement.ABOVE_MULTI_SELECT_BAR
+    showBottomChrome -> ToastBannerPlacement.ABOVE_BOTTOM_CHROME
+    else -> ToastBannerPlacement.BOTTOM_DEFAULT
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BiliWaveApp(viewModel: BiliWaveViewModel) {
@@ -165,9 +198,31 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     val playback by viewModel.playbackState.collectAsStateWithLifecycle()
     val undoBanner by viewModel.undoBannerState.collectAsStateWithLifecycle()
     val downloadState by viewModel.downloadProgressState.collectAsStateWithLifecycle()
-    // Independent, monotonic UI feedback stream: repeated identical messages still restart the
-    // banner because every event carries a fresh `seq`.
-    var uiEventNotice by remember { mutableStateOf<ToastNotice?>(null) }
+    // BW-084: Single monotonic uiEvents toast stream (zero BiliWaveUiState recomposition on toasts).
+    val uiEventNoticeState = remember { mutableStateOf<ToastNotice?>(null) }
+    val dismissActiveToast = remember(viewModel) {
+        {
+            val id = uiEventNoticeState.value?.id
+            uiEventNoticeState.value = null
+            if (id != null) viewModel.dismissToast(id) else viewModel.clearToast()
+        }
+    }
+    val performActiveToastAction: (Long) -> Unit = remember(viewModel) {
+        { id ->
+            if (uiEventNoticeState.value?.id == id) {
+                uiEventNoticeState.value = null
+            }
+            viewModel.performToastAction(id)
+        }
+    }
+    // BW-043: Bridges active toasts into the topmost BiliWaveModalSheet Dialog Window.
+    val sheetOverlayFeedback = remember(viewModel) {
+        SheetOverlayFeedbackController(
+            noticeState = uiEventNoticeState,
+            onDismiss = dismissActiveToast,
+            onAction = performActiveToastAction,
+        )
+    }
     val themePref by viewModel.themePreference.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -186,6 +241,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     val discoverFavListState = rememberLazyListState()
     val discoverSearchListState = rememberLazyListState()
     val playlistsListState = rememberLazyListState()
+    val playlistsGridState = rememberLazyGridState()
     val settingsListState = rememberLazyListState()
 
     // Controlled level-2 detail state hosted by the shell so BackHandler & active-tab tap stay coherent.
@@ -254,22 +310,11 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
         viewModel.selectTab(MainTab.LIBRARY)
     }
 
-    LaunchedEffect(state.toastNotice?.id) {
-        val notice = state.toastNotice ?: return@LaunchedEffect
-        val duration = ToastNoticePolicy.durationMs(
-            notice.tone,
-            hasAction = notice.actionLabel != null,
-            messageLength = notice.message.length,
-        )
-        delay(duration)
-        viewModel.dismissToast(notice.id)
-    }
-
     LaunchedEffect(Unit) {
-        viewModel.uiEvents.collect { event -> uiEventNotice = event.notice }
+        viewModel.uiEvents.collect { event -> uiEventNoticeState.value = event.notice }
     }
-    LaunchedEffect(uiEventNotice?.id) {
-        val notice = uiEventNotice ?: return@LaunchedEffect
+    LaunchedEffect(uiEventNoticeState.value?.id) {
+        val notice = uiEventNoticeState.value ?: return@LaunchedEffect
         delay(
             ToastNoticePolicy.durationMs(
                 notice.tone,
@@ -277,8 +322,8 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                 messageLength = notice.message.length,
             ),
         )
-        if (uiEventNotice?.id == notice.id) {
-            uiEventNotice = null
+        if (uiEventNoticeState.value?.id == notice.id) {
+            uiEventNoticeState.value = null
             viewModel.dismissToast(notice.id)
         }
     }
@@ -295,14 +340,143 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
     }
 
     val scrollToTopIfScrolled: (MainTab) -> Boolean = { tab ->
-        val targetList = activeListStateFor(tab)
-        val isScrolled = targetList.firstVisibleItemIndex > 0 || targetList.firstVisibleItemScrollOffset > 0
-        if (isScrolled && targetList.layoutInfo.totalItemsCount > 0) {
-            scope.launch { targetList.animateScrollToItem(0) }
-            true
+        if (tab == MainTab.PLAYLISTS && selectedPlaylistId.isNullOrBlank()) {
+            // BW-080: Playlists overview uses LazyVerticalGrid; scroll lifted playlistsGridState to top.
+            val isScrolled = playlistsGridState.firstVisibleItemIndex > 0 ||
+                playlistsGridState.firstVisibleItemScrollOffset > 0
+            if (isScrolled && playlistsGridState.layoutInfo.totalItemsCount > 0) {
+                scope.launch { playlistsGridState.animateScrollToItem(0) }
+                true
+            } else {
+                false
+            }
         } else {
-            false
+            val targetList = activeListStateFor(tab)
+            val isScrolled = targetList.firstVisibleItemIndex > 0 || targetList.firstVisibleItemScrollOffset > 0
+            if (isScrolled && targetList.layoutInfo.totalItemsCount > 0) {
+                scope.launch { targetList.animateScrollToItem(0) }
+                true
+            } else {
+                false
+            }
         }
+    }
+
+    // BW-050: Stable @Immutable Actions holders remembered once per viewModel/context.
+    val discoverActions = remember(viewModel) {
+        DiscoverScreenActions(
+            onSelectSubTab = viewModel::selectDiscoverSubTab,
+            onUpdateSearchQuery = viewModel::updateSearchQuery,
+            onClearSearchQuery = viewModel::clearSearchQuery,
+            onRunSearch = viewModel::runSearch,
+            onRefreshSearch = viewModel::refreshSearch,
+            onLoadMoreSearch = viewModel::loadMoreSearch,
+            onSelectSearchSortOrder = viewModel::selectSearchSortOrder,
+            onSearchHistoryClick = viewModel::searchFromHistory,
+            onRemoveSearchHistory = viewModel::removeSearchHistoryItem,
+            onClearSearchHistory = viewModel::clearSearchHistory,
+            onSelectDiscoverMode = viewModel::selectDiscoverMode,
+            onSelectUpFilter = viewModel::selectUpFilter,
+            onSelectUpSortOrder = viewModel::selectUpSortOrder,
+            onAddPriorityUp = viewModel::addPriorityUp,
+            onDeletePriorityUp = viewModel::deletePriorityUp,
+            onClearPriorityUpError = viewModel::clearPriorityUpError,
+            onRefreshDiscover = { viewModel.refreshDiscover(silent = false) },
+            onNextDiscoverBatch = viewModel::nextDiscoverBatch,
+            onLoadMoreDiscover = viewModel::loadMoreDiscover,
+            onSelectFavFolder = { id -> viewModel.selectFavFolder(id) },
+            onSelectFavFolderItem = { folder -> viewModel.selectFavFolder(folder) },
+            onSelectFavCategory = viewModel::setFavCategoryFilter,
+            onOpenBatchSubscribed = viewModel::openBatchSubscribedSheet,
+            onImportCurrentFavFolderAll = { viewModel.importCurrentFavFolderAll() },
+            onRefreshFavorites = { viewModel.refreshFavorites(silent = false) },
+            onLoadMoreFavItems = viewModel::loadMoreFavItems,
+            onGoToSettingsLogin = { viewModel.selectTab(MainTab.SETTINGS) },
+            onPlayDiscoverItem = { item, list, label ->
+                viewModel.playDiscoverItem(item, list, label)
+            },
+            onPlayDiscoverAll = { items, label ->
+                viewModel.playDiscoverAll(items, label)
+            },
+            onAddDiscoverItem = viewModel::addDiscoverItemToLibrary,
+            onToggleDiscoverFavorite = viewModel::toggleDiscoverFavorite,
+            onPlayNextDiscoverItem = viewModel::playNextDiscoverItem,
+            onAppendDiscoverItemToQueue = viewModel::appendDiscoverItemToQueue,
+            onAddDiscoverItemToPlaylist = viewModel::addDiscoverItemToPlaylist,
+            onCreatePlaylistAndAddDiscoverItem = viewModel::createPlaylistAndAddDiscoverItem,
+            onResolveDiscoverSelection = viewModel::openImportResolverFromDiscover,
+            onToggleFavSelectionMode = viewModel::setFavSelectionMode,
+            onToggleFavItemSelected = viewModel::toggleFavItemSelected,
+            onSelectAllFavItemsOnPage = viewModel::selectAllFavItemsOnPage,
+            onClearFavSelection = viewModel::clearFavSelection,
+            onImportSelectedFavItems = viewModel::importSelectedFavItems,
+            onFavBatchBarVisibleChanged = { favBatchBarVisible = it },
+            onOpenDirectLogin = {
+                viewModel.selectTab(MainTab.SETTINGS)
+                viewModel.openQrLogin()
+            },
+            onOpenImportLink = { viewModel.openImportDialog() },
+            onPlayLibraryTrack = { viewModel.playLibraryTrack(it) },
+        )
+    }
+    val playlistsActions = remember(viewModel) {
+        PlaylistsScreenActions(
+            onCreatePlaylist = viewModel::createPlaylist,
+            onRenamePlaylist = viewModel::renamePlaylist,
+            onSetPlaylistDefaultPlayMode = viewModel::setPlaylistDefaultPlayMode,
+            onPlayPlaylist = { pl -> viewModel.playPlaylist(pl, forceShuffle = false) },
+            onShufflePlaylist = { pl -> viewModel.playPlaylist(pl, forceShuffle = true) },
+            onAppendPlaylistToQueue = viewModel::appendPlaylistToQueue,
+            onDeletePlaylist = viewModel::deletePlaylist,
+            onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
+            onPlayTrackInPlaylist = viewModel::playTrackInPlaylist,
+            onPlayNextTrack = viewModel::playNextInQueue,
+            onAppendTrackToQueue = viewModel::appendTrackToQueue,
+            onAppendTracksToQueue = viewModel::appendTracksToQueue,
+            onFavoriteTracks = { viewModel.favoriteTracks(it) },
+            onRemoveTracksFromPlaylist = viewModel::removeTracksFromPlaylist,
+            onSelectionModeChanged = { playlistsMultiSelecting = it },
+            onToggleFavorite = viewModel::toggleFavorite,
+            onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
+            onCreatePlaylistAndAddTrack = viewModel::createPlaylistAndAddTrack,
+            onAddTracksToPlaylist = viewModel::addTracksToPlaylist,
+            onReorderPlaylistTrack = viewModel::reorderPlaylistTrack,
+        )
+    }
+    val settingsActions = remember(viewModel, context) {
+        SettingsScreenActions(
+            onSelectThemeMode = viewModel::setThemeMode,
+            onToggleDynamicColor = viewModel::setDynamicColor,
+            onToggleListSwipe = viewModel::setListSwipeGesturesEnabled,
+            onStartQrLogin = viewModel::startQrLogin,
+            onPollQrLogin = viewModel::pollQrLogin,
+            onRetryQrLogin = viewModel::retryQrLogin,
+            onCloseQrDialog = viewModel::closeQrDialog,
+            onOpenQrAuthInBilibiliApp = { viewModel.openCurrentQrAuthInBilibiliApp(context) },
+            onSaveQrToGallery = { viewModel.saveCurrentQrToGallery(context) },
+            onOpenCookieDialog = viewModel::openCookieDialog,
+            onSubmitCookieLogin = viewModel::submitCookieLogin,
+            onClearCookieLoginError = viewModel::clearCookieLoginError,
+            onLogout = viewModel::logout,
+            onToggleHiRes = viewModel::setEnableHiRes,
+            onSelectPreferredQn = viewModel::setPreferredQn,
+            onToggleAutoCache = viewModel::setAutoCache,
+            onSelectMaxCacheMB = viewModel::setMaxCacheMB,
+            onClearCache = viewModel::clearCache,
+            onOpenExportImport = viewModel::openExportImportDialog,
+            onCloseExportImport = viewModel::closeExportImportDialog,
+            onImportSanitizedJson = viewModel::importSanitizedLibraryJson,
+            onClearBackupImportError = viewModel::clearBackupImportError,
+            onConfirmBackup = { viewModel.confirmBackupImport() },
+            onConfirmBackupWithMode = viewModel::confirmBackupImport,
+            onCancelBackup = viewModel::cancelBackupImport,
+            onExportLibraryToUri = viewModel::exportLibraryToUri,
+            onImportLibraryFromUri = viewModel::importLibraryFromUri,
+            onShowMessage = viewModel::postMessage,
+            onCheckUpdates = viewModel::checkForUpdatesManual,
+            onToggleAutoCheckUpdate = viewModel::setAutoCheckUpdate,
+            onOpenUpdateDialog = viewModel::openUpdateDialog,
+        )
     }
 
     val onTabClick: (MainTab) -> Unit = { tab ->
@@ -375,6 +549,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
             is CoreInitState.Ready -> CompositionLocalProvider(
                 LocalListSwipeGesturesEnabled provides themePref.listSwipeGesturesEnabled,
                 LocalSwipeRowCoordinator provides swipeRowCoordinator,
+                LocalSheetOverlayFeedback provides sheetOverlayFeedback,
             ) {
                 val contentBottomModifier = when {
                     imeVisible -> Modifier.imePadding()
@@ -386,7 +561,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                     expanded = state.showNowPlayingSheet && hasTrack,
                     onExpandedChange = { viewModel.setPlayerOverlayExpanded(it) },
                     hasTrack = hasTrack,
-                    backgroundContent = { _ ->
+                    backgroundContent = {
                         Box(modifier = Modifier.fillMaxSize()) {
                             Box(
                                 modifier = Modifier
@@ -456,68 +631,18 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                                     viewModel.openImportDialog(prefill = url)
                                                     viewModel.resolveImportUrl(url)
                                                 },
+                                                degradedFromCorrupt = state.degradedFromCorrupt,
+                                                corruptBackupPath = state.corruptBackupPath,
+                                                onAcknowledgeCorruptReset = viewModel::acknowledgeCorruptReset,
                                             )
                                             MainTab.DISCOVER -> DiscoverScreen(
                                                 state = state,
-                                                listState = discoverListState,
-                                                onSelectSubTab = viewModel::selectDiscoverSubTab,
-                                                onUpdateSearchQuery = viewModel::updateSearchQuery,
-                                                onClearSearchQuery = viewModel::clearSearchQuery,
-                                                onRunSearch = viewModel::runSearch,
-                                                onRefreshSearch = viewModel::refreshSearch,
-                                                onLoadMoreSearch = viewModel::loadMoreSearch,
-                                                onSelectSearchSortOrder = viewModel::selectSearchSortOrder,
-                                                onSearchHistoryClick = viewModel::searchFromHistory,
-                                                onRemoveSearchHistory = viewModel::removeSearchHistoryItem,
-                                                onClearSearchHistory = viewModel::clearSearchHistory,
-                                                onSelectDiscoverMode = viewModel::selectDiscoverMode,
-                                                onSelectUpFilter = viewModel::selectUpFilter,
-                                                onSelectUpSortOrder = viewModel::selectUpSortOrder,
-                                                onAddPriorityUp = viewModel::addPriorityUp,
-                                                onDeletePriorityUp = viewModel::deletePriorityUp,
-                                                onRefreshDiscover = { viewModel.refreshDiscover(silent = false) },
-                                                onNextDiscoverBatch = viewModel::nextDiscoverBatch,
-                                                onLoadMoreDiscover = viewModel::loadMoreDiscover,
-                                                onSelectFavFolder = { id -> viewModel.selectFavFolder(id) },
-                                                onSelectFavFolderItem = { folder -> viewModel.selectFavFolder(folder) },
-                                                onSelectFavCategory = viewModel::setFavCategoryFilter,
-                                                onOpenBatchSubscribed = viewModel::openBatchSubscribedSheet,
-                                                onImportCurrentFavFolderAll = { viewModel.importCurrentFavFolderAll() },
-                                                onRefreshFavorites = { viewModel.refreshFavorites(silent = false) },
-                                                onLoadMoreFavItems = viewModel::loadMoreFavItems,
-                                                onGoToSettingsLogin = { viewModel.selectTab(MainTab.SETTINGS) },
-                                                onPlayDiscoverItem = { item, list, label ->
-                                                    viewModel.playDiscoverItem(item, list, label)
-                                                },
-                                                onPlayDiscoverAll = { items, label ->
-                                                    viewModel.playDiscoverAll(items, label)
-                                                },
-                                                onAddDiscoverItem = viewModel::addDiscoverItemToLibrary,
-                                                onToggleDiscoverFavorite = viewModel::toggleDiscoverFavorite,
-                                                onPlayNextDiscoverItem = viewModel::playNextDiscoverItem,
-                                                onAppendDiscoverItemToQueue = viewModel::appendDiscoverItemToQueue,
-                                                onAddDiscoverItemToPlaylist = viewModel::addDiscoverItemToPlaylist,
-                                                onCreatePlaylistAndAddDiscoverItem = viewModel::createPlaylistAndAddDiscoverItem,
-                                                onResolveDiscoverSelection = viewModel::openImportResolverFromDiscover,
-                                                onToggleFavSelectionMode = viewModel::setFavSelectionMode,
-                                                onToggleFavItemSelected = viewModel::toggleFavItemSelected,
-                                                onSelectAllFavItemsOnPage = viewModel::selectAllFavItemsOnPage,
-                                                onClearFavSelection = viewModel::clearFavSelection,
-                                                onImportSelectedFavItems = viewModel::importSelectedFavItems,
+                                                actions = discoverActions,
                                                 recommendListState = discoverListState,
                                                 favoritesListState = discoverFavListState,
                                                 searchListState = discoverSearchListState,
                                                 currentPlayingTrack = playback.currentTrack,
-                                                onFavBatchBarVisibleChanged = { favBatchBarVisible = it },
                                                 isAudioPlaying = playback.isPlaying,
-                                                onOpenDirectLogin = {
-                                                    viewModel.selectTab(MainTab.SETTINGS)
-                                                    viewModel.openQrLogin()
-                                                },
-                                                onOpenImportLink = {
-                                                    viewModel.openImportDialog()
-                                                },
-                                                onPlayLibraryTrack = { viewModel.playLibraryTrack(it) },
                                             )
                                             MainTab.PLAYLISTS -> PlaylistsScreen(
                                                 state = state,
@@ -525,27 +650,9 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                                     .takeIf { it.type == QueueSourceType.PLAYLIST }
                                                     ?.id,
                                                 currentTrackId = playback.currentTrack?.id,
+                                                actions = playlistsActions,
                                                 listState = playlistsListState,
-                                                onCreatePlaylist = viewModel::createPlaylist,
-                                                onRenamePlaylist = viewModel::renamePlaylist,
-                                                onSetPlaylistDefaultPlayMode = viewModel::setPlaylistDefaultPlayMode,
-                                                onPlayPlaylist = { pl -> viewModel.playPlaylist(pl, forceShuffle = false) },
-                                                onShufflePlaylist = { pl -> viewModel.playPlaylist(pl, forceShuffle = true) },
-                                                onAppendPlaylistToQueue = viewModel::appendPlaylistToQueue,
-                                                onDeletePlaylist = viewModel::deletePlaylist,
-                                                onRemoveTrackFromPlaylist = viewModel::removeTrackFromPlaylist,
-                                                onPlayTrackInPlaylist = viewModel::playTrackInPlaylist,
-                                                onPlayNextTrack = viewModel::playNextInQueue,
-                                                onAppendTrackToQueue = viewModel::appendTrackToQueue,
-                                                onAppendTracksToQueue = viewModel::appendTracksToQueue,
-                                                onFavoriteTracks = { viewModel.favoriteTracks(it) },
-                                                onRemoveTracksFromPlaylist = viewModel::removeTracksFromPlaylist,
-                                                onSelectionModeChanged = { playlistsMultiSelecting = it },
-                                                onToggleFavorite = viewModel::toggleFavorite,
-                                                onAddTrackToPlaylist = viewModel::addTrackToPlaylist,
-                                                onCreatePlaylistAndAddTrack = viewModel::createPlaylistAndAddTrack,
-                                                onAddTracksToPlaylist = viewModel::addTracksToPlaylist,
-                                                onReorderPlaylistTrack = viewModel::reorderPlaylistTrack,
+                                                gridState = playlistsGridState,
                                                 isAudioPlaying = playback.isPlaying,
                                                 selectedPlaylistId = selectedPlaylistId,
                                                 onSelectPlaylist = { selectedPlaylistId = it },
@@ -553,33 +660,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                             MainTab.SETTINGS -> SettingsScreen(
                                                 state = state,
                                                 themePreference = themePref,
-                                                onSelectThemeMode = viewModel::setThemeMode,
-                                                onToggleDynamicColor = viewModel::setDynamicColor,
-                                                onToggleListSwipe = viewModel::setListSwipeGesturesEnabled,
-                                                onStartQrLogin = viewModel::startQrLogin,
-                                                onPollQrLogin = viewModel::pollQrLogin,
-                                                onRetryQrLogin = viewModel::retryQrLogin,
-                                                onCloseQrDialog = viewModel::closeQrDialog,
-                                                onOpenQrAuthInBilibiliApp = { viewModel.openCurrentQrAuthInBilibiliApp(context) },
-                                                onSaveQrToGallery = { viewModel.saveCurrentQrToGallery(context) },
-                                                onOpenCookieDialog = viewModel::openCookieDialog,
-                                                onSubmitCookieLogin = viewModel::submitCookieLogin,
-                                                onLogout = viewModel::logout,
-                                                onToggleHiRes = viewModel::setEnableHiRes,
-                                                onToggleAutoCache = viewModel::setAutoCache,
-                                                onSelectMaxCacheMB = viewModel::setMaxCacheMB,
-                                                onClearCache = viewModel::clearCache,
-                                                onOpenExportImport = viewModel::openExportImportDialog,
-                                                onCloseExportImport = viewModel::closeExportImportDialog,
-                                                onImportSanitizedJson = viewModel::importSanitizedLibraryJson,
-                                                onConfirmBackup = viewModel::confirmBackupImport,
-                                                onCancelBackup = viewModel::cancelBackupImport,
-                                                onExportLibraryToUri = viewModel::exportLibraryToUri,
-                                                onImportLibraryFromUri = viewModel::importLibraryFromUri,
-                                                onShowMessage = viewModel::postMessage,
-                                                onCheckUpdates = viewModel::checkForUpdatesManual,
-                                                onToggleAutoCheckUpdate = viewModel::setAutoCheckUpdate,
-                                                onOpenUpdateDialog = viewModel::openUpdateDialog,
+                                                actions = settingsActions,
                                                 listState = settingsListState,
                                             )
                                         }
@@ -613,7 +694,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                             }
                         }
                     },
-                    miniPlayerContent = { dragMod, _ ->
+                    miniPlayerContent = { dragMod ->
                         // Instant hide on IME (zero list relayout); smooth collapse on multi-select.
                         if (!imeVisible) {
                             Box(
@@ -652,7 +733,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                             }
                         }
                     },
-                    fullPlayerContent = { _, onCollapse ->
+                    fullPlayerContent = { sheetNestedScroll, onCollapse ->
                         val lyricTrackId = playback.currentTrack?.id
                         FullNowPlayingSheet(
                             playback = playback,
@@ -685,6 +766,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                             },
                             onRetry = { viewModel.playbackController.retryCurrentTrack(forceRefresh = true) },
                             sleepTimerStateFlow = viewModel.sleepTimerState,
+                            sheetNestedScrollConnection = sheetNestedScroll,
                         )
                     },
                 )
@@ -787,7 +869,7 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                 "https://github.com/Dongyurocket/BiliWave/releases"
                             }
                             runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                                val intent = Intent(Intent.ACTION_VIEW, targetUrl.toUri()).apply {
                                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 }
                                 context.startActivity(intent)
@@ -800,52 +882,52 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
             }
         }
 
-        // Dynamic bottom banner stack: independent BiliWaveUndoBanner + BiliWaveToastBanner
-        // coexist cleanly without evicting one another (`D-05` / §5.3).
-        val bannerModifier = when {
-            state.showNowPlayingSheet && hasTrack -> Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+        // Dynamic banner stack: independent BiliWaveUndoBanner + BiliWaveToastBanner (`D-05` / §5.3).
+        // BW-088: when fullscreen player is expanded, anchor toasts in the top safe zone below the
+        // player top bar so they never overlap the seekbar; BW-043: yield to open BiliWaveModalSheet.
+        val placement = resolveToastBannerPlacement(
+            fullscreenPlayerExpanded = state.showNowPlayingSheet && hasTrack,
+            imeVisible = imeVisible,
+            anyMultiSelectActive = anyMultiSelectActive,
+            showBottomChrome = showBottomChrome,
+        )
+        val bannerModifier = when (placement) {
+            ToastBannerPlacement.TOP_SAFE_AREA -> Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 96.dp)
-            imeVisible -> Modifier
+                .padding(top = 56.dp)
+            ToastBannerPlacement.ABOVE_IME -> Modifier
                 .align(Alignment.BottomCenter)
                 .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 16.dp)
-            anyMultiSelectActive -> Modifier
+            ToastBannerPlacement.ABOVE_MULTI_SELECT_BAR -> Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 76.dp)
-            showBottomChrome -> Modifier
+            ToastBannerPlacement.ABOVE_BOTTOM_CHROME -> Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 20.dp)
                 .padding(bottom = effectiveBottomChromeDp + 12.dp)
-            else -> Modifier
+            ToastBannerPlacement.BOTTOM_DEFAULT -> Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 20.dp)
         }
 
+        val hideRootToast = state.showQueueSheet || sheetOverlayFeedback.hasActiveSheet
         Column(
             modifier = bannerModifier,
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             BiliWaveToastBanner(
-                notice = if (state.showQueueSheet) null else (uiEventNotice ?: state.toastNotice),
-                onDismiss = {
-                    if (uiEventNotice != null) {
-                        val id = uiEventNotice?.id
-                        uiEventNotice = null
-                        if (id != null) viewModel.dismissToast(id) else viewModel.clearToast()
-                    } else {
-                        viewModel.clearToast()
-                    }
-                },
-                onAction = { id -> viewModel.performToastAction(id) },
+                notice = if (hideRootToast) null else uiEventNoticeState.value,
+                onDismiss = dismissActiveToast,
+                onAction = performActiveToastAction,
             )
             BiliWaveUndoBanner(
                 state = if (state.showQueueSheet) null else undoBanner?.toComponentState(),
@@ -932,7 +1014,7 @@ private fun BiliWaveCompactNavBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .height(58.dp)
+                    .heightIn(min = 58.dp)
                     .padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
@@ -1011,7 +1093,6 @@ private fun AppUpdateBottomSheet(
     onIgnoreVersion: () -> Unit,
     onOpenInBrowser: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val palette = BiliWaveTheme.colors
     val currentVer = update.currentVersion.removePrefix("v")
     val latestVer = update.latestVersion.removePrefix("v")
@@ -1022,11 +1103,18 @@ private fun AppUpdateBottomSheet(
     }
     val canDirectDownload = inAppEligibilityError == null && UpdateManager.canDownloadInApp(update)
     val busy = downloadState is UpdateDownloadState.Downloading || downloadState is UpdateDownloadState.Verifying
+    val busyState by rememberUpdatedState(busy)
+    // BW-083: prevent accidental swipe-dismiss or back-dismiss while downloading/verifying APK.
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target -> target != SheetValue.Hidden || !busyState },
+    )
 
     BiliWaveModalSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busyState) onDismiss() },
         sheetState = sheetState,
     ) {
+        BackHandler(enabled = busy) { /* Block accidental dismissal during APK download/verification. */ }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1119,6 +1207,7 @@ private fun AppUpdateBottomSheet(
                                 modifier = Modifier.fillMaxWidth(),
                                 color = palette.brandPrimary,
                                 trackColor = palette.sliderInactiveTrack,
+                                drawStopIndicator = {},
                             )
                         } else {
                             LinearProgressIndicator(
@@ -1178,49 +1267,43 @@ private fun AppUpdateBottomSheet(
                 }
             }
 
+            // BW-083: unify AppUpdateBottomSheet CTA buttons with BiliWave 3.0 button primitives.
             when (downloadState) {
                 is UpdateDownloadState.Downloading, UpdateDownloadState.Verifying -> {
-                    OutlinedButton(
+                    BiliWaveSecondaryButton(
+                        text = "取消下载",
                         onClick = onCancelDownload,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
-                    ) {
-                        Text("取消下载")
-                    }
+                    )
                 }
                 is UpdateDownloadState.NeedsInstallPermission -> {
-                    Button(
+                    BiliWavePrimaryButton(
+                        text = "继续安装",
                         onClick = onRetryInstall,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
-                    ) {
-                        Text("继续安装", fontWeight = FontWeight.Medium)
-                    }
+                    )
                 }
                 is UpdateDownloadState.ReadyToInstall -> {
-                    Button(
+                    BiliWavePrimaryButton(
+                        text = "安装更新",
                         onClick = onRetryInstall,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
-                    ) {
-                        Text("安装更新", fontWeight = FontWeight.Medium)
-                    }
+                    )
                 }
                 UpdateDownloadState.Idle, is UpdateDownloadState.Error -> {
-                    Button(
+                    BiliWavePrimaryButton(
+                        text = if (canDirectDownload) "下载并安装" else "前往 Release 页面手动下载",
                         onClick = if (canDirectDownload) onDownloadAndInstall else onOpenInBrowser,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            text = if (canDirectDownload) "下载并安装" else "前往 Release 页面手动下载",
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
+                    )
                 }
             }
 
@@ -1228,22 +1311,20 @@ private fun AppUpdateBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (!busy) OutlinedButton(
+                if (!busy) BiliWaveSecondaryButton(
+                    text = "稍后提醒",
                     onClick = onDismiss,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 44.dp),
-                ) {
-                    Text("稍后提醒", maxLines = 1)
-                }
-                if (canDirectDownload) OutlinedButton(
+                )
+                if (canDirectDownload) BiliWaveSecondaryButton(
+                    text = "浏览器下载",
                     onClick = onOpenInBrowser,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 44.dp),
-                ) {
-                    Text("浏览器下载", maxLines = 1)
-                }
+                )
             }
 
             Row(

@@ -2,15 +2,20 @@ package com.biliwave.android.update
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import com.biliwave.android.BuildConfig
 import com.biliwave.android.core.UpdateCheckInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.File
@@ -21,6 +26,7 @@ import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 sealed interface UpdateDownloadState {
@@ -56,19 +62,19 @@ class UpdateManager(context: Context) {
     fun isAutoCheckEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
 
     fun setAutoCheckEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATE, enabled).apply()
+        prefs.edit { putBoolean(KEY_AUTO_CHECK_UPDATE, enabled) }
     }
 
     fun lastCheckEpochMs(): Long = prefs.getLong(KEY_LAST_CHECK_EPOCH_MS, 0L)
 
     fun recordLastCheckEpochMs(epochMs: Long = System.currentTimeMillis()) {
-        prefs.edit().putLong(KEY_LAST_CHECK_EPOCH_MS, epochMs).apply()
+        prefs.edit { putLong(KEY_LAST_CHECK_EPOCH_MS, epochMs) }
     }
 
     fun ignoredVersion(): String = prefs.getString(KEY_IGNORED_VERSION, "").orEmpty()
 
     fun setIgnoredVersion(version: String) {
-        prefs.edit().putString(KEY_IGNORED_VERSION, normalizeVersion(version)).apply()
+        prefs.edit { putString(KEY_IGNORED_VERSION, normalizeVersion(version)) }
     }
 
     fun cleanupStaleApks(): Int = cleanupStaleApks(appContext.cacheDir)
@@ -92,78 +98,81 @@ class UpdateManager(context: Context) {
 
         if (partFile.exists()) partFile.delete()
 
-        var connection: HttpURLConnection? = null
+        // BW-085: immediately disconnect blocking HttpURLConnection when the coroutine is cancelled
+        // so cancelling a slow APK download does not wait up to READ_TIMEOUT_MS (30s).
+        val activeConnection = AtomicReference<HttpURLConnection?>(null)
         try {
-            connection = openAllowedConnectionWithRedirects(rawUrl)
-            val responseCode = connection.responseCode
-            if (responseCode !in 200..299) {
-                return@withContext UpdateDownloadResult.Failed("下载安装包失败（HTTP $responseCode）")
-            }
-
-            val contentLength = connection.contentLengthLong
-            val expectedTotal = when {
-                contentLength > 0L -> contentLength
-                (info.assetSizeBytes ?: 0L) > 0L -> info.assetSizeBytes!!
-                else -> -1L
-            }
-
-            var downloaded = 0L
-            var lastReportedBytes = 0L
-            var lastReportAt = 0L
-            onProgress(0L, expectedTotal)
-
-            BufferedInputStream(connection.inputStream).use { input ->
-                FileOutputStream(partFile).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        val now = System.currentTimeMillis()
-                        if (downloaded - lastReportedBytes >= PROGRESS_BYTE_STEP || now - lastReportAt >= PROGRESS_TIME_STEP_MS) {
-                            lastReportedBytes = downloaded
-                            lastReportAt = now
-                            onProgress(downloaded, expectedTotal)
-                        }
-                    }
-                    output.flush()
+            withCancellableHttpConnection(activeConnection) {
+                val connection = openAllowedConnectionWithRedirects(rawUrl, activeConnection)
+                coroutineContext.ensureActive()
+                val responseCode = connection.responseCode
+                if (responseCode !in 200..299) {
+                    return@withCancellableHttpConnection UpdateDownloadResult.Failed("下载安装包失败（HTTP $responseCode）")
                 }
-            }
-            onProgress(downloaded, if (expectedTotal > 0L) expectedTotal else downloaded)
 
-            // DEC-2 / AU-13: Strict Fail-Closed SHA-256 verification (never skip missing/blank hashes).
-            onVerifying()
-            if (!verifyFileSha256(partFile, expectedSha)) {
-                partFile.delete()
-                return@withContext UpdateDownloadResult.Failed("安装包校验失败，已自动删除，请重试或通过浏览器下载")
-            }
+                val contentLength = connection.contentLengthLong
+                val expectedTotal = when {
+                    contentLength > 0L -> contentLength
+                    (info.assetSizeBytes ?: 0L) > 0L -> info.assetSizeBytes!!
+                    else -> -1L
+                }
 
-            if (targetApk.exists()) targetApk.delete()
-            if (!partFile.renameTo(targetApk)) {
-                partFile.copyTo(targetApk, overwrite = true)
-                partFile.delete()
-            }
+                var downloaded = 0L
+                var lastReportedBytes = 0L
+                var lastReportAt = 0L
+                onProgress(0L, expectedTotal)
 
-            UpdateDownloadResult.ReadyToInstall(targetApk)
+                BufferedInputStream(connection.inputStream).use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (downloaded - lastReportedBytes >= PROGRESS_BYTE_STEP || now - lastReportAt >= PROGRESS_TIME_STEP_MS) {
+                                lastReportedBytes = downloaded
+                                lastReportAt = now
+                                onProgress(downloaded, expectedTotal)
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                coroutineContext.ensureActive()
+                onProgress(downloaded, if (expectedTotal > 0L) expectedTotal else downloaded)
+
+                // DEC-2 / AU-13: Strict Fail-Closed SHA-256 verification (never skip missing/blank hashes).
+                onVerifying()
+                if (!verifyFileSha256(partFile, expectedSha)) {
+                    partFile.delete()
+                    return@withCancellableHttpConnection UpdateDownloadResult.Failed("安装包校验失败，已自动删除，请重试或通过浏览器下载")
+                }
+
+                if (targetApk.exists()) targetApk.delete()
+                if (!partFile.renameTo(targetApk)) {
+                    partFile.copyTo(targetApk, overwrite = true)
+                    partFile.delete()
+                }
+
+                UpdateDownloadResult.ReadyToInstall(targetApk)
+            }
         } catch (cancel: CancellationException) {
             partFile.delete()
             throw cancel
         } catch (err: Exception) {
+            coroutineContext.ensureActive()
             partFile.delete()
             UpdateDownloadResult.Failed("下载失败：${err.message ?: "网络连接中断"}")
         } finally {
-            connection?.disconnect()
+            runCatching { activeConnection.getAndSet(null)?.disconnect() }
         }
     }
 
     fun canRequestPackageInstalls(context: Context = appContext): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
+        return context.packageManager.canRequestPackageInstalls()
     }
 
     fun launchApkInstaller(context: Context = appContext, apkFile: File): UpdateInstallLaunchResult {
@@ -188,11 +197,10 @@ class UpdateManager(context: Context) {
     }
 
     fun openUnknownAppSourcesSettings(context: Context = appContext): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         return runCatching {
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
+                "package:${context.packageName}".toUri(),
             ).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -201,9 +209,13 @@ class UpdateManager(context: Context) {
         }.getOrDefault(false)
     }
 
-    private fun openAllowedConnectionWithRedirects(initialUrl: String): HttpURLConnection {
+    private suspend fun openAllowedConnectionWithRedirects(
+        initialUrl: String,
+        activeConnection: AtomicReference<HttpURLConnection?>,
+    ): HttpURLConnection {
         var currentUrl = initialUrl
         repeat(MAX_REDIRECTS + 1) { hop ->
+            coroutineContext.ensureActive()
             if (!isAllowedDownloadUrl(currentUrl)) {
                 throw SecurityException("重定向目标不在官方下载白名单中")
             }
@@ -215,9 +227,12 @@ class UpdateManager(context: Context) {
                 setRequestProperty("User-Agent", "BiliWave/${BuildConfig.VERSION_NAME}")
                 setRequestProperty("Accept", "application/octet-stream")
             }
+            activeConnection.set(conn)
+            coroutineContext.ensureActive()
             val status = conn.responseCode
             if (status in listOf(301, 302, 303, 307, 308)) {
                 val location = conn.getHeaderField("Location")
+                activeConnection.compareAndSet(conn, null)
                 conn.disconnect()
                 if (location.isNullOrBlank() || hop >= MAX_REDIRECTS) {
                     throw IllegalStateException("重定向次数过多或缺少目标地址")
@@ -254,6 +269,30 @@ class UpdateManager(context: Context) {
         )
 
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+
+        /**
+         * Runs [block] while immediately calling `HttpURLConnection.disconnect()` from a companion
+         * watcher coroutine whenever the enclosing coroutine is cancelled (`BW-085`), aborting
+         * blocking socket reads without waiting for `READ_TIMEOUT_MS`.
+         */
+        internal suspend fun <T> withCancellableHttpConnection(
+            activeConnection: AtomicReference<HttpURLConnection?>,
+            block: suspend () -> T,
+        ): T = coroutineScope {
+            val watcher = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    runCatching { activeConnection.getAndSet(null)?.disconnect() }
+                }
+            }
+            try {
+                block()
+            } finally {
+                watcher.cancel()
+                runCatching { activeConnection.getAndSet(null)?.disconnect() }
+            }
+        }
 
         fun normalizeVersion(version: String): String =
             version.trim().removePrefix("v").removePrefix("V")

@@ -30,6 +30,8 @@ object BiliStreamFailureClassifier {
         "没有找到",
         "区域限制",
         "仅限",
+        "解码",
+        "不支持该音频",
         "copyright",
     )
 

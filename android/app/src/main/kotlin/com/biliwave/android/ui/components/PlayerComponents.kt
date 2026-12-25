@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -37,6 +38,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -55,6 +57,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -111,6 +114,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -125,6 +129,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -152,11 +157,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -426,11 +437,12 @@ object QueueReorderPolicy {
 }
 
 /**
- * Continuous gesture-driven host bridging MiniPlayer and FullNowPlayingSheet via a single
- * [AnchoredDraggableState] (`BiliWave 3.0` §4.1).
- *
- * Ready for `BiliWaveApp.kt` integration: drives continuous `expansion in [0f, 1f]` background
- * scale/corner parallax, scrim dimming, MiniPlayer pull-up, and Android 14+ predictive back.
+ * Continuous gesture-driven host bridging MiniPlayer and FullNowPlayingSheet via ONE single
+ * [AnchoredDraggableState] (`BiliWave 3.0` §4.1, `BW-039` D-07, `BW-050` 120Hz zero-recomposition):
+ * - All per-frame `draggableState.offset` & `predictiveBackProgress` reads stay inside
+ *   `graphicsLayer {}` / `drawBehind {}` phases (0 Composition recompositions during drag/fling).
+ * - Owns the sole [PredictiveBackHandler] for collapsing the player overlay.
+ * - Exposes a shared [NestedScrollConnection] for the Lyrics list top-edge pull-down handoff.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -438,9 +450,9 @@ fun PlayerOverlayHost(
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     hasTrack: Boolean,
-    backgroundContent: @Composable (expansion: Float) -> Unit,
-    miniPlayerContent: @Composable (modifier: Modifier, expansion: Float) -> Unit,
-    fullPlayerContent: @Composable (expansion: Float, onCollapse: () -> Unit) -> Unit,
+    backgroundContent: @Composable () -> Unit,
+    miniPlayerContent: @Composable (modifier: Modifier) -> Unit,
+    fullPlayerContent: @Composable (nestedScrollConnection: NestedScrollConnection, onCollapse: () -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val reducedMotion = LocalReducedMotion.current
@@ -470,10 +482,13 @@ fun PlayerOverlayHost(
 
     var containerHeightPx by remember { mutableFloatStateOf(0f) }
     var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
+    val latestExpanded by rememberUpdatedState(expanded)
+    val latestHasTrack by rememberUpdatedState(hasTrack)
+    val latestOnExpandedChange by rememberUpdatedState(onExpandedChange)
 
     LaunchedEffect(containerHeightPx) {
         if (containerHeightPx > 0f) {
-            val targetAnchor = if (expanded && hasTrack) {
+            val targetAnchor = if (latestExpanded && latestHasTrack) {
                 PlayerSheetAnchor.EXPANDED
             } else {
                 PlayerSheetAnchor.COLLAPSED
@@ -499,8 +514,6 @@ fun PlayerOverlayHost(
         }
     }
 
-    val latestExpanded by rememberUpdatedState(expanded)
-    val latestOnExpandedChange by rememberUpdatedState(onExpandedChange)
     LaunchedEffect(draggableState) {
         snapshotFlow { draggableState.settledValue }
             .distinctUntilChanged()
@@ -512,14 +525,86 @@ fun PlayerOverlayHost(
             }
     }
 
-    val rawExpansion = if (containerHeightPx > 0f && !draggableState.offset.isNaN()) {
-        PlayerOverlayPolicy.expansionFraction(draggableState.offset, containerHeightPx)
-    } else if (expanded && hasTrack) {
-        1f
-    } else {
-        0f
+    fun readEffectiveExpansion(): Float {
+        val h = containerHeightPx
+        val offset = draggableState.offset
+        val raw = if (h > 0f && !offset.isNaN()) {
+            PlayerOverlayPolicy.expansionFraction(offset, h)
+        } else if (latestExpanded && latestHasTrack) {
+            1f
+        } else {
+            0f
+        }
+        return (raw * (1f - predictiveBackProgress * 0.35f)).coerceIn(0f, 1f)
     }
-    val effectiveExpansion = (rawExpansion * (1f - predictiveBackProgress * 0.35f)).coerceIn(0f, 1f)
+
+    // Discrete visibility gates flip at most twice per gesture -> 0 per-frame recompositions.
+    val showScrim by remember(draggableState) {
+        derivedStateOf {
+            latestHasTrack && (latestExpanded || PlayerOverlayPolicy.scrimAlpha(readEffectiveExpansion()) > 0.005f)
+        }
+    }
+    val showFullPlayer by remember(draggableState) {
+        derivedStateOf {
+            latestHasTrack && (latestExpanded || readEffectiveExpansion() > 0.002f)
+        }
+    }
+    // True only once the sheet has fully settled at EXPANDED. The mini slot may stop accepting
+    // pointer input / accessibility actions then, but must stay mounted for the whole drag &
+    // settle lifecycle (see the mini slot below).
+    val miniSlotSettledExpanded by remember(draggableState) {
+        derivedStateOf {
+            draggableState.settledValue == PlayerSheetAnchor.EXPANDED &&
+                draggableState.currentValue == PlayerSheetAnchor.EXPANDED &&
+                !draggableState.isAnimationRunning
+        }
+    }
+
+    // Shared NestedScrollConnection so pulling down from the top of Lyrics drives draggableState.
+    val sheetNestedScrollConnection = remember(draggableState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y < 0f) {
+                    val current = draggableState.offset
+                    if (!current.isNaN() && current > 0f) {
+                        val consumed = draggableState.dispatchRawDelta(available.y)
+                        return Offset(0f, consumed)
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f && containerHeightPx > 0f) {
+                    val consumedY = draggableState.dispatchRawDelta(available.y)
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                val current = draggableState.offset
+                if (!current.isNaN() && current > 0f) {
+                    draggableState.settle(available.y)
+                    return available
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val current = draggableState.offset
+                if (!current.isNaN() && current > 0f) {
+                    draggableState.settle(available.y)
+                    return available
+                }
+                return Velocity.Zero
+            }
+        }
+    }
 
     if (hasTrack && expanded) {
         PredictiveBackHandler(enabled = true) { progress ->
@@ -527,11 +612,22 @@ fun PlayerOverlayHost(
                 progress.collect { backEvent ->
                     predictiveBackProgress = backEvent.progress.coerceIn(0f, 1f)
                 }
-                predictiveBackProgress = 0f
                 latestOnExpandedChange(false)
             } catch (cancel: CancellationException) {
                 predictiveBackProgress = 0f
                 throw cancel
+            }
+        }
+    }
+
+    val collapseSheet: () -> Unit = remember(draggableState) {
+        {
+            scope.launch {
+                if (containerHeightPx > 0f) {
+                    draggableState.animateTo(PlayerSheetAnchor.COLLAPSED)
+                }
+                predictiveBackProgress = 0f
+                latestOnExpandedChange(false)
             }
         }
     }
@@ -541,84 +637,94 @@ fun PlayerOverlayHost(
             .fillMaxSize()
             .onSizeChanged { containerHeightPx = it.height.toFloat() },
     ) {
-        // Underlying app surface with GPU-only scale & corner parallax.
-        val bgScale = PlayerOverlayPolicy.backgroundScale(effectiveExpansion, reducedMotion)
-        val bgCornerPx = with(density) {
-            PlayerOverlayPolicy.backgroundCornerDp(effectiveExpansion, reducedMotion).dp.toPx()
-        }
+        // Underlying app surface with GPU-only scale & corner parallax (Layer phase only).
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
+                    val exp = readEffectiveExpansion()
+                    val bgScale = PlayerOverlayPolicy.backgroundScale(exp, reducedMotion)
+                    val bgCornerPx = PlayerOverlayPolicy.backgroundCornerDp(exp, reducedMotion).dp.toPx()
                     scaleX = bgScale
                     scaleY = bgScale
                     if (bgCornerPx > 0.5f) {
                         shape = RoundedCornerShape(bgCornerPx)
                         clip = true
+                    } else {
+                        clip = false
                     }
                 },
         ) {
-            backgroundContent(effectiveExpansion)
+            backgroundContent()
         }
 
-        // Scrim veil over background during continuous transition.
-        val scrimAlpha = PlayerOverlayPolicy.scrimAlpha(effectiveExpansion)
-        if (scrimAlpha > 0.005f) {
+        // Scrim veil over background during continuous transition (Draw phase only).
+        if (showScrim) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = scrimAlpha)),
+                    .drawBehind {
+                        val alpha = PlayerOverlayPolicy.scrimAlpha(readEffectiveExpansion())
+                        if (alpha > 0.005f) {
+                            drawRect(Color.Black.copy(alpha = alpha))
+                        }
+                    },
             )
         }
 
         // MiniPlayer slot wired to the shared vertical AnchoredDraggableState.
+        // IMPORTANT: keep this composable mounted for the whole drag & settle lifecycle.
+        // Gating it on the fade alpha used to unmount the .anchoredDraggable node at ~25%
+        // expansion, which cancelled the pointer gesture and AnchoredDraggableState.settle()
+        // mid-flight and left `expanded` stuck at false.
         if (hasTrack) {
-            val miniAlpha = PlayerOverlayPolicy.miniPlayerFadeAlpha(effectiveExpansion)
-            if (miniAlpha > 0.01f) {
-                val dragMod = Modifier
+            val dragMod = Modifier
+                .anchoredDraggable(
+                    state = draggableState,
+                    orientation = Orientation.Vertical,
+                    enabled = containerHeightPx > 0f && !miniSlotSettledExpanded,
+                )
+                .graphicsLayer {
+                    alpha = PlayerOverlayPolicy.miniPlayerFadeAlpha(readEffectiveExpansion())
+                }
+            Box(modifier = if (miniSlotSettledExpanded) Modifier.clearAndSetSemantics {} else Modifier) {
+                miniPlayerContent(dragMod)
+            }
+        }
+
+        // Fullscreen player overlay translating continuously from bottom to top (single state machine).
+        if (showFullPlayer) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
                     .anchoredDraggable(
                         state = draggableState,
                         orientation = Orientation.Vertical,
                         enabled = containerHeightPx > 0f,
                     )
-                    .graphicsLayer { alpha = miniAlpha }
-                miniPlayerContent(dragMod, effectiveExpansion)
-            }
-        }
-
-        // Fullscreen player overlay translating continuously from bottom to top.
-        if (hasTrack && (expanded || effectiveExpansion > 0.002f)) {
-            val baseOffsetY = if (!draggableState.offset.isNaN()) {
-                draggableState.offset.coerceAtLeast(0f)
-            } else if (expanded) {
-                0f
-            } else {
-                containerHeightPx
-            }
-            val backShiftPx = with(density) { (predictiveBackProgress * 72f).dp.toPx() }
-            val backScale = if (reducedMotion) 1f else lerpFloat(1f, 0.94f, predictiveBackProgress)
-            val backCornerPx = with(density) { (predictiveBackProgress * 24f).dp.toPx() }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
                     .graphicsLayer {
+                        val rawOffset = draggableState.offset
+                        val baseOffsetY = when {
+                            !rawOffset.isNaN() -> rawOffset.coerceAtLeast(0f)
+                            latestExpanded -> 0f
+                            else -> containerHeightPx
+                        }
+                        val backProgress = predictiveBackProgress
+                        val backShiftPx = (backProgress * 72f).dp.toPx()
+                        val backScale = if (reducedMotion) 1f else lerpFloat(1f, 0.94f, backProgress)
+                        val backCornerPx = (backProgress * 24f).dp.toPx()
                         translationY = baseOffsetY + backShiftPx
                         scaleX = backScale
                         scaleY = backScale
                         if (backCornerPx > 0.5f) {
                             shape = RoundedCornerShape(backCornerPx)
                             clip = true
+                        } else {
+                            clip = false
                         }
                     },
             ) {
-                fullPlayerContent(effectiveExpansion) {
-                    scope.launch {
-                        if (containerHeightPx > 0f) {
-                            draggableState.animateTo(PlayerSheetAnchor.COLLAPSED)
-                        }
-                        latestOnExpandedChange(false)
-                    }
-                }
+                fullPlayerContent(sheetNestedScrollConnection, collapseSheet)
             }
         }
     }
@@ -635,11 +741,11 @@ private fun TransportAction(
 ) {
     Column(
         modifier = Modifier
-            .width(64.dp)
+            .widthIn(min = 64.dp)
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(BiliWaveRadius.Sm))
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(vertical = 4.dp),
+            .padding(horizontal = 4.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -671,13 +777,18 @@ private fun TransportAction(
     }
 }
 
+/**
+ * Horizontal track-swipe + tap gesture modifier (`BW-039` D-07):
+ * - Strictly handles horizontal track skipping (`SwipeMath.playerHorizontal`) and clean taps.
+ * - Yields all vertical motion unconsumed to parent [PlayerOverlayHost] `anchoredDraggable`.
+ */
 @Composable
 private fun Modifier.playerSwipe(
     trackId: String,
     onTap: () -> Unit,
     onSkipNext: () -> Unit,
     onSkipPrevious: () -> Unit,
-    expandOnSwipeUp: Boolean = false,
+    isMiniPlayer: Boolean = false,
 ): Modifier {
     val tap by rememberUpdatedState(onTap)
     val next by rememberUpdatedState(onSkipNext)
@@ -689,10 +800,9 @@ private fun Modifier.playerSwipe(
     var dragX by remember { mutableFloatStateOf(0f) }
 
     // Keep the pointer origin stationary while translating the artwork beneath it.
-    return pointerInput(trackId, expandOnSwipeUp, reducedMotion) {
-        val threshold = if (expandOnSwipeUp) SwipeMath.miniThreshold.toPx() else SwipeMath.coverThreshold.toPx()
-        val limit = if (expandOnSwipeUp) threshold * 1.18f else SwipeMath.coverLimit.toPx()
-        val expandThreshold = 32.dp.toPx()
+    return pointerInput(trackId, isMiniPlayer, reducedMotion) {
+        val threshold = if (isMiniPlayer) SwipeMath.miniThreshold.toPx() else SwipeMath.coverThreshold.toPx()
+        val limit = if (isMiniPlayer) threshold * 1.18f else SwipeMath.coverLimit.toPx()
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val slop = viewConfiguration.touchSlop
@@ -705,9 +815,9 @@ private fun Modifier.playerSwipe(
                     val delta = change.position - down.position
                     if (horizontal == null && maxOf(abs(delta.x), abs(delta.y)) > slop) {
                         horizontal = SwipeMath.playerHorizontal(delta.x, delta.y)
-                        if (!horizontal && (!expandOnSwipeUp || abs(delta.x) > abs(delta.y))) break
-                        if (expandOnSwipeUp && !horizontal && delta.y > 0f) break
-                        if (horizontal) rebound?.cancel()
+                        // Yield vertical gestures unconsumed so PlayerOverlayHost anchoredDraggable owns them.
+                        if (horizontal != true) break
+                        rebound?.cancel()
                     }
                     if (horizontal == true) {
                         val resisted = SwipeMath.resistedOffset(delta.x, threshold).coerceIn(-limit, limit)
@@ -720,27 +830,17 @@ private fun Modifier.playerSwipe(
                             haptics.thresholdDeactivate()
                             crossedThreshold = false
                         }
-                    } else if (horizontal == false && expandOnSwipeUp) {
-                        val nowExpandCrossed = delta.y <= -expandThreshold
-                        if (nowExpandCrossed && !crossedThreshold) {
-                            haptics.thresholdActivate()
-                            crossedThreshold = true
-                        } else if (!nowExpandCrossed && crossedThreshold) {
-                            haptics.thresholdDeactivate()
-                            crossedThreshold = false
-                        }
+                        change.consume()
                     }
-                    if (horizontal != null || !change.pressed) change.consume()
                     if (!change.pressed) {
                         when {
-                            horizontal == null -> tap()
-                            horizontal && SwipeMath.reached(dragX, threshold) -> {
+                            horizontal == null && maxOf(abs(delta.x), abs(delta.y)) <= slop -> {
+                                change.consume()
+                                tap()
+                            }
+                            horizontal == true && SwipeMath.reached(dragX, threshold) -> {
                                 haptics.crispClick()
                                 if (dragX < 0f) next() else previous()
-                            }
-                            !horizontal && delta.y <= -expandThreshold -> {
-                                haptics.crispClick()
-                                tap()
                             }
                         }
                         break
@@ -805,7 +905,7 @@ fun MiniPlayerBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(54.dp)
+                    .heightIn(min = 54.dp)
                     .padding(end = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -825,7 +925,7 @@ fun MiniPlayerBar(
                             onTap = onExpand,
                             onSkipNext = onSkipNext,
                             onSkipPrevious = onSkipPrevious,
-                            expandOnSwipeUp = true,
+                            isMiniPlayer = true,
                         )
                         .padding(start = 8.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1009,6 +1109,7 @@ fun FullNowPlayingSheet(
     onRetry: () -> Unit = onTogglePlayPause,
     sleepTimerStateFlow: StateFlow<SleepTimerState>? = null,
     onClearLyricSearchResults: () -> Unit = {},
+    sheetNestedScrollConnection: NestedScrollConnection? = null,
 ) {
     val track = playback.currentTrack ?: return
     val palette = BiliWaveTheme.colors
@@ -1016,7 +1117,6 @@ fun FullNowPlayingSheet(
     val haptics = rememberBiliWaveHaptics()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val dismissThresholdPx = with(density) { 120.dp.toPx() }
     val canMutateLyrics = BiliWaveViewModel.canMutateLyricsForTrack(track)
 
     // Dynamic ambient extraction keyed by track.cover / track.id (LRU-32 cached).
@@ -1075,16 +1175,6 @@ fun FullNowPlayingSheet(
     val latestTrackId by rememberUpdatedState(track.id)
     LaunchedEffect(track.id) { clearResults() }
 
-    val sheetOffsetY = remember { Animatable(0f) }
-    var rootHeightPx by remember { mutableFloatStateOf(0f) }
-    var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
-    val animatedBackProgress by animateFloatAsState(
-        targetValue = predictiveBackProgress,
-        animationSpec = BiliWaveMotion.spatialSnappySpec(reducedMotion),
-        label = "predictiveBackProgress",
-    )
-    val dismiss by rememberUpdatedState(onDismiss)
-
     var lastStatusNotice by remember { mutableStateOf<String?>(null) }
     var lastStatusNoticeIsError by remember { mutableStateOf(false) }
     val activeStatusNotice = playback.statusNotice
@@ -1117,201 +1207,22 @@ fun FullNowPlayingSheet(
         label = "coverElevation",
     )
 
-    // Spring settle helper shared by vertical sheet drag & lyrics top-edge NestedScroll handoff.
-    fun settleSheetVertical(velocityY: Float, allowDismiss: Boolean) {
-        val screenHeight = rootHeightPx.coerceAtLeast(1f)
-        val shouldClose = allowDismiss && shouldDismissPlayer(sheetOffsetY.value, dismissThresholdPx, velocityY)
-        scope.launch {
-            sheetOffsetY.updateBounds(lowerBound = 0f, upperBound = screenHeight)
-            val settleSpec = if (reducedMotion) {
-                BiliWaveMotion.spatialExpressiveSpec<Float>(reducedMotion = true)
-            } else {
-                spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = BiliWaveMotion.SPATIAL_EXPRESSIVE_STIFFNESS,
-                )
-            }
-            if (shouldClose) {
-                // Inherit release velocity and keep layer offscreen until host exits.
-                sheetOffsetY.animateTo(
-                    targetValue = screenHeight,
-                    animationSpec = settleSpec,
-                    initialVelocity = velocityY.coerceAtLeast(0f),
-                )
-                dismiss()
-            } else {
-                sheetOffsetY.animateTo(
-                    targetValue = 0f,
-                    animationSpec = settleSpec,
-                    initialVelocity = velocityY.coerceAtMost(0f),
-                )
-            }
+    val lyricsPullDownConnection = sheetNestedScrollConnection
+        ?: remember { object : NestedScrollConnection {} }
+
+    // BW-039: inner back handling only (lyrics dialog -> lyrics tab -> cover).
+    // Player collapse & predictive back belong exclusively to PlayerOverlayHost's single state machine.
+    BackHandler(enabled = lyricsTarget != null || activeViewMode == 1) {
+        when {
+            lyricsTarget != null -> lyricsTarget = null
+            activeViewMode == 1 -> activeViewMode = 0
         }
     }
-
-    // NestedScrollConnection so pulling down past the top edge of Lyrics seamlessly drives sheet dismiss.
-    val lyricsPullDownConnection = remember(dismissThresholdPx, reducedMotion) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y < 0f && sheetOffsetY.value > 0f) {
-                    val consumedY = available.y.coerceAtLeast(-sheetOffsetY.value)
-                    val target = (sheetOffsetY.value + consumedY).coerceAtLeast(0f)
-                    scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetOffsetY.snapTo(target) }
-                    return Offset(0f, consumedY)
-                }
-                return Offset.Zero
-            }
-
-            override fun onPostScroll(
-                consumed: Offset,
-                available: Offset,
-                source: NestedScrollSource,
-            ): Offset {
-                if (source == NestedScrollSource.UserInput && available.y > 0f && rootHeightPx > 0f) {
-                    val target = (sheetOffsetY.value + available.y).coerceIn(0f, rootHeightPx)
-                    scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetOffsetY.snapTo(target) }
-                    return Offset(0f, available.y)
-                }
-                return Offset.Zero
-            }
-
-            override suspend fun onPreFling(available: Velocity): Velocity {
-                if (sheetOffsetY.value > 0f) {
-                    settleSheetVertical(velocityY = available.y, allowDismiss = true)
-                    return available
-                }
-                return Velocity.Zero
-            }
-
-            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                if (sheetOffsetY.value > 0f) {
-                    settleSheetVertical(velocityY = available.y, allowDismiss = true)
-                }
-                return Velocity.Zero
-            }
-        }
-    }
-
-    // The pointer stays in window coordinates even as the content moves.
-    val verticalSheetDrag = Modifier.pointerInput(dismissThresholdPx, reducedMotion) {
-        var settleJob: Job? = null
-        var dismissing = false
-        awaitEachGesture {
-            val down = awaitFirstDown(requireUnconsumed = false)
-            if (dismissing) return@awaitEachGesture
-            val tracker = VelocityTracker()
-            tracker.addPosition(down.uptimeMillis, down.position)
-            var dragging = false
-            var released = false
-            var origin = 0f
-            var thresholdTicked = false
-            while (true) {
-                val change = awaitPointerEvent().changes.singleOrNull() ?: break
-                if (change.id != down.id || change.isConsumed) break
-                tracker.addPosition(change.uptimeMillis, change.position)
-                if (!change.pressed) {
-                    released = true
-                    break
-                }
-                val delta = change.position - down.position
-                if (!dragging) {
-                    if (abs(delta.x) > viewConfiguration.touchSlop && abs(delta.x) >= abs(delta.y)) break
-                    if (abs(delta.y) <= viewConfiguration.touchSlop) continue
-                    if (delta.y < 0f && sheetOffsetY.value == 0f) break
-                    settleJob?.cancel()
-                    origin = sheetOffsetY.value - viewConfiguration.touchSlop * delta.y.sign
-                    dragging = true
-                }
-                change.consume()
-                val target = (origin + delta.y).coerceIn(0f, size.height.toFloat())
-                val crossed = target > dismissThresholdPx
-                if (crossed && !thresholdTicked) {
-                    haptics.thresholdActivate()
-                    thresholdTicked = true
-                } else if (!crossed && thresholdTicked) {
-                    haptics.thresholdDeactivate()
-                    thresholdTicked = false
-                }
-                scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetOffsetY.snapTo(target) }
-            }
-            if (dragging) {
-                val screenHeightPx = size.height.toFloat()
-                val velocityY = tracker.calculateVelocity().y
-                dismissing = released && shouldDismissPlayer(sheetOffsetY.value, dismissThresholdPx, velocityY)
-                settleJob = scope.launch {
-                    sheetOffsetY.updateBounds(lowerBound = 0f, upperBound = screenHeightPx)
-                    val settleSpec = if (reducedMotion) {
-                        BiliWaveMotion.spatialExpressiveSpec<Float>(reducedMotion = true)
-                    } else {
-                        spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = BiliWaveMotion.SPATIAL_EXPRESSIVE_STIFFNESS,
-                        )
-                    }
-                    if (dismissing) {
-                        // Velocity-inheriting expressive spring keeps the layer offscreen until exit.
-                        sheetOffsetY.animateTo(
-                            targetValue = screenHeightPx,
-                            animationSpec = settleSpec,
-                            initialVelocity = velocityY.coerceAtLeast(0f),
-                        )
-                        dismiss()
-                    } else {
-                        sheetOffsetY.animateTo(
-                            targetValue = 0f,
-                            animationSpec = settleSpec,
-                            initialVelocity = velocityY.coerceAtMost(0f),
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    // Android 14+ Predictive Back + graceful discrete back handling (Lyrics -> Cover -> Collapse).
-    PredictiveBackHandler(enabled = true) { progress ->
-        try {
-            progress.collect { backEvent ->
-                if (lyricsTarget == null && activeViewMode == 0) {
-                    predictiveBackProgress = backEvent.progress.coerceIn(0f, 1f)
-                }
-            }
-            when {
-                lyricsTarget != null -> {
-                    predictiveBackProgress = 0f
-                    lyricsTarget = null
-                }
-                activeViewMode == 1 -> {
-                    predictiveBackProgress = 0f
-                    activeViewMode = 0
-                }
-                else -> onDismiss()
-            }
-        } catch (cancel: CancellationException) {
-            predictiveBackProgress = 0f
-            throw cancel
-        }
-    }
-
-    val backShiftPx = with(density) { (animatedBackProgress * 72f).dp.toPx() }
-    val backScale = if (reducedMotion) 1f else lerpFloat(1f, 0.94f, animatedBackProgress)
-    val backCornerPx = with(density) { (animatedBackProgress * 24f).dp.toPx() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .onSizeChanged { rootHeightPx = it.height.toFloat() }
             .semantics { isTraversalGroup = true }
-            .then(verticalSheetDrag)
-            .graphicsLayer {
-                translationY = sheetOffsetY.value + backShiftPx
-                scaleX = backScale
-                scaleY = backScale
-                if (backCornerPx > 0.5f) {
-                    shape = RoundedCornerShape(backCornerPx)
-                    clip = true
-                }
-            }
             .background(Brush.verticalGradient(listOf(ambientTop, ambientMid, ambientBottom)))
             // Block clicks & modal interaction from leaking to the underlying Scaffold.
             .clickable(
@@ -2129,6 +2040,34 @@ private fun CompactActionPill(
 }
 
 /**
+ * Immutable line snapshot handed to [AnimatedContent] as its target state.
+ *
+ * The transition keeps the outgoing slot composed while it fades out. That slot must render the
+ * line it captured when it was targeted — never re-index the current (possibly shrunken) lyrics
+ * list or it can throw `IndexOutOfBoundsException` after a shorter custom LRC is saved.
+ */
+@Immutable
+internal data class LyricTeaserLineSnapshot(
+    val index: Int,
+    val text: String,
+    val secondaryText: String,
+)
+
+internal fun lyricTeaserLineSnapshot(
+    lyrics: List<LyricLineItem>,
+    activeIndex: Int,
+): LyricTeaserLineSnapshot? {
+    if (lyrics.isEmpty()) return null
+    val index = activeIndex.coerceIn(0, lyrics.lastIndex)
+    val line = lyrics.getOrNull(index) ?: return null
+    return LyricTeaserLineSnapshot(
+        index = index,
+        text = line.text,
+        secondaryText = line.trans.ifBlank { lyrics.getOrNull(index + 1)?.text.orEmpty() },
+    )
+}
+
+/**
  * Frameless, transparent 2-line live synced lyric teaser shown on the Cover-first view.
  * Subscribes ONLY to distinct `activeLyricIndex` changes (preserving A-11 perf isolation).
  */
@@ -2167,25 +2106,24 @@ private fun LiveLyricTeaser(
             )
         } else {
             val safeIdx = activeIdx.coerceIn(0, lyrics.lastIndex)
+            val targetLine = remember(lyrics, safeIdx) { lyricTeaserLineSnapshot(lyrics, safeIdx) }
             AnimatedContent(
-                targetState = safeIdx,
+                targetState = targetLine,
+                contentKey = { line -> line?.let { "${it.index}:${it.text}" } ?: "none" },
                 transitionSpec = {
                     fadeIn(BiliWaveMotion.lyricAlphaSpec(reducedMotion)) togetherWith
                         fadeOut(BiliWaveMotion.effectQuickSpec(reducedMotion))
                 },
                 label = "lyricTeaserLine",
-            ) { idx ->
-                val primaryLine = lyrics[idx]
-                val secondaryText = primaryLine.trans.ifBlank {
-                    lyrics.getOrNull(idx + 1)?.text.orEmpty()
-                }
+            ) { line ->
+                if (line == null) return@AnimatedContent
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Text(
-                        text = primaryLine.text,
+                        text = line.text,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary.copy(alpha = 0.92f),
@@ -2193,10 +2131,10 @@ private fun LiveLyricTeaser(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (secondaryText.isNotBlank()) {
+                    if (line.secondaryText.isNotBlank()) {
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = secondaryText,
+                            text = line.secondaryText,
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textSecondary.copy(alpha = 0.72f),
                             textAlign = TextAlign.Center,
@@ -2484,30 +2422,55 @@ private fun SynchronizedLyricsContent(
         LyricStageState.SYNCED -> Unit
     }
 
-    val listState = rememberLazyListState()
+    // BW-079: Initialize listState directly at the current lyric line (no race with scrollToItem(0))
+    // and distinguish real user drags cleanly via collectIsDraggedAsState().
     val activeLyricIndexFlow = remember(progressStateFlow) {
         progressStateFlow.map { it.activeLyricIndex }.distinctUntilChanged()
     }
     val activeLyricIndex by activeLyricIndexFlow.collectAsStateWithLifecycle(
         initialValue = progressStateFlow.value.activeLyricIndex,
     )
+    val initialIndex = remember(trackId, lyrics) {
+        progressStateFlow.value.activeLyricIndex.coerceIn(0, (lyrics.size - 1).coerceAtLeast(0))
+    }
+    val listState = key(trackId) {
+        rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
+    }
+    val isDragged by listState.interactionSource.collectIsDraggedAsState()
     val guard = remember(trackId, lyrics) { LyricAutoScrollGuard() }
-    var autoScrolling by remember(guard) { mutableStateOf(false) }
     var manualScrollActive by remember(guard) { mutableStateOf(false) }
     var showReturnToCurrent by remember(guard) { mutableStateOf(false) }
+    var hasSyncedInitialPosition by remember(guard) { mutableStateOf(false) }
 
-    LaunchedEffect(guard) {
-        guard.reset()
-        listState.scrollToItem(0)
-        snapshotFlow { listState.isScrollInProgress && !autoScrolling }.collect { scrolling ->
-            if (scrolling) {
-                manualScrollActive = true
-                guard.onUserScrollStart(System.currentTimeMillis())
-                showReturnToCurrent = true
-            } else if (!scrolling && manualScrollActive) {
-                guard.onUserScrollEnd(System.currentTimeMillis())
-                manualScrollActive = false
+    // Pre-cache discrete BlurEffect tiers in remember(density) (API 31+, zero per-frame GPU allocs).
+    val cachedBlurTiers = remember(density) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            LYRIC_BLUR_TIERS_DP.map { blurDp ->
+                if (blurDp <= 0f) {
+                    null
+                } else {
+                    val radiusPx = with(density) { blurDp.dp.toPx() }.coerceAtLeast(0.5f)
+                    BlurEffect(
+                        renderEffect = null,
+                        radiusX = radiusPx,
+                        radiusY = radiusPx,
+                        edgeTreatment = TileMode.Decal,
+                    )
+                }
             }
+        } else {
+            emptyList()
+        }
+    }
+
+    LaunchedEffect(guard, isDragged) {
+        if (isDragged) {
+            manualScrollActive = true
+            guard.onUserScrollStart(System.currentTimeMillis())
+            showReturnToCurrent = true
+        } else if (manualScrollActive) {
+            guard.onUserScrollEnd(System.currentTimeMillis())
+            manualScrollActive = false
         }
     }
 
@@ -2522,14 +2485,16 @@ private fun SynchronizedLyricsContent(
         }
     }
 
-    LaunchedEffect(guard, activeLyricIndex, showReturnToCurrent) {
-        if (!showReturnToCurrent && !manualScrollActive && activeLyricIndex in lyrics.indices) {
-            autoScrolling = true
-            try {
-                listState.animateScrollToItem(index = activeLyricIndex, scrollOffset = 0)
-            } finally {
-                autoScrolling = false
+    // Single merged scroll coordinator: immediate jump on first sync, smooth animate afterward.
+    LaunchedEffect(guard, activeLyricIndex, showReturnToCurrent, isDragged) {
+        if (showReturnToCurrent || isDragged || activeLyricIndex !in lyrics.indices) return@LaunchedEffect
+        if (!hasSyncedInitialPosition) {
+            hasSyncedInitialPosition = true
+            if (listState.firstVisibleItemIndex != activeLyricIndex) {
+                listState.scrollToItem(index = activeLyricIndex, scrollOffset = 0)
             }
+        } else {
+            listState.animateScrollToItem(index = activeLyricIndex, scrollOffset = 0)
         }
     }
 
@@ -2544,12 +2509,13 @@ private fun SynchronizedLyricsContent(
         val aimedIndex by remember(aimYPx, lyrics.size) {
             derivedStateOf {
                 val visible = listState.layoutInfo.visibleItemsInfo
-                if (visible.isEmpty()) return@derivedStateOf activeLyricIndex.coerceIn(0, lyrics.lastIndex)
+                val lastIndex = lyrics.lastIndex.coerceAtLeast(0)
+                if (visible.isEmpty()) return@derivedStateOf activeLyricIndex.coerceIn(0, lastIndex)
                 val targetY = aimYPx - listState.layoutInfo.beforeContentPadding
                 visible.minByOrNull { item ->
                     val centerY = item.offset + item.size * 0.5f
                     abs(centerY - targetY)
-                }?.index?.coerceIn(0, lyrics.lastIndex) ?: 0
+                }?.index?.coerceIn(0, lastIndex) ?: 0
             }
         }
 
@@ -2629,18 +2595,9 @@ private fun SynchronizedLyricsContent(
                             scaleY = animatedScale
                             transformOrigin = TransformOrigin(0f, 0.5f)
                             alpha = animatedAlpha
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                val blurPx = animatedBlurDp.dp.toPx()
-                                renderEffect = if (blurPx > 0.5f) {
-                                    BlurEffect(
-                                        renderEffect = null,
-                                        radiusX = blurPx,
-                                        radiusY = blurPx,
-                                        edgeTreatment = TileMode.Decal,
-                                    )
-                                } else {
-                                    null
-                                }
+                            if (cachedBlurTiers.isNotEmpty()) {
+                                val tierIdx = resolveLyricBlurTierIndex(animatedBlurDp)
+                                renderEffect = cachedBlurTiers.getOrNull(tierIdx)
                             }
                         }
                         .padding(horizontal = 4.dp, vertical = 2.dp),
@@ -2671,7 +2628,7 @@ private fun SynchronizedLyricsContent(
                 .align(Alignment.TopCenter)
                 .offset(y = (stageHeightDp * aimYFraction - 22.dp).coerceAtLeast(0.dp)),
         ) {
-            val aimedLine = lyrics[aimedIndex.coerceIn(0, lyrics.lastIndex)]
+            val aimedLine = lyrics.getOrNull(aimedIndex) ?: return@AnimatedVisibility
             val targetMs = ((aimedLine.timeSec - lyricOffsetSec) * 1000.0).toLong().coerceAtLeast(0L)
             Row(
                 modifier = Modifier
@@ -2816,10 +2773,40 @@ class LyricAutoScrollGuard(
 }
 
 /**
- * Custom slim 3-tier scrubbing seekbar (`BiliWave 3.0` §4.2):
+ * Pure JVM-testable commit guard for [BiliWaveSeekBar] (`BW-081`):
+ * only commits a seek on normal pointer release when the active track has not changed.
+ */
+internal object SeekBarCommitPolicy {
+    fun shouldCommitSeek(
+        normalRelease: Boolean,
+        startTrackId: String,
+        currentTrackId: String,
+    ): Boolean = normalRelease && startTrackId == currentTrackId
+}
+
+/** Discrete blur radius tiers (dp) pre-cached per density to avoid per-frame GPU BlurEffect allocs (`BW-079`). */
+internal val LYRIC_BLUR_TIERS_DP: List<Float> = listOf(0f, 0.5f, 1.0f, 1.4f, 1.8f)
+
+internal fun resolveLyricBlurTierIndex(blurDp: Float): Int {
+    if (blurDp <= 0.25f) return 0
+    var bestIdx = 0
+    var bestDiff = Float.MAX_VALUE
+    for (i in LYRIC_BLUR_TIERS_DP.indices) {
+        val diff = abs(blurDp - LYRIC_BLUR_TIERS_DP[i])
+        if (diff < bestDiff) {
+            bestDiff = diff
+            bestIdx = i
+        }
+    }
+    return bestIdx
+}
+
+/**
+ * Custom slim 3-tier scrubbing seekbar (`BiliWave 3.0` §4.2, `BW-051` TalkBack, `BW-081` cancel safety):
  * - Resting `4dp` rounded track expanding smoothly to `8dp` + thumb & floating `tnum` bubble when scrubbing
  * - Clear `bufferedPositionMs` buffer layer & subtle trim-range indicators, ZERO trailing stop-indicator dot
  * - Vertical distance from track center dynamically switches `1.0x` / `0.5x` / `0.25x 精细微调` with micro-tick haptics
+ * - TalkBack accessible with `contentDescription`, `stateDescription`, `progressBarRangeInfo`, `setProgress`
  */
 @Composable
 fun BiliWaveSeekBar(
@@ -2827,6 +2814,7 @@ fun BiliWaveSeekBar(
     durationMs: Long,
     onSeekTo: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    trackId: String = "",
     bufferedPositionMs: Long = 0L,
     minPositionMs: Long = 0L,
     fullDurationMs: Long = 0L,
@@ -2842,10 +2830,11 @@ fun BiliWaveSeekBar(
     val safeMax = durationMs.coerceAtLeast(safeMin + 1L)
     val span = (safeMax - safeMin).coerceAtLeast(1L)
 
-    var isScrubbing by remember { mutableStateOf(false) }
-    var draftMs by remember { mutableLongStateOf(positionMs.coerceIn(safeMin, safeMax)) }
-    var activeTier by remember { mutableStateOf(ScrubSpeedTier.FULL) }
+    var isScrubbing by remember(trackId) { mutableStateOf(false) }
+    var draftMs by remember(trackId) { mutableLongStateOf(positionMs.coerceIn(safeMin, safeMax)) }
+    var activeTier by remember(trackId) { mutableStateOf(ScrubSpeedTier.FULL) }
 
+    val latestTrackId by rememberUpdatedState(trackId)
     val latestMin by rememberUpdatedState(safeMin)
     val latestMax by rememberUpdatedState(safeMax)
     val latestOnSeekTo by rememberUpdatedState(onSeekTo)
@@ -2875,7 +2864,22 @@ fun BiliWaveSeekBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(44.dp),
+            .height(44.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = "播放进度"
+                stateDescription = "${formatMs(displayedMs)} / ${formatMs(safeMax)}"
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = playedFraction,
+                    range = 0f..1f,
+                )
+                setProgress(label = "调整播放进度") { targetFraction ->
+                    val clamped = targetFraction.coerceIn(0f, 1f)
+                    val targetMs = (latestMin + (clamped * (latestMax - latestMin)).roundToLong())
+                        .coerceIn(latestMin, latestMax)
+                    latestOnSeekTo(targetMs)
+                    true
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         // Floating tabular preview bubble + vertical speed tier indicator during scrubbing
@@ -2918,8 +2922,9 @@ fun BiliWaveSeekBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(44.dp)
-                .pointerInput(Unit) {
+                .pointerInput(trackId) {
                     awaitEachGesture {
+                        val startTrackId = latestTrackId
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val width = size.width.toFloat().coerceAtLeast(1f)
                         val padPx = 8.dp.toPx()
@@ -2940,6 +2945,7 @@ fun BiliWaveSeekBar(
                         var prevX = down.position.x
                         var currentMs = initialMs
                         var currentTier = ScrubSpeedTier.FULL
+                        var normalRelease = false
 
                         try {
                             while (true) {
@@ -2947,6 +2953,7 @@ fun BiliWaveSeekBar(
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (!change.pressed) {
                                     change.consume()
+                                    normalRelease = true
                                     break
                                 }
                                 change.consume()
@@ -2975,7 +2982,9 @@ fun BiliWaveSeekBar(
                             isScrubbing = false
                             activeTier = ScrubSpeedTier.FULL
                             latestOnScrubChange?.invoke(null)
-                            latestOnSeekTo(currentMs)
+                            if (SeekBarCommitPolicy.shouldCommitSeek(normalRelease, startTrackId, latestTrackId)) {
+                                latestOnSeekTo(currentMs)
+                            }
                         }
                     }
                 },
@@ -3095,6 +3104,7 @@ private fun PlaybackProgressSection(
             durationMs = maxMs,
             fullDurationMs = trackFullDurationSec * 1000L,
             hasTrimRange = hasTrim,
+            trackId = trackId,
             onScrubPositionChange = { scrubbingPreviewMs = it },
             onSeekTo = onSeekTo,
         )
@@ -3141,10 +3151,13 @@ fun PlaybackQueueBottomSheet(
     val reducedMotion = LocalReducedMotion.current
     val haptics = rememberBiliWaveHaptics()
     val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
     val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
+    val queueItemSpacingPx = with(density) { 2.dp.toPx() }
 
-    // Two-tier adaptive height: opens smoothly around ~62% and expands up to ~88% screen height.
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    // BW-044 (D-07): always skipPartiallyExpanded with bounded 0.72f height so bottom UndoBanner
+    // and 「定位当前」 pill stay 100% inside the viewport.
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val currentIndex = playback.queue.currentIndex
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (currentIndex - 1).coerceAtLeast(0))
     var lastMode by remember { mutableStateOf(playback.playMode) }
@@ -3161,7 +3174,28 @@ fun PlaybackQueueBottomSheet(
     val latestItems by rememberUpdatedState(items)
     val latestOnMoveIndex by rememberUpdatedState(onMoveIndex)
 
-    // Auto-scroll list when dragging near top/bottom viewport edge
+    fun advanceQueueDrag(deltaY: Float) {
+        if (draggingTrackId == null || deltaY == 0f) return
+        draggingOffsetY += deltaY
+        val currentIdx = draggingCurrentIndex
+        val visibleItem = listState.layoutInfo.visibleItemsInfo
+            .firstOrNull { it.index == currentIdx }
+        val stepPx = (visibleItem?.size?.toFloat() ?: 160f) + queueItemSpacingPx
+        val targetIdx = QueueReorderPolicy.computeTargetIndex(
+            currentIndex = currentIdx,
+            dragOffsetPx = draggingOffsetY,
+            itemStepPx = stepPx,
+            itemCount = latestItems.size,
+        )
+        if (targetIdx != currentIdx) {
+            latestOnMoveIndex(currentIdx, targetIdx)
+            draggingOffsetY -= (targetIdx - currentIdx) * stepPx
+            draggingCurrentIndex = targetIdx
+            haptics.microTick()
+        }
+    }
+
+    // BW-080: Auto-scroll near top/bottom viewport edge and accumulate scrollDelta into drag swaps.
     LaunchedEffect(draggingTrackId) {
         if (draggingTrackId == null) return@LaunchedEffect
         while (draggingTrackId != null) {
@@ -3176,7 +3210,10 @@ fun PlaybackQueueBottomSheet(
                     else -> 0f
                 }
                 if (scrollDelta != 0f) {
-                    listState.scrollBy(scrollDelta)
+                    val consumed = listState.scrollBy(scrollDelta)
+                    if (consumed != 0f) {
+                        advanceQueueDrag(consumed)
+                    }
                 }
             }
             delay(16L)
@@ -3226,10 +3263,7 @@ fun PlaybackQueueBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(
-                    min = (screenHeightDp * 0.42f).coerceAtLeast(300.dp),
-                    max = (screenHeightDp * 0.86f).coerceAtLeast(420.dp),
-                )
+                .height((screenHeightDp * 0.72f).coerceAtLeast(360.dp))
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 12.dp),
@@ -3328,31 +3362,31 @@ fun PlaybackQueueBottomSheet(
             HorizontalDivider(color = palette.borderSubtle)
             Spacer(modifier = Modifier.height(6.dp))
 
-            if (items.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 36.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "当前播放队列为空，可在曲库或歌单中选择曲目播放或插队",
-                        color = palette.textMuted,
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false),
-                ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                if (items.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(vertical = 36.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "当前播放队列为空，可在曲库或歌单中选择曲目播放或插队",
+                            color = palette.textMuted,
+                            style = MaterialTheme.typography.bodyMedium,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                } else {
                     LazyColumn(
                         state = listState,
-                        contentPadding = PaddingValues(bottom = 56.dp),
+                        contentPadding = PaddingValues(bottom = 64.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxSize(),
                     ) {
                         itemsIndexed(
                             items = items,
@@ -3425,23 +3459,7 @@ fun PlaybackQueueBottomSheet(
                                                             onVerticalDrag = { change, dragAmount ->
                                                                 if (draggingTrackId != item.id) return@detectVerticalDragGestures
                                                                 change.consume()
-                                                                draggingOffsetY += dragAmount
-                                                                val currentIdx = draggingCurrentIndex
-                                                                val visibleItem = listState.layoutInfo.visibleItemsInfo
-                                                                    .firstOrNull { it.index == currentIdx }
-                                                                val stepPx = ((visibleItem?.size ?: 160) + 4).toFloat()
-                                                                val targetIdx = QueueReorderPolicy.computeTargetIndex(
-                                                                    currentIndex = currentIdx,
-                                                                    dragOffsetPx = draggingOffsetY,
-                                                                    itemStepPx = stepPx,
-                                                                    itemCount = latestItems.size,
-                                                                )
-                                                                if (targetIdx != currentIdx) {
-                                                                    latestOnMoveIndex(currentIdx, targetIdx)
-                                                                    draggingOffsetY -= (targetIdx - currentIdx) * stepPx
-                                                                    draggingCurrentIndex = targetIdx
-                                                                    haptics.microTick()
-                                                                }
+                                                                advanceQueueDrag(dragAmount)
                                                             },
                                                             onDragEnd = {
                                                                 draggingTrackId = null
@@ -3557,17 +3575,17 @@ fun PlaybackQueueBottomSheet(
                             },
                         )
                     }
-
-                    // Overlay BiliWaveUndoBanner: floats cleanly over bottom without shifting list items
-                    BiliWaveUndoBanner(
-                        state = overlayUndoState,
-                        onUndo = { onUndo?.invoke() },
-                        onDismiss = { onDismissUndo?.invoke() },
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 4.dp),
-                    )
                 }
+
+                // Overlay BiliWaveUndoBanner: floats cleanly over bottom even after clearing queue (BW-044).
+                BiliWaveUndoBanner(
+                    state = overlayUndoState,
+                    onUndo = { onUndo?.invoke() },
+                    onDismiss = { onDismissUndo?.invoke() },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 4.dp),
+                )
             }
         }
     }
@@ -3853,6 +3871,25 @@ internal fun isValidTrackTrim(start: Double, end: Double, duration: Long): Boole
 }
 
 /**
+ * Computes the next `trimEnd` value after applying [deltaSec] (`BW-104`).
+ * When `currentEnd == 0` (meaning full ending) and the user taps a negative delta (e.g. `-5s`),
+ * nudges backward from `durationSec` instead of clamping flat at `0`.
+ */
+internal fun computeNextTrimEndSec(
+    currentEnd: Double,
+    deltaSec: Int,
+    trimStart: Double,
+    durationSec: Long,
+): Double {
+    if (currentEnd <= 0.0 && deltaSec < 0 && durationSec > 0L) {
+        val minEnd = (trimStart.coerceAtLeast(0.0) + 1.0).coerceAtMost(durationSec.toDouble())
+        return (durationSec.toDouble() + deltaSec).coerceIn(minEnd, durationSec.toDouble())
+    }
+    val candidate = (currentEnd + deltaSec).coerceAtLeast(0.0)
+    return if (durationSec > 0L) candidate.coerceAtMost(durationSec.toDouble()) else candidate
+}
+
+/**
  * Shared trim editor (`DEC` I4) supporting ±1s/±5s nudges, reset, and one-tap current position
  * marking when the edited track is currently playing.
  */
@@ -3932,7 +3969,15 @@ fun TrimEditorDialog(
                     canMarkCurrent = canMarkCurrent,
                     onDelta = { delta ->
                         haptics.microTick()
-                        endValue?.let { endInput = formatTrimSec((it + delta).coerceAtLeast(0.0)) }
+                        endValue?.let {
+                            val nextEnd = computeNextTrimEndSec(
+                                currentEnd = it,
+                                deltaSec = delta,
+                                trimStart = startValue ?: 0.0,
+                                durationSec = track.duration,
+                            )
+                            endInput = formatTrimSec(nextEnd)
+                        }
                     },
                     onMarkCurrent = {
                         haptics.crispClick()
@@ -4063,35 +4108,28 @@ fun ArtworkThumb(
     val normalizedUrl = remember(coverUrl, sizePx) {
         BiliImageHeaders.normalizeImageUrl(coverUrl, sizePx, sizePx)
     }
-    var imageReady by remember(normalizedUrl) { mutableStateOf(false) }
     val latestOnBitmapLoaded by rememberUpdatedState(onBitmapLoaded)
     val shape = RoundedCornerShape(cornerRadiusDp.dp)
 
+    // BW-083: avoid mutableStateOf(imageReady) recomposition per thumbnail load; AsyncImage
+    // naturally overdraws the lightweight static placeholder once decoded.
     Box(
         modifier = modifier
             .size(sizeDp.dp)
             .clip(shape)
-            .then(
-                if (!imageReady) {
-                    Modifier.background(
-                        Brush.linearGradient(
-                            listOf(palette.surfaceRecessed, palette.surfaceElevated),
-                        ),
-                    )
-                } else {
-                    Modifier
-                },
+            .background(
+                Brush.linearGradient(
+                    listOf(palette.surfaceRecessed, palette.surfaceElevated),
+                ),
             ),
         contentAlignment = Alignment.Center,
     ) {
-        if (!imageReady) {
-            Icon(
-                imageVector = Icons.Rounded.MusicNote,
-                contentDescription = null,
-                tint = palette.textMuted.copy(alpha = 0.55f),
-                modifier = Modifier.size((sizeDp * 0.42f).dp),
-            )
-        }
+        Icon(
+            imageVector = Icons.Rounded.MusicNote,
+            contentDescription = null,
+            tint = palette.textMuted.copy(alpha = 0.55f),
+            modifier = Modifier.size((sizeDp * 0.42f).dp),
+        )
         if (normalizedUrl != null) {
             val resolvedCrossfadeMs = if (enableCrossfade && !reducedMotion) 180 else 0
             val resolvedMemoryKey = memoryCacheKey ?: normalizedUrl
@@ -4119,13 +4157,15 @@ fun ArtworkThumb(
                 model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
-                onSuccess = { state ->
-                    imageReady = true
-                    latestOnBitmapLoaded?.let { callback ->
-                        extractDrawableBitmap(state.result.drawable)?.let(callback)
+                onSuccess = if (onBitmapLoaded != null) {
+                    { state ->
+                        latestOnBitmapLoaded?.let { callback ->
+                            extractDrawableBitmap(state.result.drawable)?.let(callback)
+                        }
                     }
+                } else {
+                    null
                 },
-                onError = { imageReady = false },
                 modifier = Modifier.fillMaxSize(),
             )
         }

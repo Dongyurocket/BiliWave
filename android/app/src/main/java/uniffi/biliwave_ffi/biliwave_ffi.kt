@@ -802,6 +802,16 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -827,12 +837,16 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_biliwave_ffi_fn_constructor_biliwavefficore_new(`dataDir`: RustBuffer.ByValue,`cacheDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_acknowledge_corrupt_reset_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_add_priority_up_json(`ptr`: Pointer,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_check_update_json(`ptr`: Pointer,`currentVersion`: RustBuffer.ByValue,`target`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_clean_track_names(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_clean_track_names_by_ids_json(`ptr`: Pointer,`trackIdsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_clear_cache_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_core_version(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -871,9 +885,15 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_get_preview_lyrics_json(`ptr`: Pointer,`bvid`: RustBuffer.ByValue,`cid`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_group_library_tracks_json(`ptr`: Pointer,`sortOrder`: RustBuffer.ByValue,`searchQuery`: RustBuffer.ByValue,`collectionsOnly`: Byte,`reversedKeysJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_import_sanitized_library_json(`ptr`: Pointer,`rawJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_import_sanitized_library_v2_json(`ptr`: Pointer,`rawJson`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_import_tracks_json(`ptr`: Pointer,`itemsJson`: RustBuffer.ByValue,`playlistId`: RustBuffer.ByValue,`newPlaylistName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_biliwave_ffi_fn_method_biliwavefficore_import_tracks_v2_json(`ptr`: Pointer,`itemsJson`: RustBuffer.ByValue,`playlistId`: RustBuffer.ByValue,`newPlaylistName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_biliwave_ffi_fn_method_biliwavefficore_load_library_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1025,11 +1045,15 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_biliwave_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_acknowledge_corrupt_reset_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_add_priority_up_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_check_update_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_clean_track_names(
+    ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_clean_track_names_by_ids_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_clear_cache_json(
     ): Short
@@ -1069,9 +1093,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_preview_lyrics_json(
     ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_group_library_tracks_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_sanitized_library_json(
     ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_sanitized_library_v2_json(
+    ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_tracks_json(
+    ): Short
+    fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_tracks_v2_json(
     ): Short
     fun uniffi_biliwave_ffi_checksum_method_biliwavefficore_load_library_json(
     ): Short
@@ -1130,6 +1160,9 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_acknowledge_corrupt_reset_json() != 15636.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_add_priority_up_json() != 56736.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1139,7 +1172,10 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_clean_track_names() != 61178.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_clear_cache_json() != 45062.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_clean_track_names_by_ids_json() != 57347.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_clear_cache_json() != 2284.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_core_version() != 5143.toShort()) {
@@ -1163,13 +1199,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_delete_track() != 58724.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_export_sanitized_library_json() != 27245.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_export_sanitized_library_json() != 56507.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_cache_stats_json() != 55413.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_collection_items_v2_json() != 16428.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_collection_items_v2_json() != 61737.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_discover_feed_json() != 5288.toShort()) {
@@ -1190,19 +1226,28 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_favorite_items_v2_json() != 21809.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_lyrics_json() != 63658.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_lyrics_json() != 49987.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_get_preview_lyrics_json() != 40289.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_sanitized_library_json() != 42722.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_group_library_tracks_json() != 41740.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_tracks_json() != 53286.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_sanitized_library_json() != 32243.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_load_library_json() != 46070.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_sanitized_library_v2_json() != 46896.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_tracks_json() != 40096.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_import_tracks_v2_json() != 46728.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_load_library_json() != 53222.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_login_with_cookie_json() != 9500.toShort()) {
@@ -1211,7 +1256,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_logout_json() != 55276.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_patch_settings_json() != 12931.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_patch_settings_json() != 55200.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_patch_track_json() != 458.toShort()) {
@@ -1220,22 +1265,22 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_poll_qr_login_json() != 48571.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_refresh_auth_status_json() != 268.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_refresh_auth_status_json() != 758.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_audio_stream_fresh_json() != 41454.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_audio_stream_fresh_json() != 36377.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_audio_stream_json() != 59139.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_input_v2_json() != 3438.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_input_v2_json() != 16675.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_bilibili_url_json() != 58330.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_preview_audio_stream_json() != 32905.toShort()) {
+    if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_resolve_preview_audio_stream_json() != 51706.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_biliwave_ffi_checksum_method_biliwavefficore_save_lyrics_json() != 44461.toShort()) {
@@ -1626,6 +1671,12 @@ private class JavaLangRefCleanable(
 public interface BiliWaveFfiCoreInterface {
     
     /**
+     * User-confirmed unlock after corrupt `library.json` fallback: preserves `.corrupt.*` backup,
+     * clears read-only degraded lock, persists atomically, and returns updated library snapshot JSON (`BW-002`).
+     */
+    fun `acknowledgeCorruptResetJson`(): kotlin.String
+    
+    /**
      * 向优先聚合列表添加 UP 主（解析空间链接/UID，拉取昵称并脱敏原子保存曲库）。
      */
     fun `addPriorityUpJson`(`input`: kotlin.String): kotlin.String
@@ -1643,7 +1694,13 @@ public interface BiliWaveFfiCoreInterface {
     fun `cleanTrackNames`(): kotlin.UInt
     
     /**
-     * Clears audio cache directory and returns updated cache stats JSON.
+     * Runs `smart_clean_meta` across the specified track ID subset (empty JSON array cleans all tracks)
+     * and returns `{"cleaned": count, "tracks": [EnrichedTrack, ...]}` (`BW-056`).
+     */
+    fun `cleanTrackNamesByIdsJson`(`trackIdsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * Clears audio cache directory (preserving active `.part` files) and returns updated cache stats JSON.
      */
     fun `clearCacheJson`(): kotlin.String
     
@@ -1686,7 +1743,7 @@ public interface BiliWaveFfiCoreInterface {
     fun `deleteTrack`(`trackId`: kotlin.String): kotlin.String
     
     /**
-     * Exports sanitized `library.json` v1 string with ZERO credentials (`sessdata`/`biliJct`/`dedeUserId`/`user`).
+     * Exports sanitized `library.json` v1 string with ZERO credentials (`BW-019`).
      */
     fun `exportSanitizedLibraryJson`(): kotlin.String
     
@@ -1697,7 +1754,7 @@ public interface BiliWaveFfiCoreInterface {
     
     /**
      * Lists items inside a created favorite folder, collected folder, or subscribed season
-     * (`{"items": [...], "hasMore": bool}`), supporting both single-page pagination and `fetch_all`.
+     * (`{"items": [...], "hasMore": bool, "truncated"?: bool}`), supporting both single-page pagination and `fetch_all`.
      */
     fun `getCollectionItemsV2Json`(`mediaId`: kotlin.String, `kind`: kotlin.String, `upperMid`: kotlin.Long?, `page`: kotlin.UInt, `fetchAll`: kotlin.Boolean): kotlin.String
     
@@ -1733,7 +1790,7 @@ public interface BiliWaveFfiCoreInterface {
     fun `getFavoriteItemsV2Json`(`mediaId`: kotlin.String, `page`: kotlin.UInt): kotlin.String
     
     /**
-     * Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB).
+     * Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB), exposing `isCustom` (`BW-016`).
      */
     fun `getLyricsJson`(`trackId`: kotlin.String, `refresh`: kotlin.Boolean): kotlin.String
     
@@ -1743,17 +1800,37 @@ public interface BiliWaveFfiCoreInterface {
     fun `getPreviewLyricsJson`(`bvid`: kotlin.String, `cid`: kotlin.Long, `title`: kotlin.String, `artist`: kotlin.String): kotlin.String
     
     /**
-     * Imports sanitized `library.json` v1 string (stripping any legacy cookies) and persists atomically.
+     * Groups library tracks using shared core `collection_grouper` (`BW-053`).
+     */
+    fun `groupLibraryTracksJson`(`sortOrder`: kotlin.String, `searchQuery`: kotlin.String, `collectionsOnly`: kotlin.Boolean, `reversedKeysJson`: kotlin.String): kotlin.String
+    
+    /**
+     * Imports sanitized `library.json` v1 string in `replace` mode via core `LibraryStore::import_sanitized_library` (`BW-002`, `BW-019`).
      */
     fun `importSanitizedLibraryJson`(`rawJson`: kotlin.String): kotlin.String
     
     /**
+     * Imports sanitized `library.json` v1 string with explicit `mode` (`"replace"` or `"merge"`),
+     * returning library snapshot enriched with `"report"` (`BW-019`).
+     */
+    fun `importSanitizedLibraryV2Json`(`rawJson`: kotlin.String, `mode`: kotlin.String): kotlin.String
+    
+    /**
      * Imports tracks (JSON array of `TrackImportItem`), optionally attaching to a playlist.
+     *
+     * Preserves legacy array return shape `[EnrichedTrack, ...]`; use [`Self::import_tracks_v2_json`]
+     * to also receive the created or target `playlist` object (`BW-056`).
      */
     fun `importTracksJson`(`itemsJson`: kotlin.String, `playlistId`: kotlin.String?, `newPlaylistName`: kotlin.String?): kotlin.String
     
     /**
-     * Loads enriched tracks, playlists, redacted settings view, and cache stats as JSON.
+     * Imports tracks in a single atomic transaction and returns `{"added": [...], "playlist": ...}`
+     * (including the newly created or targeted playlist when imported into a playlist, `BW-056` / `BW-023`).
+     */
+    fun `importTracksV2Json`(`itemsJson`: kotlin.String, `playlistId`: kotlin.String?, `newPlaylistName`: kotlin.String?): kotlin.String
+    
+    /**
+     * Loads enriched tracks, playlists, redacted settings view, cache stats, and corrupt-library status as JSON.
      */
     fun `loadLibraryJson`(): kotlin.String
     
@@ -1772,7 +1849,7 @@ public interface BiliWaveFfiCoreInterface {
     fun `logoutJson`(): kotlin.String
     
     /**
-     * Patches non-sensitive settings and returns updated `SettingsView` JSON.
+     * Patches non-sensitive settings in a single atomic write and returns updated `SettingsView` JSON (`BW-023`).
      */
     fun `patchSettingsJson`(`patchJson`: kotlin.String): kotlin.String
     
@@ -1789,15 +1866,15 @@ public interface BiliWaveFfiCoreInterface {
     
     /**
      * Refreshes and returns current Bilibili auth status (`{ loggedIn, hasCookie, user }`),
-     * persisting updated profile metadata or clearing expired cached `settings.user`.
+     * persisting updated profile metadata and clearing expired in-memory `sessdata`/`bili_jct` (`BW-014`).
      */
     fun `refreshAuthStatusJson`(`refresh`: kotlin.Boolean): kotlin.String
     
     /**
-     * Resolves playable audio stream with explicit `force_refresh` control (`C-P1-5`):
+     * Resolves playable audio stream with explicit `force_refresh` control (`C-P1-5`, `BW-004`, `BW-013`, `BW-015`, `BW-018`, `BW-056`):
      * - Local/cached `file://` URLs are percent-encoded via `Url::from_file_path` (handles spaces/`#`/`%`);
-     * - Disk cache hit checks `preferred_qn` / `enable_hi_res` consistency and refreshes LRU `mtime`;
-     * - When `force_refresh` is `true`, bypasses disk cache and in-memory stream URL cache.
+     * - Exposes enriched metadata (`qualities`, `activeQn`, `hasFlac`, `bitrate`, `codecs`, `isPreview`, `timelengthMs`, accurate `expiresAtEpochSec`);
+     * - Request headers carry shared SPI `buvid3`/`buvid4` fingerprints.
      */
     fun `resolveAudioStreamFreshJson`(`trackId`: kotlin.String, `forceRefresh`: kotlin.Boolean): kotlin.String
     
@@ -1815,6 +1892,7 @@ public interface BiliWaveFfiCoreInterface {
      * 2) Batch multi-line / multi-token links (`extract_batch_video_inputs` len >= 2 -> `resolve_batch_inputs`,
      * falling back to `resolve_view` when only 1 non-collection video succeeded so `requestedPage` & `season` are preserved);
      * 3) Single / multi-part video (`extract_bvid_and_page` -> `resolve_view`, including `ugc_season` probe & `requestedPage`).
+     *
      * Returns full serialized `ResolveResult` JSON with `"requestedPage"` (`null` or page number).
      */
     fun `resolveBilibiliInputV2Json`(`input`: kotlin.String): kotlin.String
@@ -1825,7 +1903,7 @@ public interface BiliWaveFfiCoreInterface {
     fun `resolveBilibiliUrlJson`(`input`: kotlin.String): kotlin.String
     
     /**
-     * 解析发现页临时试听音频流（不读写 `LibraryStore`，不落盘音频缓存）。
+     * 解析发现页临时试听音频流（只读参考用户音质偏好，不写入 `LibraryStore`，不落盘音频缓存，`BW-018`）。
      *
      * 直接复用 B 站 DASH 解析链路，返回与 [`Self::resolve_audio_stream_fresh_json`]
      * 相同字段形状的 `ResolvedStream` JSON，`trackId` 固定为 `preview_{bvid}_{resolved_cid}`。
@@ -1979,6 +2057,23 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
+     * User-confirmed unlock after corrupt `library.json` fallback: preserves `.corrupt.*` backup,
+     * clears read-only degraded lock, persists atomically, and returns updated library snapshot JSON (`BW-002`).
+     */
+    @Throws(FfiException::class)override fun `acknowledgeCorruptResetJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_acknowledge_corrupt_reset_json(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * 向优先聚合列表添加 UP 主（解析空间链接/UID，拉取昵称并脱敏原子保存曲库）。
      */
     @Throws(FfiException::class)override fun `addPriorityUpJson`(`input`: kotlin.String): kotlin.String {
@@ -2029,7 +2124,24 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Clears audio cache directory and returns updated cache stats JSON.
+     * Runs `smart_clean_meta` across the specified track ID subset (empty JSON array cleans all tracks)
+     * and returns `{"cleaned": count, "tracks": [EnrichedTrack, ...]}` (`BW-056`).
+     */
+    @Throws(FfiException::class)override fun `cleanTrackNamesByIdsJson`(`trackIdsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_clean_track_names_by_ids_json(
+        it, FfiConverterString.lower(`trackIdsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Clears audio cache directory (preserving active `.part` files) and returns updated cache stats JSON.
      */
     @Throws(FfiException::class)override fun `clearCacheJson`(): kotlin.String {
             return FfiConverterString.lift(
@@ -2157,7 +2269,7 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Exports sanitized `library.json` v1 string with ZERO credentials (`sessdata`/`biliJct`/`dedeUserId`/`user`).
+     * Exports sanitized `library.json` v1 string with ZERO credentials (`BW-019`).
      */
     @Throws(FfiException::class)override fun `exportSanitizedLibraryJson`(): kotlin.String {
             return FfiConverterString.lift(
@@ -2190,7 +2302,7 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
     
     /**
      * Lists items inside a created favorite folder, collected folder, or subscribed season
-     * (`{"items": [...], "hasMore": bool}`), supporting both single-page pagination and `fetch_all`.
+     * (`{"items": [...], "hasMore": bool, "truncated"?: bool}`), supporting both single-page pagination and `fetch_all`.
      */
     @Throws(FfiException::class)override fun `getCollectionItemsV2Json`(`mediaId`: kotlin.String, `kind`: kotlin.String, `upperMid`: kotlin.Long?, `page`: kotlin.UInt, `fetchAll`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
@@ -2303,7 +2415,7 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB).
+     * Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB), exposing `isCustom` (`BW-016`).
      */
     @Throws(FfiException::class)override fun `getLyricsJson`(`trackId`: kotlin.String, `refresh`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
@@ -2335,7 +2447,23 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Imports sanitized `library.json` v1 string (stripping any legacy cookies) and persists atomically.
+     * Groups library tracks using shared core `collection_grouper` (`BW-053`).
+     */
+    @Throws(FfiException::class)override fun `groupLibraryTracksJson`(`sortOrder`: kotlin.String, `searchQuery`: kotlin.String, `collectionsOnly`: kotlin.Boolean, `reversedKeysJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_group_library_tracks_json(
+        it, FfiConverterString.lower(`sortOrder`),FfiConverterString.lower(`searchQuery`),FfiConverterBoolean.lower(`collectionsOnly`),FfiConverterString.lower(`reversedKeysJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Imports sanitized `library.json` v1 string in `replace` mode via core `LibraryStore::import_sanitized_library` (`BW-002`, `BW-019`).
      */
     @Throws(FfiException::class)override fun `importSanitizedLibraryJson`(`rawJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -2351,7 +2479,27 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
+     * Imports sanitized `library.json` v1 string with explicit `mode` (`"replace"` or `"merge"`),
+     * returning library snapshot enriched with `"report"` (`BW-019`).
+     */
+    @Throws(FfiException::class)override fun `importSanitizedLibraryV2Json`(`rawJson`: kotlin.String, `mode`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_import_sanitized_library_v2_json(
+        it, FfiConverterString.lower(`rawJson`),FfiConverterString.lower(`mode`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Imports tracks (JSON array of `TrackImportItem`), optionally attaching to a playlist.
+     *
+     * Preserves legacy array return shape `[EnrichedTrack, ...]`; use [`Self::import_tracks_v2_json`]
+     * to also receive the created or target `playlist` object (`BW-056`).
      */
     @Throws(FfiException::class)override fun `importTracksJson`(`itemsJson`: kotlin.String, `playlistId`: kotlin.String?, `newPlaylistName`: kotlin.String?): kotlin.String {
             return FfiConverterString.lift(
@@ -2367,7 +2515,24 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Loads enriched tracks, playlists, redacted settings view, and cache stats as JSON.
+     * Imports tracks in a single atomic transaction and returns `{"added": [...], "playlist": ...}`
+     * (including the newly created or targeted playlist when imported into a playlist, `BW-056` / `BW-023`).
+     */
+    @Throws(FfiException::class)override fun `importTracksV2Json`(`itemsJson`: kotlin.String, `playlistId`: kotlin.String?, `newPlaylistName`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_biliwave_ffi_fn_method_biliwavefficore_import_tracks_v2_json(
+        it, FfiConverterString.lower(`itemsJson`),FfiConverterOptionalString.lower(`playlistId`),FfiConverterOptionalString.lower(`newPlaylistName`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Loads enriched tracks, playlists, redacted settings view, cache stats, and corrupt-library status as JSON.
      */
     @Throws(FfiException::class)override fun `loadLibraryJson`(): kotlin.String {
             return FfiConverterString.lift(
@@ -2419,7 +2584,7 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Patches non-sensitive settings and returns updated `SettingsView` JSON.
+     * Patches non-sensitive settings in a single atomic write and returns updated `SettingsView` JSON (`BW-023`).
      */
     @Throws(FfiException::class)override fun `patchSettingsJson`(`patchJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -2469,7 +2634,7 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
     
     /**
      * Refreshes and returns current Bilibili auth status (`{ loggedIn, hasCookie, user }`),
-     * persisting updated profile metadata or clearing expired cached `settings.user`.
+     * persisting updated profile metadata and clearing expired in-memory `sessdata`/`bili_jct` (`BW-014`).
      */
     @Throws(FfiException::class)override fun `refreshAuthStatusJson`(`refresh`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
@@ -2485,10 +2650,10 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * Resolves playable audio stream with explicit `force_refresh` control (`C-P1-5`):
+     * Resolves playable audio stream with explicit `force_refresh` control (`C-P1-5`, `BW-004`, `BW-013`, `BW-015`, `BW-018`, `BW-056`):
      * - Local/cached `file://` URLs are percent-encoded via `Url::from_file_path` (handles spaces/`#`/`%`);
-     * - Disk cache hit checks `preferred_qn` / `enable_hi_res` consistency and refreshes LRU `mtime`;
-     * - When `force_refresh` is `true`, bypasses disk cache and in-memory stream URL cache.
+     * - Exposes enriched metadata (`qualities`, `activeQn`, `hasFlac`, `bitrate`, `codecs`, `isPreview`, `timelengthMs`, accurate `expiresAtEpochSec`);
+     * - Request headers carry shared SPI `buvid3`/`buvid4` fingerprints.
      */
     @Throws(FfiException::class)override fun `resolveAudioStreamFreshJson`(`trackId`: kotlin.String, `forceRefresh`: kotlin.Boolean): kotlin.String {
             return FfiConverterString.lift(
@@ -2528,6 +2693,7 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
      * 2) Batch multi-line / multi-token links (`extract_batch_video_inputs` len >= 2 -> `resolve_batch_inputs`,
      * falling back to `resolve_view` when only 1 non-collection video succeeded so `requestedPage` & `season` are preserved);
      * 3) Single / multi-part video (`extract_bvid_and_page` -> `resolve_view`, including `ugc_season` probe & `requestedPage`).
+     *
      * Returns full serialized `ResolveResult` JSON with `"requestedPage"` (`null` or page number).
      */
     @Throws(FfiException::class)override fun `resolveBilibiliInputV2Json`(`input`: kotlin.String): kotlin.String {
@@ -2560,7 +2726,7 @@ open class BiliWaveFfiCore: Disposable, AutoCloseable, BiliWaveFfiCoreInterface 
 
     
     /**
-     * 解析发现页临时试听音频流（不读写 `LibraryStore`，不落盘音频缓存）。
+     * 解析发现页临时试听音频流（只读参考用户音质偏好，不写入 `LibraryStore`，不落盘音频缓存，`BW-018`）。
      *
      * 直接复用 B 站 DASH 解析链路，返回与 [`Self::resolve_audio_stream_fresh_json`]
      * 相同字段形状的 `ResolvedStream` JSON，`trackId` 固定为 `preview_{bvid}_{resolved_cid}`。
@@ -2743,9 +2909,81 @@ public object FfiConverterTypeBiliWaveFfiCore: FfiConverter<BiliWaveFfiCore, Poi
 
 
 /**
- * Error type exported over UniFFI to Kotlin.
+ * Structured error type exported over UniFFI to Kotlin (`BW-017`).
  */
 sealed class FfiException: kotlin.Exception() {
+    
+    class InvalidArgument(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
+    class NotFound(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
+    class Unauthorized(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
+    class RateLimited(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
+    class Network(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
+    class Upstream(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
+    class Io(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
+    class Parse(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+    
+    class CorruptLibrary(
+        
+        val `detail`: kotlin.String
+        ) : FfiException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
     
     class Core(
         
@@ -2771,7 +3009,34 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
         
 
         return when(buf.getInt()) {
-            1 -> FfiException.Core(
+            1 -> FfiException.InvalidArgument(
+                FfiConverterString.read(buf),
+                )
+            2 -> FfiException.NotFound(
+                FfiConverterString.read(buf),
+                )
+            3 -> FfiException.Unauthorized(
+                FfiConverterString.read(buf),
+                )
+            4 -> FfiException.RateLimited(
+                FfiConverterString.read(buf),
+                )
+            5 -> FfiException.Network(
+                FfiConverterString.read(buf),
+                )
+            6 -> FfiException.Upstream(
+                FfiConverterString.read(buf),
+                )
+            7 -> FfiException.Io(
+                FfiConverterString.read(buf),
+                )
+            8 -> FfiException.Parse(
+                FfiConverterString.read(buf),
+                )
+            9 -> FfiException.CorruptLibrary(
+                FfiConverterString.read(buf),
+                )
+            10 -> FfiException.Core(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -2780,6 +3045,51 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
     override fun allocationSize(value: FfiException): ULong {
         return when(value) {
+            is FfiException.InvalidArgument -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.NotFound -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.Unauthorized -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.RateLimited -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.Network -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.Upstream -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.Io -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.Parse -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is FfiException.CorruptLibrary -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
             is FfiException.Core -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
@@ -2790,8 +3100,53 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
     override fun write(value: FfiException, buf: ByteBuffer) {
         when(value) {
-            is FfiException.Core -> {
+            is FfiException.InvalidArgument -> {
                 buf.putInt(1)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.NotFound -> {
+                buf.putInt(2)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.Unauthorized -> {
+                buf.putInt(3)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.RateLimited -> {
+                buf.putInt(4)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.Network -> {
+                buf.putInt(5)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.Upstream -> {
+                buf.putInt(6)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.Io -> {
+                buf.putInt(7)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.Parse -> {
+                buf.putInt(8)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.CorruptLibrary -> {
+                buf.putInt(9)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is FfiException.Core -> {
+                buf.putInt(10)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }

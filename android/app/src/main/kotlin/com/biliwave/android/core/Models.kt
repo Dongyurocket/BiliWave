@@ -247,6 +247,81 @@ data class LibraryDocumentV1(
 )
 
 /**
+ * Audio quality preference tier matching `biliwave-core::bilibili::pick_audio_stream` (`BW-056`).
+ *
+ * `preferredQn` values map directly to Bilibili DASH audio selection in Rust core:
+ * - `0`: auto-highest (Hi-Res FLAC when `enableHiRes` is on, otherwise highest AAC)
+ * - `80`: high quality (192K AAC, skipping Hi-Res/Dolby)
+ * - `64`: standard quality (132K AAC, balanced for mobile networks)
+ * - `32`: data-saver quality (64K AAC, minimal cellular data usage)
+ */
+enum class AudioQualityPreference(
+    val qn: Int,
+    val labelZh: String,
+    val descriptionZh: String,
+) {
+    AUTO(0, "自动最高", "优先无损或最高可用音质"),
+    HIGH(80, "高音质（192K）", "优先 192K 高码率，跳过无损流"),
+    STANDARD(64, "标准音质（132K）", "均衡 132K 码率，适合移动网络"),
+    SAVER(32, "省流音质（64K）", "64K 低流量模式，节省蜂窝流量");
+
+    companion object {
+        fun fromQn(qn: Int): AudioQualityPreference = when {
+            qn <= 0 || qn >= 112 -> AUTO
+            qn >= 80 -> HIGH
+            qn >= 64 -> STANDARD
+            else -> SAVER
+        }
+    }
+}
+
+/**
+ * Backup restore mode matching `biliwave-core::library::LibraryImportMode` (`BW-019`).
+ */
+enum class LibraryImportMode(val wireValue: String, val labelZh: String) {
+    REPLACE("replace", "覆盖恢复"),
+    MERGE("merge", "合并导入");
+
+    companion object {
+        fun fromWire(value: String?): LibraryImportMode = when (value?.trim()?.lowercase()) {
+            "merge" -> MERGE
+            else -> REPLACE
+        }
+    }
+}
+
+/**
+ * Sanitized backup import summary matching `biliwave-core::library::SanitizedImportReport` (`BW-019`).
+ */
+@Serializable
+data class SanitizedImportReport(
+    val mode: String = LibraryImportMode.REPLACE.wireValue,
+    val importedTracks: Int = 0,
+    val skippedDeadLocalTracks: Int = 0,
+    val importedPlaylists: Int = 0,
+    val orphanLocalFiles: List<String> = emptyList(),
+    val cleanedOrphanLocalFiles: Int = 0,
+)
+
+/**
+ * Result of `importTracksV2` including the newly created or targeted playlist (`BW-056`).
+ */
+@Serializable
+data class TrackImportOutcome(
+    val added: List<TrackItem> = emptyList(),
+    val playlist: PlaylistItem? = null,
+)
+
+/**
+ * Result of `cleanTrackNamesByIds` (`BW-056`).
+ */
+@Serializable
+data class CleanTrackNamesOutcome(
+    val cleaned: Int = 0,
+    val tracks: List<TrackItem> = emptyList(),
+)
+
+/**
  * Runtime library state returned to UI layers.
  */
 data class LibrarySnapshot(
@@ -254,6 +329,9 @@ data class LibrarySnapshot(
     val playlists: List<PlaylistItem>,
     val settings: SettingsViewData,
     val cacheStats: CacheStatsData,
+    val degradedFromCorrupt: Boolean = false,
+    val corruptBackupPath: String? = null,
+    val importReport: SanitizedImportReport? = null,
 )
 
 /**
@@ -275,6 +353,7 @@ data class LyricDocument(
     val source: String = "none",
     val offsetSec: Double = 0.0,
     val lines: List<LyricLineItem> = emptyList(),
+    val isCustom: Boolean = false,
 )
 
 /**
@@ -295,6 +374,16 @@ data class LyricSearchResult(
 )
 
 /**
+ * Stream quality option matching `biliwave-core::bilibili::QualityOption` (`BW-056`).
+ */
+@Serializable
+data class QualityOptionData(
+    val qn: Int = 0,
+    val label: String = "",
+    val vip: Boolean = false,
+)
+
+/**
  * Audio stream descriptor handed directly to AndroidX Media3 `ExoPlayer`.
  */
 @Serializable
@@ -307,6 +396,13 @@ data class ResolvedStream(
     val isLocalFile: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
     val expiresAtEpochSec: Long = 0L,
+    val qualities: List<QualityOptionData> = emptyList(),
+    val activeQn: Int = 0,
+    val hasFlac: Boolean = false,
+    val bitrate: Long = 0L,
+    val codecs: String = "",
+    val isPreview: Boolean = false,
+    val timelengthMs: Long? = null,
 ) {
     fun isExpired(nowEpochSec: Long = System.currentTimeMillis() / 1000L, safetyMarginSec: Long = 120L): Boolean {
         if (isLocalFile || expiresAtEpochSec <= 0L) return false
@@ -560,6 +656,7 @@ enum class UpSortOrder(val wireValue: String, val labelZh: String) {
 enum class SearchSortOrder(val wireValue: String, val labelZh: String) {
     TOTALRANK("totalrank", "综合"),
     CLICK("click", "最多播放"),
+    PUBDATE("pubdate", "最新发布"),
     DM("dm", "最多弹幕"),
     STOW("stow", "最多收藏"),
 }
@@ -597,12 +694,13 @@ data class AuthStatusData(
 )
 
 /**
- * Paginated favorite folder response matching `biliwave-core::bilibili::FavItemsPage` (`LD-13`).
+ * Paginated favorite folder response matching `biliwave-core::bilibili::FavItemsPage` / `CollectionItemsPage` (`LD-13`, `BW-055`).
  */
 @Serializable
 data class FavItemsPage(
     val items: List<DiscoverItem> = emptyList(),
     val hasMore: Boolean = false,
+    val truncated: Boolean = false,
 )
 
 /**

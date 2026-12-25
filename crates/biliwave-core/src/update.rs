@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,6 +17,7 @@ use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use url::Url;
 use uuid::Uuid;
 
@@ -48,9 +48,12 @@ pub const ALLOWED_UPDATE_HOSTS: &[&str] = &[
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
 const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(10);
+const CHECKSUM_MAX_RETRIES: usize = 1;
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
+/// 更新包下载单文件体积上限：256 MB（防异常上游或 DoS 写满磁盘）。
+pub const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const UPDATE_USER_AGENT: &str = concat!("BiliWave/", env!("CARGO_PKG_VERSION"));
 
 /// 稳定版语义化版本号（`MAJOR.MINOR.PATCH`）。
@@ -67,9 +70,7 @@ impl fmt::Display for SemVer {
     }
 }
 
-/// 严格解析稳定版 SemVer：支持可选前导 `v`/`V` 与可选 `+build` 元数据；
-/// 默认拒绝含 `-prerelease`（如 `2.2.0-beta.1`）的预发布版本。
-pub fn parse_semver(raw: &str) -> Option<SemVer> {
+fn parse_semver_allow_prerelease(raw: &str) -> Option<(SemVer, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -78,11 +79,20 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    // 忽略 `+build` 元数据，但含 `-prerelease` 一律视为非稳定版。
-    let core = without_v.split('+').next().unwrap_or("");
-    if core.is_empty() || core.contains('-') {
+    // 忽略 `+build` 元数据。
+    let without_build = without_v.split('+').next().unwrap_or("");
+    if without_build.is_empty() {
         return None;
     }
+    let (core, is_prerelease) = match without_build.split_once('-') {
+        Some((prefix, pre)) => {
+            if pre.trim().is_empty() {
+                return None;
+            }
+            (prefix, true)
+        }
+        None => (without_build, false),
+    };
     let mut parts = core.split('.');
     let major_s = parts.next()?;
     let minor_s = parts.next()?;
@@ -96,17 +106,29 @@ pub fn parse_semver(raw: &str) -> Option<SemVer> {
         }
         part.parse::<u64>().ok()
     };
-    Some(SemVer {
-        major: parse_part(major_s)?,
-        minor: parse_part(minor_s)?,
-        patch: parse_part(patch_s)?,
-    })
+    Some((
+        SemVer {
+            major: parse_part(major_s)?,
+            minor: parse_part(minor_s)?,
+            patch: parse_part(patch_s)?,
+        },
+        is_prerelease,
+    ))
 }
 
-/// 判断 `latest` 是否严格新于 `current`（忽略预发布版本且绝不触发降级）。
+/// 严格解析稳定版 SemVer：支持可选前导 `v`/`V` 与可选 `+build` 元数据；
+/// 默认拒绝含 `-prerelease`（如 `2.2.0-beta.1`）的预发布版本。
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
+    parse_semver_allow_prerelease(raw).and_then(|(ver, is_pre)| (!is_pre).then_some(ver))
+}
+
+/// 判断 `latest` 是否严格新于 `current`：
+/// - `latest` 必须为稳定版（忽略预发布目标，绝不降级）；
+/// - 允许预发布版 `current`（如 `3.2.0-beta.1`）升级到同号或更高稳定版（如 `3.2.0`）。
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
-        (Some(cur), Some(lat)) => lat > cur,
+    match (parse_semver_allow_prerelease(current), parse_semver(latest)) {
+        (Some((cur, false)), Some(lat)) => lat > cur,
+        (Some((cur, true)), Some(lat)) => lat >= cur,
         _ => false,
     }
 }
@@ -285,15 +307,15 @@ pub fn parse_sha256sums(content: &str) -> BTreeMap<String, String> {
         };
         let hash = &line[..split_pos];
         let rest = line[split_pos..].trim();
-        let filename = rest
-            .trim_start_matches('*')
+        let normalized_path = rest.trim_start_matches('*').replace('\\', "/");
+        let filename = normalized_path
             .trim_start_matches("./")
             .trim_start_matches("dist/")
             .trim();
         if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !filename.is_empty() {
             let normalized_hash = hash.to_ascii_lowercase();
             map.insert(filename.to_string(), normalized_hash.clone());
-            if let Some(base) = Path::new(filename).file_name().and_then(|n| n.to_str()) {
+            if let Some(base) = filename.rsplit('/').next().filter(|n| !n.is_empty()) {
                 if base != filename {
                     map.entry(base.to_string()).or_insert(normalized_hash);
                 }
@@ -439,16 +461,17 @@ pub async fn check_latest_release(
         .await
 }
 
-/// 使用可配置端点检查更新（支持离线 Mock 测试）。
+/// 使用可配置端点检查更新（支持离线 Mock 测试，所有重定向跳均强制走白名单复验）。
 pub async fn check_latest_release_with_endpoints(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     current_version: &str,
     target: UpdateTarget,
     endpoints: &UpdateEndpoints,
 ) -> Result<UpdateCheckResult, CoreError> {
     endpoints.validate_url(&endpoints.latest_release_url)?;
+    let check_http = build_check_client(endpoints)?;
 
-    let response = http
+    let response = check_http
         .get(&endpoints.latest_release_url)
         .header(ACCEPT, "application/vnd.github+json")
         .header(USER_AGENT, UPDATE_USER_AGENT)
@@ -512,21 +535,53 @@ pub async fn check_latest_release_with_endpoints(
         if let (Some(asset_file), Some(checksums_asset)) =
             (asset_name.as_deref(), find_checksums_asset(&release.assets))
         {
-            if let Ok(checksums_url) = endpoints.validate_url(&checksums_asset.browser_download_url)
-            {
-                if let Ok(resp) = http
-                    .get(checksums_url)
+            let checksums_url = endpoints.validate_url(&checksums_asset.browser_download_url)?;
+            let mut last_err: Option<CoreError> = None;
+            for attempt in 0..=CHECKSUM_MAX_RETRIES {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                match check_http
+                    .get(checksums_url.clone())
                     .header(USER_AGENT, UPDATE_USER_AGENT)
                     .timeout(CHECKSUM_TIMEOUT)
                     .send()
                     .await
                 {
-                    if resp.status().is_success() {
-                        if let Ok(text) = resp.text().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            let text = resp.text().await.map_err(|err| {
+                                CoreError::upstream(format!(
+                                    "读取官方校验文件 SHA256SUMS.txt 失败：{err}"
+                                ))
+                            })?;
                             expected_sha256 = lookup_sha256_for_asset(&text, asset_file);
+                            last_err = None;
+                            break;
+                        }
+                        if status.as_u16() == 404 {
+                            last_err = None;
+                            break;
+                        }
+                        let err = CoreError::upstream(format!(
+                            "获取官方校验文件 SHA256SUMS.txt 失败：HTTP {}",
+                            status.as_u16()
+                        ));
+                        last_err = Some(err);
+                        if !status.is_server_error() {
+                            break;
                         }
                     }
+                    Err(err) => {
+                        last_err = Some(CoreError::upstream(format!(
+                            "获取官方校验文件 SHA256SUMS.txt 网络失败：{err}"
+                        )));
+                    }
                 }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
     }
@@ -549,21 +604,33 @@ pub async fn check_latest_release_with_endpoints(
     })
 }
 
-fn build_download_client(endpoints: &UpdateEndpoints) -> Result<reqwest::Client, CoreError> {
+fn build_validated_redirect_policy(endpoints: &UpdateEndpoints) -> Policy {
     let endpoints_for_redirect = endpoints.clone();
-    let policy = Policy::custom(move |attempt| {
+    Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error("更新下载重定向次数过多");
+            return attempt.error("更新请求重定向次数过多");
         }
         if let Err(err) = endpoints_for_redirect.validate_url(attempt.url().as_str()) {
             return attempt.error(err.to_string());
         }
         attempt.follow()
-    });
+    })
+}
+
+fn build_check_client(endpoints: &UpdateEndpoints) -> Result<reqwest::Client, CoreError> {
+    reqwest::Client::builder()
+        .connect_timeout(CHECK_TIMEOUT)
+        .timeout(CHECK_TIMEOUT)
+        .redirect(build_validated_redirect_policy(endpoints))
+        .build()
+        .map_err(|err| CoreError::upstream(format!("初始化更新检查 HTTP 客户端失败：{err}")))
+}
+
+fn build_download_client(endpoints: &UpdateEndpoints) -> Result<reqwest::Client, CoreError> {
     reqwest::Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .read_timeout(DOWNLOAD_READ_TIMEOUT)
-        .redirect(policy)
+        .redirect(build_validated_redirect_policy(endpoints))
         .build()
         .map_err(|err| CoreError::upstream(format!("初始化更新下载 HTTP 客户端失败：{err}")))
 }
@@ -584,10 +651,52 @@ fn unique_part_path(dest_path: &Path) -> PathBuf {
     }
 }
 
-/// 流式下载更新包至 `dest_path`（先写 `.part` 临时文件并同步计算 SHA-256），
-/// 校验通过后原子重命名至 `dest_path`，校验失败或任意错误均清理 `.part` 文件。
+/// 严格要求必填 64 位 SHA-256 摘要的流式更新包下载与校验（推荐新调用方使用，`BW-095`）。
+pub async fn download_and_verify_update_strict<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_sha256: &str,
+    on_progress: F,
+) -> Result<String, CoreError>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    download_and_verify_update_strict_with_endpoints(
+        url,
+        dest_path,
+        expected_sha256,
+        &UpdateEndpoints::default(),
+        on_progress,
+    )
+    .await
+}
+
+/// 带自定义端点/域名白名单的严格非空 SHA-256 流式下载校验（支持离线 Mock 测试）。
+pub async fn download_and_verify_update_strict_with_endpoints<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_sha256: &str,
+    endpoints: &UpdateEndpoints,
+    on_progress: F,
+) -> Result<String, CoreError>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    download_and_verify_update_with_limit(
+        url,
+        dest_path,
+        expected_sha256,
+        endpoints,
+        MAX_UPDATE_DOWNLOAD_BYTES,
+        on_progress,
+    )
+    .await
+}
+
+/// 流式下载更新包至 `dest_path`（向后兼容 `Option<&str>` 包装；新调用方请优先使用 [`download_and_verify_update_strict`]）。
 ///
-/// 返回实际计算得到的 64 位小写十六进制 SHA-256 摘要。
+/// 先异步流式写 `.part` 临时文件并同步计算 SHA-256（受 256 MB 单文件上限约束），
+/// 校验通过后原子重命名至 `dest_path`，校验失败或任意错误均清理 `.part` 文件。
 pub async fn download_and_verify_update<F>(
     url: &str,
     dest_path: &Path,
@@ -607,12 +716,42 @@ where
     .await
 }
 
-/// 带自定义端点/域名白名单的流式下载与 SHA-256 校验（支持离线 Mock 测试）。
+/// 带自定义端点/域名白名单的流式下载与 SHA-256 校验（向后兼容 `Option<&str>` 包装）。
 pub async fn download_and_verify_update_with_endpoints<F>(
     url: &str,
     dest_path: &Path,
     expected_sha256: Option<&str>,
     endpoints: &UpdateEndpoints,
+    on_progress: F,
+) -> Result<String, CoreError>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let raw_sha = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::InvalidArgument(
+                "缺少官方 SHA-256 校验摘要，已拒绝应用内自动下载，请前往 GitHub Releases 页面手动下载"
+                    .to_string(),
+            )
+        })?;
+    download_and_verify_update_strict_with_endpoints(
+        url,
+        dest_path,
+        raw_sha,
+        endpoints,
+        on_progress,
+    )
+    .await
+}
+
+async fn download_and_verify_update_with_limit<F>(
+    url: &str,
+    dest_path: &Path,
+    expected_sha256: &str,
+    endpoints: &UpdateEndpoints,
+    max_bytes: u64,
     mut on_progress: F,
 ) -> Result<String, CoreError>
 where
@@ -620,26 +759,25 @@ where
 {
     let validated_url = endpoints.validate_url(url)?;
 
-    let normalized_expected = match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(CoreError::InvalidArgument(
-                    "预期 SHA-256 摘要格式无效（必须为 64 位十六进制字符串）".to_string(),
-                ));
-            }
-            raw.to_ascii_lowercase()
-        }
-        None => {
-            return Err(CoreError::InvalidArgument(
-                "缺少官方 SHA-256 校验摘要，已拒绝应用内自动下载，请前往 GitHub Releases 页面手动下载"
-                    .to_string(),
-            ));
-        }
-    };
+    let trimmed_sha = expected_sha256.trim();
+    if trimmed_sha.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "缺少官方 SHA-256 校验摘要，已拒绝应用内自动下载，请前往 GitHub Releases 页面手动下载"
+                .to_string(),
+        ));
+    }
+    if trimmed_sha.len() != 64 || !trimmed_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::InvalidArgument(
+            "预期 SHA-256 摘要格式无效（必须为 64 位十六进制字符串）".to_string(),
+        ));
+    }
+    let normalized_expected = trimmed_sha.to_ascii_lowercase();
 
     if let Some(parent) = dest_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| CoreError::io(parent, err))?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| CoreError::io(parent, err))?;
         }
     }
 
@@ -660,8 +798,18 @@ where
     }
 
     let total_bytes = response.content_length();
+    if total_bytes.is_some_and(|n| n > max_bytes) {
+        return Err(CoreError::upstream(format!(
+            "更新包体积超出安全上限（{} 字节，上限 {} 字节），已拒绝下载",
+            total_bytes.unwrap_or(0),
+            max_bytes
+        )));
+    }
+
     let part_path = unique_part_path(dest_path);
-    let mut file = fs::File::create(&part_path).map_err(|err| CoreError::io(&part_path, err))?;
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|err| CoreError::io(&part_path, err))?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
 
@@ -673,37 +821,51 @@ where
             Ok(None) => break,
             Err(err) => {
                 drop(file);
-                let _ = fs::remove_file(&part_path);
+                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(CoreError::upstream(format!("读取更新包数据流失败：{err}")));
             }
         };
-        if let Err(err) = file.write_all(&chunk) {
+        let next_downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if next_downloaded > max_bytes {
             drop(file);
-            let _ = fs::remove_file(&part_path);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(CoreError::upstream(format!(
+                "更新包下载大小超出安全上限（{} 字节），已中止并清理临时文件",
+                max_bytes
+            )));
+        }
+        if let Err(err) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(CoreError::io(&part_path, err));
         }
         hasher.update(&chunk);
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        downloaded = next_downloaded;
         on_progress(downloaded, total_bytes);
     }
 
-    if let Err(err) = file.flush().and_then(|()| file.sync_all()) {
+    if let Err(err) = file.flush().await {
         drop(file);
-        let _ = fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(CoreError::io(&part_path, err));
+    }
+    if let Err(err) = file.sync_all().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(CoreError::io(&part_path, err));
     }
     drop(file);
 
     let actual_sha256 = format_digest_hex(&hasher.finalize());
     if actual_sha256 != normalized_expected {
-        let _ = fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(CoreError::upstream(format!(
             "更新包 SHA-256 校验失败，已删除损坏文件并拒绝安装（期望 {normalized_expected}，实际 {actual_sha256}）"
         )));
     }
 
     if let Err(err) = crate::util::replace_file_atomic(&part_path, dest_path) {
-        let _ = fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(CoreError::io(dest_path, err));
     }
 
@@ -741,7 +903,28 @@ impl UpdateClient {
             .await
     }
 
-    /// 下载更新包并校验 SHA-256。
+    /// 下载更新包并校验 SHA-256（严格必填非空 SHA-256，`BW-095`）。
+    pub async fn download_and_verify_update_strict<F>(
+        &self,
+        url: &str,
+        dest_path: &Path,
+        expected_sha256: &str,
+        on_progress: F,
+    ) -> Result<String, CoreError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        download_and_verify_update_strict_with_endpoints(
+            url,
+            dest_path,
+            expected_sha256,
+            &self.endpoints,
+            on_progress,
+        )
+        .await
+    }
+
+    /// 下载更新包并校验 SHA-256（向后兼容 `Option<&str>` 包装）。
     pub async fn download_and_verify_update<F>(
         &self,
         url: &str,
@@ -848,6 +1031,11 @@ mod tests {
         assert!(!is_newer_version("2.1.0", "v2.1.0"));
         assert!(!is_newer_version("2.2.0", "2.1.0"));
         assert!(!is_newer_version("2.1.0", "2.2.0-beta.1"));
+        // BW-020: 允许预发布版 current 升级至同号或更高稳定版 latest，但不升向另一个预发布或降级。
+        assert!(is_newer_version("2.2.0-beta.1", "2.2.0"));
+        assert!(is_newer_version("v2.2.0-rc.1", "v2.3.0"));
+        assert!(!is_newer_version("2.2.0-beta.1", "2.1.9"));
+        assert!(!is_newer_version("2.2.0-beta.1", "2.2.0-beta.2"));
     }
 
     #[test]
@@ -856,6 +1044,7 @@ mod tests {
             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  BiliWave_2.2.0_android-arm64.apk\n\
             BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB *BiliWave_2.2.0_x64-setup.exe\r\n\
             cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  dist/BiliWave_2.2.0_x64-portable.zip\n\
+            dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  dist\\win\\BiliWave_2.2.0_macos-aarch64.dmg\n\
             not_a_hash  ignored.bin\n";
 
         assert_eq!(
@@ -869,6 +1058,11 @@ mod tests {
         assert_eq!(
             lookup_sha256_for_asset(content, "BiliWave_2.2.0_x64-portable.zip").as_deref(),
             Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+        );
+        // BW-095: 规整 Windows 反斜杠路径后可按文件名精准查找。
+        assert_eq!(
+            lookup_sha256_for_asset(content, "BiliWave_2.2.0_macos-aarch64.dmg").as_deref(),
+            Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
         );
         assert_eq!(lookup_sha256_for_asset(content, "missing.apk"), None);
     }
@@ -1393,5 +1587,211 @@ mod tests {
         );
         assert_eq!(x64.asset_size_bytes, Some(5_400_000));
         assert_eq!(x64.expected_sha256.as_deref(), Some(x64_sha));
+    }
+
+    #[tokio::test]
+    async fn bw020_check_blocks_untrusted_redirect_retries_checksums_and_caps_download_size() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sums_attempts = Arc::new(AtomicUsize::new(0));
+        let sums_attempts_clone = Arc::clone(&sums_attempts);
+        let good_sha = "6666666666666666666666666666666666666666666666666666666666666666";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_task = base_url.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base = base_for_task.clone();
+                let attempts = Arc::clone(&sums_attempts_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    match path {
+                        "/releases/evil-redirect" => {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/fake\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/releases/flaky-sums" => {
+                            let body = serde_json::json!({
+                                "tag_name": "v3.3.0",
+                                "html_url": "https://github.com/Dongyurocket/BiliWave/releases/tag/v3.3.0",
+                                "body": "flaky checksums",
+                                "published_at": "2026-12-25T00:00:00Z",
+                                "draft": false,
+                                "prerelease": false,
+                                "assets": [
+                                    {
+                                        "name": "BiliWave_3.3.0_x64-setup.exe",
+                                        "size": 1000,
+                                        "browser_download_url": format!("{base}/dl/setup.exe")
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "size": 100,
+                                        "browser_download_url": format!("{base}/dl/flaky-sums.txt")
+                                    }
+                                ]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/releases/broken-sums" => {
+                            let body = serde_json::json!({
+                                "tag_name": "v3.3.0",
+                                "html_url": "https://github.com/Dongyurocket/BiliWave/releases/tag/v3.3.0",
+                                "body": "broken checksums",
+                                "published_at": "2026-12-25T00:00:00Z",
+                                "draft": false,
+                                "prerelease": false,
+                                "assets": [
+                                    {
+                                        "name": "BiliWave_3.3.0_x64-setup.exe",
+                                        "size": 1000,
+                                        "browser_download_url": format!("{base}/dl/setup.exe")
+                                    },
+                                    {
+                                        "name": "SHA256SUMS.txt",
+                                        "size": 100,
+                                        "browser_download_url": format!("{base}/dl/always-502.txt")
+                                    }
+                                ]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/dl/flaky-sums.txt" => {
+                            let prev = attempts.fetch_add(1, Ordering::SeqCst);
+                            if prev == 0 {
+                                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            } else {
+                                let body = format!("{good_sha}  BiliWave_3.3.0_x64-setup.exe\n");
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                        }
+                        "/dl/always-502.txt" => {
+                            let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "/dl/oversize.bin" => {
+                            let body = vec![b'A'; 64];
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.write_all(&body).await;
+                        }
+                        _ => {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = build_default_http_client().unwrap();
+
+        // 1. check_latest_release 阻止跳转到白名单外域名。
+        let evil_redirect_ep =
+            UpdateEndpoints::for_local_mock(format!("{base_url}/releases/evil-redirect"));
+        let redirect_err = check_latest_release_with_endpoints(
+            &http,
+            "3.2.0",
+            UpdateTarget::WindowsInstalled,
+            &evil_redirect_ep,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(redirect_err, CoreError::Upstream(_)));
+
+        // 2. SHA256SUMS.txt 首次 503 重试成功后拿到预期摘要。
+        let flaky_ep = UpdateEndpoints::for_local_mock(format!("{base_url}/releases/flaky-sums"));
+        let flaky_res = check_latest_release_with_endpoints(
+            &http,
+            "3.3.0-beta.1",
+            UpdateTarget::WindowsInstalled,
+            &flaky_ep,
+        )
+        .await
+        .unwrap();
+        assert!(flaky_res.has_update, "预发布版应允许升级到同号稳定版");
+        assert!(flaky_res.sha256_verified);
+        assert_eq!(flaky_res.expected_sha256.as_deref(), Some(good_sha));
+        assert_eq!(sums_attempts.load(Ordering::SeqCst), 2);
+
+        // 3. SHA256SUMS.txt 持续 502 必须显式报错，不再静默吞错。
+        let broken_ep = UpdateEndpoints::for_local_mock(format!("{base_url}/releases/broken-sums"));
+        let broken_err = check_latest_release_with_endpoints(
+            &http,
+            "3.2.0",
+            UpdateTarget::WindowsInstalled,
+            &broken_ep,
+        )
+        .await
+        .unwrap_err();
+        assert!(broken_err.to_string().contains("SHA256SUMS.txt"));
+
+        // 4. 超出下载体积上限时拒绝落盘且不残留 .part。
+        let tmp = TempDir::new("update-cap");
+        let dest = tmp.path().join("oversize.bin");
+        let oversize_err = download_and_verify_update_with_limit(
+            &format!("{base_url}/dl/oversize.bin"),
+            &dest,
+            good_sha,
+            &flaky_ep,
+            32,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(oversize_err.to_string().contains("安全上限"));
+        assert!(!dest.exists());
+
+        // 5. 严格非 Option 接口可正常通过。
+        let strict_dest = tmp.path().join("strict_ok.bin");
+        let payload_sha = sha256_hex(&[b'A'; 64]);
+        let strict_actual = download_and_verify_update_strict_with_endpoints(
+            &format!("{base_url}/dl/oversize.bin"),
+            &strict_dest,
+            &payload_sha,
+            &flaky_ep,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(strict_actual, payload_sha);
+        assert!(strict_dest.is_file());
     }
 }

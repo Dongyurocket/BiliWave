@@ -94,10 +94,7 @@ fn open_url_windows(url: &str) -> Result<(), CoreError> {
     } else {
         Err(CoreError::Io {
             path: None,
-            source: std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("ShellExecuteW failed with code {result}"),
-            ),
+            source: std::io::Error::other(format!("ShellExecuteW failed with code {result}")),
         })
     }
 }
@@ -144,6 +141,11 @@ pub struct ServerConfig {
     pub session_token: SessionToken,
     /// 是否要求 `/api/*` 请求携带会话令牌（生产默认 `true`，供桌面模式强制鉴权）。
     pub auth_required: bool,
+    /// 是否允许媒体/封面路由的 `?token=<主 SessionToken>` 查询参数回退（兼容模式默认 `true`）。
+    ///
+    /// 桌面 Tauri 生产模式经 `with_allow_query_session_token(false)` 关闭该回退，媒体请求
+    /// 只能使用短效 `m1.<exp>.<hmac>` 作用域令牌或请求头/Cookie（`BW-025` / D-04）。
+    pub allow_query_session_token: bool,
     /// 按运行模式解析出的数据、缓存与本地音频目录。
     pub app_paths: AppPaths,
     /// 静态前端目录（`web/`）。
@@ -181,6 +183,7 @@ impl ServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(DEFAULT_BIND_HOST), DEFAULT_PORT),
             session_token,
             auth_required: true,
+            allow_query_session_token: true,
             app_paths,
             web_dir: PathBuf::from("web"),
             yt_dlp_path: None,
@@ -203,6 +206,12 @@ impl ServerConfig {
     /// 覆盖是否强制会话令牌鉴权。
     pub fn with_auth_required(mut self, auth_required: bool) -> Self {
         self.auth_required = auth_required;
+        self
+    }
+
+    /// 覆盖是否允许主 `SessionToken` 走媒体路由 `?token=` 查询参数回退（`BW-025`）。
+    pub fn with_allow_query_session_token(mut self, allow: bool) -> Self {
+        self.allow_query_session_token = allow;
         self
     }
 
@@ -317,6 +326,7 @@ impl fmt::Debug for ServerConfig {
             .field("bind_addr", &self.bind_addr)
             .field("session_token", &self.session_token)
             .field("auth_required", &self.auth_required)
+            .field("allow_query_session_token", &self.allow_query_session_token)
             .field("app_paths", &self.app_paths)
             .field("web_dir", &self.web_dir)
             .field("yt_dlp_path", &self.yt_dlp_path)

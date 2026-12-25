@@ -18,8 +18,9 @@ class TrackTitlesTest {
     @Test
     fun shortAndGenericPartsUseCollectionForDisplayAndSearch() {
         val parts = listOf(
-            "SDR", "HDR", "4K", "1080P", "P1", "01", "纯享版", "完整版", "伴奏", "Live", "MV",
-            "4K HDR", "1080p SDR", "P12345", "四字标题",
+            "SDR", "HDR", "4K", "1080P", "P1", "P 2", "01", "007",
+            "第1集", "第12话", "3期", "纯享版", "完整版", "伴奏", "Live", "MV",
+            "4K HDR", "1080p SDR", "P12345",
         )
         for (part in parts) {
             val item = track.copy(title = part)
@@ -28,6 +29,19 @@ class TrackTitlesTest {
             assertEquals("海屿你", item.lyricsTitle)
             assertEquals(" · $part", item.playbackPartSuffix)
             assertEquals(part, item.title)
+        }
+    }
+
+    @Test
+    fun shortChineseAndForeignSongTitlesAreNotMisclassifiedAsGenericParts() {
+        // BW-090: 2-4 char real song names inside multi-P collections must preserve their own title/lyrics query.
+        val shortSongs = listOf("晴天", "夜曲", "稻香", "七里香", "Хоп", "Stay", "Halo", "四字标题", "海屿你")
+        for (song in shortSongs) {
+            val item = track.copy(title = song)
+            assertFalse("Real short song '$song' must not be treated as generic part", item.hasGenericPartTitle())
+            assertEquals(song, item.playbackTitle)
+            assertEquals(song, item.lyricsTitle)
+            assertEquals("", item.playbackPartSuffix)
         }
     }
 
@@ -58,25 +72,42 @@ class TrackTitlesTest {
     }
 
     @Test
-    fun automaticMatchingUsesCleanTitleAndRestoresLibraryIdentity() = runTest {
+    fun automaticMatchingUsesCleanTitleAndRetainsCustomLyricsViaIsCustomFlag() = runTest {
         val delegate = LocalDemoCoreGateway(
             AndroidKeystoreCredentialStore(InMemoryEncryptedStorage(), InMemoryAesGcmCipherBackend()),
         )
+        var savedIsCustom = false
         val gateway = object : BiliWaveCoreGateway by delegate {
             override suspend fun getPreviewLyrics(bvid: String, cid: Long, title: String, artist: String): LyricDocument {
                 assertEquals("海屿你", title)
                 assertEquals(track.cid, cid)
-                return LyricDocument(previewTrackId(bvid, cid), source = "matched")
+                return LyricDocument(previewTrackId(bvid, cid), source = "matched", isCustom = false)
             }
 
             override suspend fun getLyrics(trackId: String, refresh: Boolean) =
-                LyricDocument(trackId, source = "custom")
+                LyricDocument(
+                    trackId = trackId,
+                    source = "网易云音乐",
+                    offsetSec = 0.0,
+                    lines = listOf(LyricLineItem(1.0, "自定义/手选歌词")),
+                    isCustom = savedIsCustom,
+                )
         }
+        // When saved lyrics are NOT custom, generic-titled multi-P falls back to preview matcher with cleaned collection title.
+        savedIsCustom = false
         val match = gateway.playbackLyrics(track, refresh = false)
         assertEquals(track.id, match.trackId)
         assertEquals("matched", match.source)
-        val saved = track.copy(lyricOffset = 0.0)
-        assertEquals("custom", gateway.playbackLyrics(saved, refresh = false).source)
-        assertEquals("matched", gateway.playbackLyrics(saved, refresh = true).source)
+
+        // BW-016: When saved.isCustom == true (even with non-"custom" Chinese provider source and null lyricOffset!),
+        // playbackLyrics MUST return the saved custom lyrics instead of overwriting them!
+        savedIsCustom = true
+        val noOffsetTrack = track.copy(lyricOffset = null)
+        val retained = gateway.playbackLyrics(noOffsetTrack, refresh = false)
+        assertTrue(retained.isCustom)
+        assertEquals("网易云音乐", retained.source)
+
+        // Explicit refresh=true bypasses saved custom cache and re-matches cleanly.
+        assertEquals("matched", gateway.playbackLyrics(noOffsetTrack, refresh = true).source)
     }
 }

@@ -6,11 +6,13 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import androidx.core.content.edit
 import java.nio.ByteBuffer
 import java.security.GeneralSecurityException
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.KeyStoreException
+import java.security.ProviderException
 import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
 import java.util.Base64
@@ -41,6 +43,17 @@ interface EncryptedKeyValueStorage {
     fun remove(key: String)
     fun clear()
     fun keyCount(): Int
+
+    /**
+     * Atomically applies [updates] (`null` removes the key, non-null writes the value),
+     * optionally clearing prior entries in the same commit (`BW-049`).
+     */
+    fun applyBatch(updates: Map<String, String?>, clearBeforeApply: Boolean = false) {
+        if (clearBeforeApply) clear()
+        for ((k, v) in updates) {
+            if (v == null) remove(k) else putString(k, v)
+        }
+    }
 }
 
 /**
@@ -166,19 +179,31 @@ class SharedPreferencesEncryptedStorage(
 ) : EncryptedKeyValueStorage {
     override fun getString(key: String): String? = prefs.getString(key, null)
     override fun putString(key: String, value: String) {
-        prefs.edit().putString(key, value).commit()
+        prefs.edit(commit = true) { putString(key, value) }
     }
     override fun remove(key: String) {
-        prefs.edit().remove(key).commit()
+        prefs.edit(commit = true) { remove(key) }
     }
     override fun clear() {
-        prefs.edit().clear().commit()
+        prefs.edit(commit = true) { clear() }
     }
     override fun keyCount(): Int = prefs.all.size
+
+    override fun applyBatch(updates: Map<String, String?>, clearBeforeApply: Boolean) {
+        prefs.edit(commit = true) {
+            if (clearBeforeApply) clear()
+            for ((k, v) in updates) {
+                if (v == null) remove(k) else putString(k, v)
+            }
+        }
+    }
 }
 
 class InMemoryEncryptedStorage : EncryptedKeyValueStorage {
     private val entries = LinkedHashMap<String, String>()
+    var batchCommitCount: Int = 0
+        private set
+
     override fun getString(key: String): String? = entries[key]
     override fun putString(key: String, value: String) {
         entries[key] = value
@@ -190,6 +215,13 @@ class InMemoryEncryptedStorage : EncryptedKeyValueStorage {
         entries.clear()
     }
     override fun keyCount(): Int = entries.size
+    override fun applyBatch(updates: Map<String, String?>, clearBeforeApply: Boolean) {
+        if (clearBeforeApply) entries.clear()
+        for ((k, v) in updates) {
+            if (v == null) entries.remove(k) else entries[k] = v
+        }
+        batchCommitCount++
+    }
     fun rawCiphertext(key: String): String? = entries[key]
 }
 
@@ -248,6 +280,46 @@ class AndroidKeystoreCredentialStore(
         }
     }
 
+    override fun replaceBilibiliCredentials(
+        sessdata: String,
+        biliJct: String,
+        dedeUserId: String,
+    ) {
+        synchronized(lock) {
+            val desired = linkedMapOf(
+                CredentialStore.KEY_SESSDATA to sessdata.trim(),
+                CredentialStore.KEY_BILI_JCT to biliJct.trim(),
+                CredentialStore.KEY_DEDE_USER_ID to dedeUserId.trim(),
+            )
+            var keyResetPerformed = false
+            val encodedBatch = try {
+                encryptBatchLocked(desired)
+            } catch (err: Throwable) {
+                if (!isKeystoreRecoverableOnSave(err)) throw err
+                // BW-049: recover key once and re-encrypt ALL fields before touching storage so
+                // an error on `bili_jct` / `DedeUserID` never wipes an already-written `SESSDATA`.
+                cipher.resetKey()
+                keyResetPerformed = true
+                encryptBatchLocked(desired)
+            }
+            storage.applyBatch(encodedBatch, clearBeforeApply = keyResetPerformed)
+        }
+    }
+
+    private fun encryptBatchLocked(desired: Map<String, String>): Map<String, String?> {
+        val out = LinkedHashMap<String, String?>(desired.size)
+        for ((key, value) in desired) {
+            val cleanKey = validateKey(key)
+            out[cleanKey] = if (value.isEmpty()) {
+                null
+            } else {
+                val encrypted = cipher.encrypt(value.toByteArray(Charsets.UTF_8))
+                Base64.getEncoder().encodeToString(encrypted)
+            }
+        }
+        return out
+    }
+
     override fun delete(key: String) = synchronized(lock) {
         val cleanKey = validateKey(key)
         storage.remove(cleanKey)
@@ -271,7 +343,8 @@ class AndroidKeystoreCredentialStore(
             if (cur is KeyPermanentlyInvalidatedException ||
                 cur is UnrecoverableKeyException ||
                 cur is InvalidKeyException ||
-                cur is KeyStoreException
+                cur is KeyStoreException ||
+                cur is ProviderException
             ) {
                 return true
             }
@@ -284,6 +357,7 @@ class AndroidKeystoreCredentialStore(
         var cur: Throwable? = err
         while (cur != null) {
             if (cur is GeneralSecurityException ||
+                cur is ProviderException ||
                 cur is KeyPermanentlyInvalidatedException ||
                 cur is UnrecoverableKeyException ||
                 cur is InvalidKeyException ||

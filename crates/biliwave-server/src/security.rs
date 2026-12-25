@@ -272,7 +272,8 @@ pub(crate) fn request_authorized(
                 if verify_media_token(&state.session_token, path, trimmed) {
                     return true;
                 }
-                if state.session_token.matches_header(Some(trimmed)) {
+                // BW-025：Tauri 生产模式关闭主 SessionToken 的查询参数回退，仅接受 m1. 短效令牌。
+                if state.allow_query_session_token && state.session_token.matches_header(Some(trimmed)) {
                     return true;
                 }
             }

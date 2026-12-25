@@ -184,7 +184,7 @@ mod platform {
 
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use base64::Engine;
-    use biliwave_core::{write_file_atomic, CoreError, CredentialStore};
+    use biliwave_core::{CoreError, CredentialStore};
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
     use serde::{Deserialize, Serialize};
@@ -200,6 +200,31 @@ mod platform {
     const NONCE_LEN: usize = 12;
     const POLY1305_TAG_LEN: usize = 16;
     const MASTER_KEY_LEN: usize = 32;
+
+    /// 主密钥来源标记（`BW-026`）：信封显式区分 Keychain 主密钥与 `0600` 文件主密钥，
+    /// 防止签名升级后 Keychain 临时不可用被误判为损坏而清空有效凭据。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MasterKeySource {
+        Keychain,
+        File,
+    }
+
+    impl MasterKeySource {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Keychain => "keychain",
+                Self::File => "file",
+            }
+        }
+
+        pub fn parse(raw: &str) -> Option<Self> {
+            match raw {
+                "keychain" => Some(Self::Keychain),
+                "file" => Some(Self::File),
+                _ => None,
+            }
+        }
+    }
 
     /// 32-byte symmetric master key zeroized via volatile writes on drop.
     pub(crate) struct MasterKey([u8; MASTER_KEY_LEN]);
@@ -313,11 +338,30 @@ mod platform {
         master_key: &[u8; MASTER_KEY_LEN],
         secret: &str,
     ) -> Result<String, PlatformCredentialError> {
+        protect_string_with_key_for_source(master_key, secret, MasterKeySource::File)
+    }
+
+    /// Encrypts a UTF-8 secret string and tags the envelope with its master key source (`BW-026`).
+    pub fn protect_string_with_key_for_source(
+        master_key: &[u8; MASTER_KEY_LEN],
+        secret: &str,
+        source: MasterKeySource,
+    ) -> Result<String, PlatformCredentialError> {
         let blob = seal_with_key(master_key, secret.as_bytes(), DEFAULT_ENTROPY)?;
-        let mut out = String::with_capacity(AEAD_PREFIX.len() + blob.len() * 4 / 3 + 4);
+        let mut out =
+            String::with_capacity(AEAD_PREFIX.len() + source.as_str().len() + 1 + blob.len() * 4 / 3 + 4);
         out.push_str(AEAD_PREFIX);
+        out.push_str(source.as_str());
+        out.push(':');
         BASE64_STANDARD.encode_string(&blob, &mut out);
         Ok(out)
+    }
+
+    /// 返回信封记录的主密钥来源；旧式未标记信封返回 `None`（按兼容路径处理）。
+    pub fn envelope_master_key_source(encoded: &str) -> Option<MasterKeySource> {
+        let rest = encoded.strip_prefix(AEAD_PREFIX)?;
+        let (tag, _) = rest.split_once(':')?;
+        MasterKeySource::parse(tag)
     }
 
     /// Decrypts an `aead:v1:<base64>` string back into the original UTF-8 secret.
@@ -325,9 +369,13 @@ mod platform {
         master_key: &[u8; MASTER_KEY_LEN],
         encoded: &str,
     ) -> Result<String, PlatformCredentialError> {
-        let payload = encoded
+        let rest = encoded
             .strip_prefix(AEAD_PREFIX)
             .ok_or(PlatformCredentialError::InvalidPrefix)?;
+        let payload = match rest.split_once(':') {
+            Some((tag, remainder)) if MasterKeySource::parse(tag).is_some() => remainder,
+            _ => rest,
+        };
         let blob = BASE64_STANDARD
             .decode(payload)
             .map_err(|err| PlatformCredentialError::InvalidBase64(err.to_string()))?;
@@ -342,7 +390,7 @@ mod platform {
 
         use security_framework::passwords::{get_generic_password, set_generic_password};
 
-        use super::{fill_os_random, MasterKey, MASTER_KEY_LEN};
+        use super::{fill_os_random, MasterKey, PlatformCredentialError, MASTER_KEY_LEN};
         use crate::credentials::{
             codesign_output_is_developer_signed, DISABLE_KEYCHAIN_ENV_VAR, KEY_DIR_ENV_VAR,
         };
@@ -373,7 +421,7 @@ mod platform {
             codesign_output_is_developer_signed(&combined)
         }
 
-        fn keychain_allowed(key_dir_override: Option<&Path>) -> bool {
+        pub(super) fn keychain_allowed(key_dir_override: Option<&Path>) -> bool {
             if cfg!(test) || key_dir_override.is_some() {
                 return false;
             }
@@ -389,37 +437,45 @@ mod platform {
             is_properly_signed_bundle()
         }
 
-        /// Attempts to load or initialize the 32-byte master key in macOS Keychain.
-        /// Returns `None` when Keychain should be skipped or is unavailable so the caller
-        /// gracefully falls back to a `0600` master key file (D-01).
-        pub(super) fn try_load_or_create_key(key_dir_override: Option<&Path>) -> Option<MasterKey> {
-            if !keychain_allowed(key_dir_override) {
-                return None;
-            }
+        /// 读取 macOS Keychain 中现有的 32 字节主密钥。
+        ///
+        /// `Ok(None)` 表示条目不存在（可继续创建/迁移）；`Err` 表示 Keychain 临时不可用
+        /// 或用户拒绝授权，调用方必须返回可恢复错误而绝不能清空 `credentials.aead.json`（`BW-026`）。
+        pub(super) fn load_key() -> Result<Option<MasterKey>, PlatformCredentialError> {
             match get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
                 Ok(bytes) if bytes.len() == MASTER_KEY_LEN => {
                     let mut key = [0u8; MASTER_KEY_LEN];
                     key.copy_from_slice(&bytes);
-                    Some(MasterKey::new(key))
+                    Ok(Some(MasterKey::new(key)))
                 }
-                Ok(_) => None,
-                Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => {
-                    let mut fresh = [0u8; MASTER_KEY_LEN];
-                    if fill_os_random(&mut fresh).is_err() {
-                        return None;
-                    }
-                    let master = MasterKey::new(fresh);
-                    match set_generic_password(
-                        KEYCHAIN_SERVICE,
-                        KEYCHAIN_ACCOUNT,
-                        master.as_bytes(),
-                    ) {
-                        Ok(()) => Some(master),
-                        Err(_) => None,
-                    }
-                }
-                Err(_) => None,
+                Ok(_) => Ok(None),
+                Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+                Err(err) => Err(PlatformCredentialError::Keychain(format!(
+                    "读取 macOS Keychain 主密钥失败（OSStatus {}）：{err}",
+                    err.code()
+                ))),
             }
+        }
+
+        /// 将 32 字节主密钥写入 macOS Keychain（签名升级迁移或首次创建，`BW-026`）。
+        pub(super) fn store_key(master: &MasterKey) -> Result<(), PlatformCredentialError> {
+            set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, master.as_bytes()).map_err(
+                |err| {
+                    PlatformCredentialError::Keychain(format!(
+                        "写入 macOS Keychain 主密钥失败（OSStatus {}）：{err}",
+                        err.code()
+                    ))
+                },
+            )
+        }
+
+        /// 生成新的 32 字节随机主密钥并写入 Keychain。
+        pub(super) fn create_and_store_key() -> Result<MasterKey, PlatformCredentialError> {
+            let mut fresh = [0u8; MASTER_KEY_LEN];
+            fill_os_random(&mut fresh)?;
+            let master = MasterKey::new(fresh);
+            store_key(&master)?;
+            Ok(master)
         }
     }
 
@@ -482,13 +538,75 @@ mod platform {
                         return Ok(MasterKey::new(key));
                     }
                 }
-                write_file_atomic(key_path, fresh_key.as_bytes())
+                write_private_bytes_atomic(key_path, fresh_key.as_bytes())
                     .map_err(|e| PlatformCredentialError::KeyStorage(e.to_string()))?;
-                let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
                 Ok(fresh_key)
             }
             Err(err) => Err(PlatformCredentialError::KeyStorage(err.to_string())),
         }
+    }
+
+    /// 读取旧 `.credential.key` 主密钥并交给 `store` 迁入 Keychain；成功后删除旧文件（`BW-026`）。
+    ///
+    /// 迁移失败（Keychain 临时不可用/用户拒绝）时旧文件保持原样且返回可恢复错误。
+    #[allow(dead_code)]
+    pub(crate) fn migrate_file_key_to_keychain(
+        key_path: &Path,
+        store: impl FnOnce(&MasterKey) -> Result<(), PlatformCredentialError>,
+    ) -> Result<Option<MasterKey>, PlatformCredentialError> {
+        let Ok(existing) = fs::read(key_path) else {
+            return Ok(None);
+        };
+        if existing.len() != MASTER_KEY_LEN {
+            return Ok(None);
+        }
+        let mut bytes = [0u8; MASTER_KEY_LEN];
+        bytes.copy_from_slice(&existing);
+        let key = MasterKey::new(bytes);
+        store(&key)?;
+        let _ = fs::remove_file(key_path);
+        Ok(Some(key))
+    }
+
+    /// Unix 以 `OpenOptionsExt::mode(0o600)` 原子创建临时文件再重命名，消除 `0644 -> 0600` TOCTOU 窗口（`BW-026`）。
+    fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| CoreError::io(parent, err))?;
+            }
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("credentials");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = path.with_file_name(format!(
+            ".{file_name}.{}.{nonce}.tmp",
+            std::process::id()
+        ));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::io(&tmp_path, err));
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::io(path, err));
+        }
+        Ok(())
     }
 
     #[derive(Default, Serialize, Deserialize)]
@@ -502,7 +620,7 @@ mod platform {
     pub struct DesktopCredentialStore {
         path: PathBuf,
         key_dir_override: Option<PathBuf>,
-        cached_key: Mutex<Option<MasterKey>>,
+        cached_key: Mutex<Option<(MasterKey, MasterKeySource)>>,
         entries: Mutex<BTreeMap<String, String>>,
         corrupt_backed_up: AtomicBool,
     }
@@ -569,25 +687,86 @@ mod platform {
             })
         }
 
-        fn resolve_master_key(&self) -> Result<MasterKey, PlatformCredentialError> {
-            let mut guard = self.cached_key.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(key) = guard.as_ref() {
-                return Ok(key.clone());
-            }
-
+        fn resolve_default_master_key(
+            &self,
+        ) -> Result<(MasterKey, MasterKeySource), PlatformCredentialError> {
             #[cfg(target_os = "macos")]
-            if let Some(keychain_key) =
-                macos_keychain::try_load_or_create_key(self.key_dir_override.as_deref())
             {
-                *guard = Some(keychain_key.clone());
-                return Ok(keychain_key);
+                if macos_keychain::keychain_allowed(self.key_dir_override.as_deref()) {
+                    match macos_keychain::load_key()? {
+                        Some(key) => return Ok((key, MasterKeySource::Keychain)),
+                        None => {
+                            // BW-026：签名升级后检测旧 `.credential.key`，先迁入 Keychain 再删旧文件。
+                            let key_path = resolve_fallback_key_path(
+                                &self.path,
+                                self.key_dir_override.as_deref(),
+                            );
+                            if let Some(migrated) = migrate_file_key_to_keychain(
+                                &key_path,
+                                macos_keychain::store_key,
+                            )? {
+                                return Ok((migrated, MasterKeySource::Keychain));
+                            }
+                            let fresh = macos_keychain::create_and_store_key()?;
+                            return Ok((fresh, MasterKeySource::Keychain));
+                        }
+                    }
+                }
+            }
+            let key_path = resolve_fallback_key_path(&self.path, self.key_dir_override.as_deref());
+            let file_key = load_or_create_file_master_key(&key_path)?;
+            Ok((file_key, MasterKeySource::File))
+        }
+
+        /// Resolve the master key for an envelope source tag.
+        ///
+        /// A tagged envelope never silently falls back to another source: `Keychain` tags
+        /// surface recoverable Keychain errors instead of wiping valid credential files.
+        fn resolve_master_key(
+            &self,
+            expected: Option<MasterKeySource>,
+        ) -> Result<(MasterKey, MasterKeySource), PlatformCredentialError> {
+            let mut guard = self.cached_key.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((key, source)) = guard.as_ref() {
+                return Ok((key.clone(), *source));
             }
 
-            let key_path =
-                resolve_fallback_key_path(&self.path, self.key_dir_override.as_deref());
-            let file_key = load_or_create_file_master_key(&key_path)?;
-            *guard = Some(file_key.clone());
-            Ok(file_key)
+            let resolved = match expected {
+                Some(MasterKeySource::File) => {
+                    let key_path =
+                        resolve_fallback_key_path(&self.path, self.key_dir_override.as_deref());
+                    let key = load_or_create_file_master_key(&key_path)?;
+                    (key, MasterKeySource::File)
+                }
+                Some(MasterKeySource::Keychain) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if !macos_keychain::keychain_allowed(self.key_dir_override.as_deref()) {
+                            return Err(PlatformCredentialError::Keychain(
+                                "当前环境不可访问 macOS Keychain，请确认授权后重试".to_string(),
+                            ));
+                        }
+                        match macos_keychain::load_key()? {
+                            Some(key) => (key, MasterKeySource::Keychain),
+                            None => {
+                                return Err(PlatformCredentialError::Keychain(
+                                    "Keychain 中缺少凭据主密钥，请确认钥匙串访问权限后重试"
+                                        .to_string(),
+                                ))
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        return Err(PlatformCredentialError::Keychain(
+                            "当前平台不支持 Keychain 主密钥".to_string(),
+                        ));
+                    }
+                }
+                None => self.resolve_default_master_key()?,
+            };
+            *guard = Some(resolved.clone());
+            Ok(resolved)
         }
 
         fn persist_atomic(&self, entries: &BTreeMap<String, String>) -> Result<(), CoreError> {
@@ -597,8 +776,7 @@ mod platform {
             };
             let payload = serde_json::to_vec_pretty(&doc)
                 .map_err(|err| CoreError::credential(format!("序列化凭据文件失败：{err}")))?;
-            write_file_atomic(&self.path, &payload)?;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+            write_private_bytes_atomic(&self.path, &payload)?;
             Ok(())
         }
     }
@@ -623,8 +801,8 @@ mod platform {
 
             match encoded {
                 Some(envelope) => {
-                    let master_key = self
-                        .resolve_master_key()
+                    let (master_key, _source) = self
+                        .resolve_master_key(envelope_master_key_source(&envelope))
                         .map_err(|err| CoreError::credential(format!("读取凭据主密钥失败：{err}")))?;
                     match unprotect_string_with_key(master_key.as_bytes(), &envelope) {
                         Ok(plaintext) => Ok(Some(plaintext)),
@@ -651,10 +829,10 @@ mod platform {
 
         fn save(&self, key: &str, secret: &str) -> Result<(), CoreError> {
             validate_key(key)?;
-            let master_key = self
-                .resolve_master_key()
+            let (master_key, source) = self
+                .resolve_master_key(None)
                 .map_err(|err| CoreError::credential(format!("初始化凭据主密钥失败：{err}")))?;
-            let encoded = protect_string_with_key(master_key.as_bytes(), secret)
+            let encoded = protect_string_with_key_for_source(master_key.as_bytes(), secret, source)
                 .map_err(|err| CoreError::credential(format!("凭据 AEAD 加密失败：{err}")))?;
 
             let mut guard = self
@@ -690,8 +868,9 @@ pub use platform::DesktopCredentialStore;
 
 #[cfg(not(windows))]
 pub use platform::{
-    is_aead_envelope, open_with_key, protect_string_with_key, seal_with_key,
-    unprotect_string_with_key,
+    envelope_master_key_source, is_aead_envelope, open_with_key, protect_string_with_key,
+    protect_string_with_key_for_source, seal_with_key, unprotect_string_with_key,
+    MasterKeySource,
 };
 
 #[cfg(test)]
@@ -882,5 +1061,103 @@ mod tests {
         });
         assert!(backup_found, "CD-01: 不可解密 AEAD 凭据必须备份为 .corrupt.<ts>");
         assert_eq!(store.load("SESSDATA").unwrap(), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_envelope_source_tag_round_trip_and_legacy_untagged_compat() {
+        let key = [0x55u8; 32];
+        let tagged = protect_string_with_key_for_source(
+            &key,
+            "placeholder-source-tag",
+            MasterKeySource::Keychain,
+        )
+        .unwrap();
+        assert_eq!(
+            envelope_master_key_source(&tagged),
+            Some(MasterKeySource::Keychain)
+        );
+        assert_eq!(
+            unprotect_string_with_key(&key, &tagged).unwrap(),
+            "placeholder-source-tag"
+        );
+
+        let file_tagged =
+            protect_string_with_key_for_source(&key, "placeholder-file", MasterKeySource::File)
+                .unwrap();
+        assert_eq!(
+            envelope_master_key_source(&file_tagged),
+            Some(MasterKeySource::File)
+        );
+
+        // 旧式未标记信封仍可按兼容路径解密。
+        let legacy = tagged.replacen("keychain:", "", 1);
+        assert!(envelope_master_key_source(&legacy).is_none());
+        assert_eq!(
+            unprotect_string_with_key(&key, &legacy).unwrap(),
+            "placeholder-source-tag"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_file_key_migration_to_keychain_deletes_old_file_only_on_success() {
+        let tmp = TestTempDir::new("unix-key-migrate");
+        let key_path = tmp.0.join(MASTER_KEY_FILE_NAME);
+        let key_bytes = [0x77u8; 32];
+        fs::write(&key_path, key_bytes).unwrap();
+
+        let migrated = super::platform::migrate_file_key_to_keychain(&key_path, |key| {
+            assert_eq!(key.as_bytes(), &key_bytes);
+            Ok(())
+        })
+        .unwrap();
+        assert!(migrated.is_some());
+        assert!(!key_path.exists(), "迁移成功后应删除旧 .credential.key");
+
+        // Keychain 临时失败时不得删除旧主密钥文件（保留可恢复）。
+        fs::write(&key_path, key_bytes).unwrap();
+        let err = super::platform::migrate_file_key_to_keychain(&key_path, |_| {
+            Err(PlatformCredentialError::Keychain(
+                "transient keychain error".to_string(),
+            ))
+        })
+        .unwrap_err();
+        assert!(matches!(err, PlatformCredentialError::Keychain(_)));
+        assert!(key_path.exists(), "迁移失败绝不能删除旧 .credential.key");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_keychain_source_error_is_recoverable_and_never_wipes_valid_credentials() {
+        use biliwave_core::CoreError;
+
+        let tmp = TestTempDir::new("unix-keychain-transient");
+        let cred_path = tmp.0.join(AEAD_CREDENTIALS_FILE_NAME);
+        let envelope = protect_string_with_key_for_source(
+            &[0x11u8; 32],
+            "placeholder-keychain-transient",
+            MasterKeySource::Keychain,
+        )
+        .unwrap();
+        let payload = serde_json::json!({
+            "version": 1,
+            "entries": { "SESSDATA": envelope },
+        });
+        fs::write(&cred_path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+
+        let store = DesktopCredentialStore::open(&cred_path).expect("open store");
+        let err = store.load("SESSDATA").expect_err("Keychain 不可用必须返回可恢复错误");
+        assert!(matches!(err, CoreError::Credential(_)));
+        // 绝不能清空有效 credentials.aead.json，也不能生成 .corrupt 备份。
+        let after = fs::read_to_string(&cred_path).unwrap();
+        assert!(after.contains("aead:v1:keychain:"));
+        let backup_found = fs::read_dir(&tmp.0).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("credentials.aead.json.corrupt.")
+        });
+        assert!(!backup_found);
     }
 }

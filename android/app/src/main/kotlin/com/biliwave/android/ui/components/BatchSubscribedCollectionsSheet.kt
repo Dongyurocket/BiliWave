@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,7 +22,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -154,6 +157,7 @@ fun BatchSubscribedCollectionsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = BiliWaveSpacing.SheetHorizontal)
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -207,9 +211,13 @@ fun BatchSubscribedCollectionsSheet(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SheetTextAction("全选合集", enabled = controlsEnabled, onClick = onSelectAllVisible)
-                SheetTextAction("清空", enabled = controlsEnabled, onClick = onClearSelection)
-                SheetTextAction("刷新", enabled = controlsEnabled, onClick = onRefresh)
+                SheetTextAction("全选合集", enabled = controlsEnabled && !state.isLoadingFolders, onClick = onSelectAllVisible)
+                SheetTextAction("清空", enabled = controlsEnabled && !state.isLoadingFolders, onClick = onClearSelection)
+                SheetTextAction(
+                    text = if (state.isLoadingFolders) "刷新中…" else "刷新",
+                    enabled = controlsEnabled && !state.isLoadingFolders,
+                    onClick = onRefresh,
+                )
                 Spacer(modifier = Modifier.weight(1f))
                 Text(
                     text = batchSelectionSummary(folders, state.selectedKeys),
@@ -219,10 +227,31 @@ fun BatchSubscribedCollectionsSheet(
                 )
             }
 
-            // 3. Checkable list (height-capped so bottom actions stay visible)
-            if (visibleFolders.isEmpty()) {
+            // 3. Checkable list: weight(1f, fill=false) lets the IME-shrunk viewport compress the
+            // list (min 96dp / max 300dp) instead of pushing the option rows and CTA footer off-screen.
+            if (state.isLoadingFolders && visibleFolders.isEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = palette.brandPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "正在加载合集与收藏夹目录…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                    )
+                }
+            } else if (visibleFolders.isEmpty()) {
                 Text(
-                    text = if (folders.isEmpty()) "正在加载合集目录，或暂无可导入的合集" else "暂无匹配的合集或收藏夹",
+                    text = if (folders.isEmpty()) "暂无可导入的合集或收藏夹" else "暂无匹配的合集或收藏夹",
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.textMuted,
                     modifier = Modifier
@@ -233,7 +262,8 @@ fun BatchSubscribedCollectionsSheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 300.dp),
+                        .weight(1f, fill = false)
+                        .heightIn(min = 96.dp, max = 300.dp),
                 ) {
                     items(
                         items = visibleFolders,
@@ -249,6 +279,11 @@ fun BatchSubscribedCollectionsSheet(
                     }
                 }
             }
+
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = palette.borderSubtle,
+            )
 
             // 4. Options, progress and primary actions
             SheetCheckRow(
@@ -278,6 +313,7 @@ fun BatchSubscribedCollectionsSheet(
                                 .clip(RoundedCornerShape(BiliWaveRadius.Full)),
                             color = palette.brandPrimary,
                             trackColor = palette.surfaceRecessed,
+                            drawStopIndicator = {},
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(

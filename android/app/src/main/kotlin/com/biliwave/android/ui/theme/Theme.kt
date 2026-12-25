@@ -88,6 +88,11 @@ data class BiliWaveExtendedColors(
     val scrimLight: Color = ScrimLight,
     val scrimMedium: Color = ScrimMedium,
     val scrimStrong: Color = ScrimStrong,
+    val floatingBorderSubtle: Color = Color(0x1FFFFFFF),
+    val floatingBorderStrong: Color = Color(0x26FFFFFF),
+    val floatingInfoTint: Color = AccentInfoDark,
+    val floatingSuccessTint: Color = AccentSuccessDark,
+    val floatingErrorTint: Color = AccentErrorDark,
 ) {
     // Semantic convenience aliases matching the tactile palette.
     val accentPink: Color get() = brandPrimary
@@ -143,6 +148,11 @@ internal val DarkExtendedColors = BiliWaveExtendedColors(
     scrimLight = ScrimLight,
     scrimMedium = ScrimMedium,
     scrimStrong = ScrimStrong,
+    floatingBorderSubtle = Color(0x1FFFFFFF),
+    floatingBorderStrong = Color(0x26FFFFFF),
+    floatingInfoTint = AccentInfoDark,
+    floatingSuccessTint = AccentSuccessDark,
+    floatingErrorTint = AccentErrorDark,
 )
 
 internal val LightExtendedColors = BiliWaveExtendedColors(
@@ -186,6 +196,11 @@ internal val LightExtendedColors = BiliWaveExtendedColors(
     scrimLight = ScrimLight,
     scrimMedium = ScrimMedium,
     scrimStrong = ScrimStrong,
+    floatingBorderSubtle = Color(0x1FFFFFFF),
+    floatingBorderStrong = Color(0x26FFFFFF),
+    floatingInfoTint = AccentInfoDark,
+    floatingSuccessTint = AccentSuccessDark,
+    floatingErrorTint = AccentErrorDark,
 )
 
 internal val BiliWaveDarkColorScheme = darkColorScheme(
@@ -405,6 +420,11 @@ internal fun resolveExtendedColors(
         playerGradient = listOf(playerAccentTop, surfaceLow, canvas),
         navBarContainer = surfaceLow.copy(alpha = 0.98f),
         sliderInactiveTrack = colorScheme.onSurface.copy(alpha = if (darkTheme) 0.20f else 0.16f),
+        floatingBorderSubtle = Color(0x1FFFFFFF),
+        floatingBorderStrong = Color(0x26FFFFFF),
+        floatingInfoTint = AccentInfoDark,
+        floatingSuccessTint = AccentSuccessDark,
+        floatingErrorTint = AccentErrorDark,
     )
 }
 

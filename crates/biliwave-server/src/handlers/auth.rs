@@ -34,12 +34,22 @@ pub(crate) async fn auth_status(
         effective.user = None;
     }
     let value = state.bili.auth_status(refresh, &mut effective).await;
-    let new_user = if has_cookie { effective.user } else { None };
+    let cookie_cleared = has_cookie && effective.sessdata.trim().is_empty();
+    if cookie_cleared {
+        let _ = state.clear_login_credentials();
+    }
+    let new_user = if has_cookie && !cookie_cleared {
+        effective.user
+    } else {
+        None
+    };
     let save_result = {
         let mut store = lock_unpoison(&state.store);
         if store.document().settings.user != new_user {
-            store.document_mut().settings.user = new_user;
-            store.save()
+            store.mutate_and_save(|doc| {
+                doc.settings.user = new_user;
+                Ok(())
+            })
         } else {
             Ok(())
         }
@@ -100,8 +110,10 @@ pub(crate) async fn qr_poll(
             let mut store = lock_unpoison(&state.store);
             let next_dede = dede.clone().unwrap_or_default();
             if store.document().settings.dede_user_id != next_dede {
-                store.document_mut().settings.dede_user_id = next_dede;
-                store.save()
+                store.mutate_and_save(|doc| {
+                    doc.settings.dede_user_id = next_dede;
+                    Ok(())
+                })
             } else {
                 Ok(())
             }
@@ -129,11 +141,14 @@ pub(crate) async fn qr_poll(
             }
             let result = {
                 let mut store = lock_unpoison(&state.store);
-                store.document_mut().settings.user = Some(value.clone());
-                if let Some(uid) = fallback_dede {
-                    store.document_mut().settings.dede_user_id = uid;
-                }
-                store.save()
+                let user_clone = value.clone();
+                store.mutate_and_save(|doc| {
+                    doc.settings.user = Some(user_clone);
+                    if let Some(uid) = fallback_dede {
+                        doc.settings.dede_user_id = uid;
+                    }
+                    Ok(())
+                })
             };
             if let Err(err) = result {
                 return error_response(
@@ -202,12 +217,15 @@ pub(crate) async fn auth_cookie(
 
     let result = {
         let mut store = lock_unpoison(&state.store);
-        let settings = &mut store.document_mut().settings;
-        settings.sessdata.clear();
-        settings.bili_jct.clear();
-        settings.dede_user_id = final_dede.clone().unwrap_or_default();
-        settings.user = Some(login.profile.to_value());
-        store.save()
+        let next_dede = final_dede.clone().unwrap_or_default();
+        let user_val = login.profile.to_value();
+        store.mutate_and_save(|doc| {
+            doc.settings.sessdata.clear();
+            doc.settings.bili_jct.clear();
+            doc.settings.dede_user_id = next_dede;
+            doc.settings.user = Some(user_val);
+            Ok(())
+        })
     };
     if let Err(err) = result {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err));
@@ -222,8 +240,10 @@ pub(crate) async fn auth_logout(State(state): State<Arc<AppState>>) -> Response 
     }
     let result = {
         let mut store = lock_unpoison(&state.store);
-        clear_login_settings(&mut store.document_mut().settings);
-        store.save()
+        store.mutate_and_save(|doc| {
+            clear_login_settings(&mut doc.settings);
+            Ok(())
+        })
     };
     if let Err(err) = result {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, core_error_message(&err));

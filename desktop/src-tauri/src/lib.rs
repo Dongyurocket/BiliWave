@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use biliwave_core::update::{
-    download_and_verify_update, sha256_file_hex, validate_release_download_url, UpdateCheckResult,
-    UpdateClient, UpdateTarget,
+    download_and_verify_update_strict, sha256_file_hex, validate_release_download_url,
+    UpdateCheckResult, UpdateClient, UpdateTarget,
 };
 use biliwave_core::{detect_runtime_mode, AppPaths, PlatformDirs, RuntimeMode};
 use biliwave_server::{ServerConfig, SessionToken};
@@ -53,6 +53,8 @@ const PORTABLE_WINDOW_STATE_FILE: &str = "window-state.json";
 pub struct DesktopRuntimeState {
     mode: Mutex<RuntimeMode>,
     update_dir: Mutex<Option<PathBuf>>,
+    data_dir: Mutex<Option<PathBuf>>,
+    cache_dir: Mutex<Option<PathBuf>>,
 }
 
 impl DesktopRuntimeState {
@@ -60,6 +62,8 @@ impl DesktopRuntimeState {
         Self {
             mode: Mutex::new(mode),
             update_dir: Mutex::new(None),
+            data_dir: Mutex::new(None),
+            cache_dir: Mutex::new(None),
         }
     }
 
@@ -87,6 +91,23 @@ impl DesktopRuntimeState {
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    pub fn set_data_dirs(&self, data_dir: PathBuf, cache_dir: PathBuf) {
+        if let Ok(mut guard) = self.data_dir.lock() {
+            *guard = Some(data_dir);
+        }
+        if let Ok(mut guard) = self.cache_dir.lock() {
+            *guard = Some(cache_dir);
+        }
+    }
+
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.data_dir.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn cache_dir(&self) -> Option<PathBuf> {
+        self.cache_dir.lock().ok().and_then(|guard| guard.clone())
     }
 }
 
@@ -135,6 +156,35 @@ impl UpdateSessionState {
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+}
+
+/// Cross-command cancellation state for an in-flight update download (`BW-059`).
+#[derive(Default)]
+pub struct UpdateDownloadCancelState {
+    cancelled: AtomicBool,
+}
+
+impl UpdateDownloadCancelState {
+    /// Resets the flag before a fresh download attempt.
+    pub fn reset(&self) {
+        self.cancelled.store(false, Ordering::Release);
+    }
+
+    /// Marks the current download as cancelled (called by `cancel_app_update_download`).
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Resolves as soon as the cancellation flag flips.
+    pub async fn wait_cancelled(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -378,11 +428,13 @@ async fn download_app_update(
     app: AppHandle<Wry>,
     runtime_state: State<'_, DesktopRuntimeState>,
     update_session: State<'_, UpdateSessionState>,
+    cancel_state: State<'_, UpdateDownloadCancelState>,
     // Retained for IPC signature compatibility with web/app.js; NEVER trusted as authoritative (CD-02).
     #[allow(unused_variables)] download_url: Option<String>,
     #[allow(unused_variables)] asset_name: Option<String>,
     #[allow(unused_variables)] expected_sha256: Option<String>,
 ) -> Result<String, String> {
+    cancel_state.reset();
     let authoritative = update_session
         .last_check()
         .ok_or_else(|| "请先检查更新后再下载安装包".to_string())?;
@@ -419,11 +471,7 @@ async fn download_app_update(
     let mut final_downloaded: u64 = 0;
     let mut final_total: Option<u64> = None;
 
-    let actual_sha256 = download_and_verify_update(
-        auth_url,
-        &dest_path,
-        Some(auth_sha256),
-        |downloaded_bytes, total_bytes| {
+    let mut on_progress = |downloaded_bytes: u64, total_bytes: Option<u64>| {
             final_downloaded = downloaded_bytes;
             final_total = total_bytes;
             let reached_end = total_bytes.is_some_and(|total| downloaded_bytes >= total);
@@ -442,10 +490,19 @@ async fn download_app_update(
                     },
                 );
             }
-        },
-    )
-    .await
-    .map_err(|err| err.to_string())?;
+        };
+    let actual_sha256 = tokio::select! {
+        result = download_and_verify_update_strict(
+            auth_url,
+            &dest_path,
+            auth_sha256,
+            &mut on_progress,
+        ) => result.map_err(|err| err.to_string())?,
+        _ = cancel_state.wait_cancelled() => {
+            cleanup_update_part_files(&target_dir);
+            return Err("已取消更新下载".to_string());
+        }
+    };
 
     let _ = app.emit(
         EVENT_UPDATE_DOWNLOAD_PROGRESS,
@@ -467,7 +524,47 @@ async fn download_app_update(
 }
 
 #[tauri::command]
-fn launch_windows_update(
+fn cancel_app_update_download(cancel_state: State<'_, UpdateDownloadCancelState>) -> bool {
+    cancel_state.cancel();
+    true
+}
+
+/// Removes any in-progress `.part` download temp files from a cancelled update download.
+fn cleanup_update_part_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().ends_with(".part") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Applies the outcome of the Windows installer `Command::spawn()` call (`BW-006`).
+///
+/// `mark_quitting` and `on_spawned` (server shutdown + `app.exit(0)`) are invoked **only**
+/// when `spawn_result` is `Ok`; a failed spawn (e.g. UAC cancel) leaves `quitting == false`
+/// and the embedded server responsive.
+pub fn finish_windows_update_launch(
+    spawn_result: Result<(), String>,
+    tray_state: Option<&TrayBehaviorState>,
+    on_spawned: impl FnOnce(),
+) -> Result<(), String> {
+    match spawn_result {
+        Ok(()) => {
+            if let Some(state) = tray_state {
+                state.mark_quitting();
+            }
+            on_spawned();
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[tauri::command]
+async fn launch_windows_update(
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] app: AppHandle<Wry>,
     runtime_state: State<'_, DesktopRuntimeState>,
     update_session: State<'_, UpdateSessionState>,
@@ -507,18 +604,28 @@ fn launch_windows_update(
                 .map_err(|err| format!("打开资源管理器失败：{err}"))?;
             Ok(())
         } else {
-            // CD-17(b)：先优雅刷盘并关闭内嵌服务释放文件句柄，再拉起 NSIS 安装程序并退出。
-            if let Some(tray_state) = app.try_state::<TrayBehaviorState>() {
-                tray_state.mark_quitting();
-            }
+            // BW-006：先只刷盘不关服；只有 Command::spawn() 返回 Ok 后才允许进入退出流程。
+            // UAC 取消 / 安全软件拦截导致 spawn 失败时，内嵌服务与窗口必须保持可用。
             if let Some(server) = app.try_state::<EmbeddedServerState>() {
-                server.shutdown_sync();
+                server
+                    .flush_library()
+                    .map_err(|err| format!("更新前刷新曲库失败：{err}"))?;
             }
-            Command::new(&verified_path)
+            let spawn_result = Command::new(&verified_path)
                 .spawn()
-                .map_err(|err| format!("启动安装程序失败：{err}"))?;
-            app.exit(0);
-            Ok(())
+                .map(|_| ())
+                .map_err(|err| format!("启动安装程序失败：{err}"));
+            let tray_state = app.try_state::<TrayBehaviorState>();
+            finish_windows_update_launch(
+                spawn_result,
+                tray_state.as_deref(),
+                || {
+                    if let Some(server) = app.try_state::<EmbeddedServerState>() {
+                        server.shutdown_sync();
+                    }
+                    app.exit(0);
+                },
+            )
         }
     }
 
@@ -549,6 +656,208 @@ fn launch_windows_update(
 #[tauri::command]
 fn get_bridge_config(state: State<'_, ServerBridgeState>) -> ServerBridgeConfig {
     state.snapshot()
+}
+
+/// Returns the set of URL path shapes a scoped `m1.` media token may be issued for (`BW-025`).
+fn is_scoped_media_token_path(path: &str) -> bool {
+    path == "/"
+        || path == "/api/img_proxy"
+        || path.starts_with("/api/stream/")
+        || path.starts_with("/api/video_stream/")
+        || path.starts_with("/api/cover/")
+}
+
+/// Issues a short-lived path-scoped `m1.<exp>.<hmac>` media token for the active server token.
+pub fn issue_media_token_for_bridge(
+    config: &ServerBridgeConfig,
+    raw_path: &str,
+) -> Result<String, String> {
+    let path = raw_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if path.is_empty() || !is_scoped_media_token_path(path) {
+        return Err("不支持的媒体令牌路径".to_string());
+    }
+    let token = SessionToken::parse_hex(&config.session_token).map_err(|err| err.to_string())?;
+    Ok(biliwave_server::security::issue_media_token(
+        &token,
+        path,
+        biliwave_server::security::DEFAULT_MEDIA_TOKEN_TTL_SECS,
+    ))
+}
+
+#[tauri::command]
+fn issue_media_token(path: String, state: State<'_, ServerBridgeState>) -> Result<String, String> {
+    issue_media_token_for_bridge(&state.snapshot(), &path)
+}
+
+#[tauri::command]
+fn set_window_theme(theme: String, app: AppHandle<Wry>) -> Result<(), String> {
+    let target = parse_window_theme(&theme)?;
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    window.set_theme(target).map_err(|err| err.to_string())
+}
+
+fn parse_window_theme(raw: &str) -> Result<Option<Theme>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => Ok(Some(Theme::Light)),
+        "dark" => Ok(Some(Theme::Dark)),
+        "system" => Ok(None),
+        other => Err(format!("不支持的主题：{other}")),
+    }
+}
+
+#[tauri::command]
+fn open_data_dir(state: State<'_, DesktopRuntimeState>) -> Result<(), String> {
+    let dir = state
+        .data_dir()
+        .ok_or_else(|| "数据目录尚未初始化".to_string())?;
+    open_directory_in_shell(&dir)
+}
+
+#[tauri::command]
+fn open_cache_dir(state: State<'_, DesktopRuntimeState>) -> Result<(), String> {
+    let dir = state
+        .cache_dir()
+        .ok_or_else(|| "缓存目录尚未初始化".to_string())?;
+    open_directory_in_shell(&dir)
+}
+
+fn open_directory_in_shell(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        fs::create_dir_all(dir).map_err(|err| format!("创建目录失败：{err}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("打开目录失败：{err}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("打开目录失败：{err}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("打开目录失败：{err}"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    {
+        let _ = dir;
+        Err("当前平台不支持打开目录".to_string())
+    }
+}
+
+#[tauri::command]
+fn export_sanitized_library(app: AppHandle<Wry>) -> Result<serde_json::Value, String> {
+    let server = app
+        .try_state::<EmbeddedServerState>()
+        .ok_or_else(|| "内嵌服务尚未启动".to_string())?;
+    let json = server.export_sanitized_library()?;
+    let Some(path) = pick_save_json_path("biliwave-library-sanitized.json")? else {
+        return Ok(serde_json::json!({ "cancelled": true }));
+    };
+    fs::write(&path, json.as_bytes()).map_err(|err| format!("写入备份文件失败：{err}"))?;
+    Ok(serde_json::json!({
+        "message": format!("已导出脱敏曲库 JSON：{}", path.display()),
+        "path": path.to_string_lossy(),
+    }))
+}
+
+#[tauri::command]
+fn import_sanitized_library(app: AppHandle<Wry>, mode: String) -> Result<serde_json::Value, String> {
+    let Some(path) = pick_open_json_path()? else {
+        return Ok(serde_json::json!({ "cancelled": true }));
+    };
+    let raw = fs::read_to_string(&path).map_err(|err| format!("读取备份文件失败：{err}"))?;
+    let server = app
+        .try_state::<EmbeddedServerState>()
+        .ok_or_else(|| "内嵌服务尚未启动".to_string())?;
+    let report = server.import_sanitized_library(&raw, &mode)?;
+    Ok(serde_json::json!({
+        "message": format!("已恢复曲库备份：导入 {} 首曲目", report.imported_tracks),
+        "report": report,
+    }))
+}
+
+#[cfg(target_os = "windows")]
+fn pick_save_json_path(default_name: &str) -> Result<Option<PathBuf>, String> {
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = '导出脱敏曲库 JSON'; $d.Filter = 'JSON 文件 (*.json)|*.json'; $d.FileName = '{default_name}'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.FileName) }}"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .output()
+        .map_err(|err| format!("打开文件选择框失败：{err}"))?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!text.is_empty()).then(|| PathBuf::from(text)))
+}
+
+#[cfg(target_os = "windows")]
+fn pick_open_json_path() -> Result<Option<PathBuf>, String> {
+    let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '选择曲库备份 JSON'; $d.Filter = 'JSON 文件 (*.json)|*.json'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }";
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .map_err(|err| format!("打开文件选择框失败：{err}"))?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!text.is_empty()).then(|| PathBuf::from(text)))
+}
+
+#[cfg(target_os = "macos")]
+fn pick_save_json_path(default_name: &str) -> Result<Option<PathBuf>, String> {
+    let script = format!(
+        "set f to choose file name with prompt \"导出脱敏曲库 JSON\" default name \"{default_name}\"\nPOSIX path of f"
+    );
+    let output = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map_err(|err| format!("打开文件选择框失败：{err}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!text.is_empty()).then(|| PathBuf::from(text)))
+}
+
+#[cfg(target_os = "macos")]
+fn pick_open_json_path() -> Result<Option<PathBuf>, String> {
+    let script = "POSIX path of (choose file with prompt \"选择曲库备份 JSON\")";
+    let output = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map_err(|err| format!("打开文件选择框失败：{err}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!text.is_empty()).then(|| PathBuf::from(text)))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn pick_save_json_path(_default_name: &str) -> Result<Option<PathBuf>, String> {
+    Err("当前平台不支持文件选择".to_string())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn pick_open_json_path() -> Result<Option<PathBuf>, String> {
+    Err("当前平台不支持文件选择".to_string())
 }
 
 #[tauri::command]
@@ -652,6 +961,13 @@ fn setup_macos_app_menu(app: &AppHandle<Wry>) -> tauri::Result<()> {
         true,
         Some("CmdOrCtrl+Q"),
     )?;
+    let preferences_item = MenuItem::with_id(
+        app,
+        "macos_preferences",
+        "偏好设置…",
+        true,
+        Some("CmdOrCtrl+,"),
+    )?;
     let app_submenu = Submenu::with_items(
         app,
         "BiliWave",
@@ -659,12 +975,30 @@ fn setup_macos_app_menu(app: &AppHandle<Wry>) -> tauri::Result<()> {
         &[
             &PredefinedMenuItem::about(app, Some("关于 BiliWave"), None)?,
             &PredefinedMenuItem::separator(app)?,
+            &preferences_item,
+            &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::hide(app, Some("隐藏 BiliWave"))?,
             &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
             &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
             &PredefinedMenuItem::separator(app)?,
             &quit_item,
         ],
+    )?;
+
+    let play_pause_item = MenuItem::with_id(
+        app,
+        "macos_play_pause",
+        "播放 / 暂停",
+        true,
+        None::<&str>,
+    )?;
+    let prev_track_item = MenuItem::with_id(app, "macos_prev_track", "上一首", true, None::<&str>)?;
+    let next_track_item = MenuItem::with_id(app, "macos_next_track", "下一首", true, None::<&str>)?;
+    let playback_submenu = Submenu::with_items(
+        app,
+        "播放",
+        true,
+        &[&play_pause_item, &prev_track_item, &next_track_item],
     )?;
 
     let edit_submenu = Submenu::with_items(
@@ -702,11 +1036,24 @@ fn setup_macos_app_menu(app: &AppHandle<Wry>) -> tauri::Result<()> {
         ],
     )?;
 
-    let menu = Menu::with_items(app, &[&app_submenu, &edit_submenu, &window_submenu])?;
+    let menu = Menu::with_items(
+        app,
+        &[&app_submenu, &edit_submenu, &playback_submenu, &window_submenu],
+    )?;
     app.set_menu(menu)?;
     app.on_menu_event(|app_handle, event| match event.id().as_ref() {
         "macos_app_quit" => tray::shutdown_and_exit(app_handle),
         "macos_show_main" => tray::show_and_focus_main_window(app_handle),
+        "macos_preferences" => {
+            // 菜单点击直接触发设置入口，同时发出事件供 WebView 订阅。
+            if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW_LABEL) {
+                let _ = window.eval("document.getElementById('openSettingsBtn')?.click()");
+            }
+            let _ = app_handle.emit("biliwave://open-settings", ());
+        }
+        "macos_play_pause" => tray::emit_media_action(app_handle, "toggle"),
+        "macos_prev_track" => tray::emit_media_action(app_handle, "prev"),
+        "macos_next_track" => tray::emit_media_action(app_handle, "next"),
         _ => {}
     });
     Ok(())
@@ -714,20 +1061,36 @@ fn setup_macos_app_menu(app: &AppHandle<Wry>) -> tauri::Result<()> {
 
 /// Formats a user-facing Chinese troubleshooting message when desktop startup fails.
 pub fn format_startup_error_message(detail: &str) -> String {
+    format_startup_error_message_for_os(detail, cfg!(target_os = "macos"))
+}
+
+/// Platform-specific startup failure copy: macOS does not mention Windows-only WebView2.
+pub fn format_startup_error_message_for_os(detail: &str, is_macos: bool) -> String {
     let clean = detail.trim();
     let detail_line = if clean.is_empty() {
         "未知错误"
     } else {
         clean
     };
-    format!(
-        "BiliWave 启动失败，未能初始化本地音频服务或主窗口。\n\n\
-         错误详情：{detail_line}\n\n\
-         排查建议：\n\
-         1. 若使用便携版（含 portable.flag），请确认程序所在目录具备读写权限，避免放在只读目录或 Program Files；\n\
-         2. 请检查防火墙或安全软件是否拦截了本机 127.0.0.1 回环端口；\n\
-         3. 请确认系统已安装 Microsoft Edge WebView2 运行时。"
-    )
+    if is_macos {
+        format!(
+            "BiliWave 启动失败，未能初始化本地音频服务或主窗口。\n\n\
+             错误详情：{detail_line}\n\n\
+             排查建议：\n\
+             1. 若使用便携版（含 portable.flag），请确认程序所在目录具备读写权限；\n\
+             2. 请检查防火墙或安全软件是否拦截了本机 127.0.0.1 回环端口；\n\
+             3. 请打开「系统设置 → 隐私与安全性」，确认允许打开 BiliWave。"
+        )
+    } else {
+        format!(
+            "BiliWave 启动失败，未能初始化本地音频服务或主窗口。\n\n\
+             错误详情：{detail_line}\n\n\
+             排查建议：\n\
+             1. 若使用便携版（含 portable.flag），请确认程序所在目录具备读写权限，避免放在只读目录或 Program Files；\n\
+             2. 请检查防火墙或安全软件是否拦截了本机 127.0.0.1 回环端口；\n\
+             3. 请确认系统已安装 Microsoft Edge WebView2 运行时。"
+        )
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -759,7 +1122,27 @@ fn show_startup_error_dialog(detail: &str) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn show_startup_error_dialog(detail: &str) {
+    let message = format_startup_error_message(detail);
+    let escaped = message
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let script = format!(
+        "display dialog \"{escaped}\" with title \"BiliWave 启动失败\" buttons {{\"好\"}} default button \"好\" with icon stop"
+    );
+    if std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .status()
+        .is_err()
+    {
+        eprintln!("{message}");
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn show_startup_error_dialog(detail: &str) {
     eprintln!("{}", format_startup_error_message(detail));
 }
@@ -815,6 +1198,7 @@ fn setup_application(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn std::error
     let runtime_state = app.state::<DesktopRuntimeState>();
     runtime_state.set_mode(runtime_mode);
     runtime_state.set_update_dir(update_dir);
+    runtime_state.set_data_dirs(app_paths.data_dir.clone(), app_paths.cache_dir.clone());
 
     // Load persisted desktop preferences before starting the embedded server (D-01 / D-03 / D-04).
     let desktop_prefs = load_desktop_prefs(&app_paths.library_file);
@@ -825,6 +1209,7 @@ fn setup_application(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn std::error
 
     let mut server_config = ServerConfig::new(session_token)
         .with_auth_required(true)
+        .with_allow_query_session_token(false)
         .with_app_paths(app_paths)
         .with_credential_store(credential_store);
 
@@ -915,10 +1300,17 @@ pub fn run() {
         .manage(GlobalShortcutsState::default())
         .manage(DesktopRuntimeState::new(initial_mode))
         .manage(UpdateSessionState::default())
+        .manage(UpdateDownloadCancelState::default())
         .manage(ServerBridgeState::placeholder())
         .manage(EmbeddedServerState::new())
         .invoke_handler(tauri::generate_handler![
             get_bridge_config,
+            issue_media_token,
+            set_window_theme,
+            open_data_dir,
+            open_cache_dir,
+            export_sanitized_library,
+            import_sanitized_library,
             get_close_to_tray,
             set_close_to_tray,
             update_tray_playback,
@@ -927,6 +1319,7 @@ pub fn run() {
             get_runtime_mode,
             check_app_update,
             download_app_update,
+            cancel_app_update_download,
             launch_windows_update
         ])
         .setup(move |app| {
@@ -1306,5 +1699,92 @@ mod tests {
         assert!(session.last_check().unwrap().sha256_verified);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bw006_spawn_failure_leaves_quitting_false_and_never_runs_shutdown_closure() {
+        let tray = TrayBehaviorState::default();
+        let mut shutdown_called = false;
+        let result = finish_windows_update_launch(Err("模拟 UAC 取消：spawn 失败".to_string()), Some(&tray), || {
+            shutdown_called = true;
+        });
+        assert!(result.is_err());
+        assert!(!tray.is_quitting(), "spawn 失败后 quitting 必须保持 false");
+        assert!(!shutdown_called, "spawn 失败后绝不能执行 shutdown/exit");
+
+        let tray_ok = TrayBehaviorState::default();
+        let mut called = false;
+        assert!(finish_windows_update_launch(Ok(()), Some(&tray_ok), || called = true).is_ok());
+        assert!(tray_ok.is_quitting());
+        assert!(called);
+    }
+
+    #[test]
+    fn bw006_spawn_failure_keeps_embedded_server_alive() {
+        let dir = unique_test_dir("bw006-server-alive");
+        let token = biliwave_server::SessionToken::generate().unwrap();
+        let config = biliwave_server::ServerConfig::new(token)
+            .with_app_paths(biliwave_server::ServerConfig::portable_app_paths(&dir))
+            .with_web_dir(dir.join("web"));
+        let embedded = EmbeddedServerState::new();
+        let addr = tauri::async_runtime::block_on(async {
+            let handle = biliwave_server::start_server(config).await.unwrap();
+            let addr = handle.addr();
+            embedded.set_handle(handle);
+            addr
+        });
+        let tray = TrayBehaviorState::default();
+        let result = finish_windows_update_launch(Err("spawn failed".to_string()), Some(&tray), || {
+            embedded.shutdown_sync();
+        });
+        assert!(result.is_err());
+        assert!(!tray.is_quitting());
+        assert!(
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok(),
+            "BW-006: spawn 失败后内嵌服务必须仍可连接"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bw025_issue_media_token_for_bridge_signs_scoped_path() {
+        let token = SessionToken::from_bytes([0x42; 32]);
+        let cfg = ServerBridgeConfig::embedded("http://127.0.0.1:51234", token.to_hex());
+        let scoped = issue_media_token_for_bridge(&cfg, "/api/stream/tr_abc?x=1").unwrap();
+        assert!(scoped.starts_with("m1."));
+        assert!(biliwave_server::security::verify_media_token(
+            &token,
+            "/api/stream/tr_abc",
+            &scoped
+        ));
+        assert!(issue_media_token_for_bridge(&cfg, "/api/library").is_err());
+    }
+
+    #[test]
+    fn bw066_parse_window_theme_maps_light_dark_system() {
+        assert!(matches!(parse_window_theme("light").unwrap(), Some(Theme::Light)));
+        assert!(matches!(parse_window_theme("dark").unwrap(), Some(Theme::Dark)));
+        assert!(parse_window_theme("system").unwrap().is_none());
+        assert!(parse_window_theme("neon").is_err());
+    }
+
+    #[test]
+    fn bw067_startup_error_copy_is_platform_specific() {
+        let mac = format_startup_error_message_for_os("boom", true);
+        assert!(mac.contains("boom"));
+        assert!(!mac.contains("WebView2"), "macOS 文案不得提 Windows WebView2");
+        assert!(mac.contains("隐私与安全性"));
+        let windows = format_startup_error_message_for_os("boom", false);
+        assert!(windows.contains("WebView2"));
+    }
+
+    #[test]
+    fn bw059_update_download_cancel_state_toggles_and_resets() {
+        let state = UpdateDownloadCancelState::default();
+        assert!(!state.is_cancelled());
+        state.cancel();
+        assert!(state.is_cancelled());
+        state.reset();
+        assert!(!state.is_cancelled());
     }
 }

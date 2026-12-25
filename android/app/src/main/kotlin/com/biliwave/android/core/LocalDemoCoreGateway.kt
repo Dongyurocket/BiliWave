@@ -34,6 +34,8 @@ class LocalDemoCoreGateway(
     private val lyricsMap = mutableMapOf<String, LyricDocument>()
     private val qrPollCounts = mutableMapOf<String, Int>()
     private var initialized = false
+    private var degradedFromCorrupt = false
+    private var corruptBackupPath: String? = null
 
     override fun initPaths(dataDir: String, cacheDir: String) {
         val dataFolder = File(dataDir).apply { mkdirs() }
@@ -50,6 +52,15 @@ class LocalDemoCoreGateway(
     override suspend fun loadLibrary(): LibrarySnapshot = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureInitialized()
+            snapshotUnlocked()
+        }
+    }
+
+    override suspend fun acknowledgeCorruptReset(): LibrarySnapshot = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            degradedFromCorrupt = false
+            saveDocumentAtomic()
             snapshotUnlocked()
         }
     }
@@ -247,11 +258,13 @@ class LocalDemoCoreGateway(
 
             for (item in items) {
                 val existing = if (item.source == "bilibili" && item.bvid.isNotBlank()) {
-                    mutableTracks.firstOrNull {
-                        it.source == "bilibili" && it.bvid == item.bvid && it.cid == item.cid && it.isChapter != true
-                    } ?: newlyCreated.firstOrNull {
-                        it.source == "bilibili" && it.bvid == item.bvid && it.cid == item.cid && it.isChapter != true
+                    val matchesExisting: (TrackItem) -> Boolean = {
+                        it.source == "bilibili" &&
+                            it.bvid == item.bvid &&
+                            it.isChapter != true &&
+                            if (item.cid != 0L) it.cid == item.cid else it.page == item.page
                     }
+                    mutableTracks.firstOrNull(matchesExisting) ?: newlyCreated.firstOrNull(matchesExisting)
                 } else {
                     null
                 }
@@ -260,6 +273,7 @@ class LocalDemoCoreGateway(
                     val incomingColTitle = item.collectionTitle?.trim()?.takeIf { it.isNotEmpty() }
                     if (existing.collectionId.isNullOrBlank() && incomingColId != null) {
                         val reattached = existing.copy(
+                            page = if (item.page > 0) item.page else existing.page,
                             collectionId = incomingColId,
                             collectionTitle = incomingColTitle ?: existing.collectionTitle,
                             album = existing.album.ifBlank { incomingColTitle.orEmpty() },
@@ -389,6 +403,46 @@ class LocalDemoCoreGateway(
                 saveDocumentAtomic()
             }
             cleanedCount
+        }
+    }
+
+    override suspend fun importTracksV2(
+        items: List<TrackImportInput>,
+        playlistId: String?,
+        newPlaylistName: String?,
+    ): TrackImportOutcome {
+        val added = importTracks(items, playlistId, newPlaylistName)
+        val playlist = mutex.withLock {
+            when {
+                !newPlaylistName.isNullOrBlank() -> document.playlists.firstOrNull { it.name == newPlaylistName.trim() }
+                !playlistId.isNullOrBlank() -> document.playlists.firstOrNull { it.id == playlistId }
+                else -> null
+            }
+        }
+        return TrackImportOutcome(added = added, playlist = playlist)
+    }
+
+    override suspend fun cleanTrackNamesByIds(trackIds: List<String>): CleanTrackNamesOutcome = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureInitialized()
+            val filter = trackIds.filter { it.isNotBlank() }.toSet()
+            var cleanedCount = 0
+            val bracketNoise = Regex("""【[^】]*(?:Hi-?Res|无损|4K|MV|官方|纯享|现场|Live|音频)[^】]*】""", RegexOption.IGNORE_CASE)
+            val nextTracks = document.tracks.map { track ->
+                if (filter.isNotEmpty() && track.id !in filter) return@map track
+                val cleaned = bracketNoise.replace(track.title, "").replace(Regex("""\s{2,}"""), " ").trim()
+                if (cleaned.isNotBlank() && cleaned != track.title) {
+                    cleanedCount++
+                    track.copy(title = cleaned)
+                } else {
+                    track
+                }
+            }
+            if (cleanedCount > 0) {
+                document = document.copy(tracks = nextTracks)
+                saveDocumentAtomic()
+            }
+            CleanTrackNamesOutcome(cleaned = cleanedCount, tracks = document.tracks)
         }
     }
 
@@ -617,9 +671,10 @@ class LocalDemoCoreGateway(
             val lines = parseCandidateJsonLines(rawLrc) ?: parseLrcLines(rawLrc)
             val doc = LyricDocument(
                 trackId = trackId,
-                source = "custom",
+                source = "自定义歌词",
                 offsetSec = offsetSec,
                 lines = lines,
+                isCustom = true,
             )
             lyricsMap[trackId] = doc
             val idx = document.tracks.indexOfFirst { it.id == trackId }
@@ -872,21 +927,117 @@ class LocalDemoCoreGateway(
         }
     }
 
-    override suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot = withContext(Dispatchers.IO) {
+    override suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot =
+        importSanitizedLibraryJson(rawJson, LibraryImportMode.REPLACE)
+
+    override suspend fun importSanitizedLibraryJson(
+        rawJson: String,
+        mode: LibraryImportMode,
+    ): LibrarySnapshot = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureInitialized()
             val imported = LibrarySanitizer.parseSanitizedImport(rawJson)
-            val mergedSettings = imported.settings.copy(
-                dedeUserId = document.settings.dedeUserId,
-                user = document.settings.user,
-                hasCookie = hasStoredCookie(),
-            )
-            document = imported.copy(
-                tracks = imported.tracks.map { it.copy(localPath = null) },
-                settings = mergedSettings,
-            )
+            var skippedDeadLocal = 0
+            val droppedIds = hashSetOf<String>()
+            val sanitizedIncomingTracks = buildList {
+                for (track in imported.tracks) {
+                    if (track.source == "local") {
+                        val validFile = track.localPath?.let(::File)?.takeIf { it.exists() && it.isFile }
+                        if (validFile != null) {
+                            add(track.copy(localPath = validFile.absolutePath))
+                        } else {
+                            skippedDeadLocal++
+                            if (track.id.isNotBlank()) droppedIds += track.id
+                        }
+                    } else {
+                        add(track.copy(localPath = null))
+                    }
+                }
+            }
+            val cleanedIncomingPlaylists = imported.playlists.map { pl ->
+                pl.copy(trackIds = pl.trackIds.filterNot { it in droppedIds })
+            }
+
+            val report = when (mode) {
+                LibraryImportMode.REPLACE -> {
+                    val mergedSettings = imported.settings.copy(
+                        dedeUserId = document.settings.dedeUserId,
+                        user = document.settings.user,
+                        hasCookie = hasStoredCookie(),
+                    )
+                    document = imported.copy(
+                        tracks = sanitizedIncomingTracks,
+                        playlists = cleanedIncomingPlaylists,
+                        settings = mergedSettings,
+                    )
+                    SanitizedImportReport(
+                        mode = LibraryImportMode.REPLACE.wireValue,
+                        importedTracks = sanitizedIncomingTracks.size,
+                        skippedDeadLocalTracks = skippedDeadLocal,
+                        importedPlaylists = cleanedIncomingPlaylists.size,
+                    )
+                }
+                LibraryImportMode.MERGE -> {
+                    val idRemap = hashMapOf<String, String>()
+                    val addedTracks = mutableListOf<TrackItem>()
+                    for (track in sanitizedIncomingTracks) {
+                        val existing = (document.tracks + addedTracks).firstOrNull { candidate ->
+                            (track.id.isNotBlank() && candidate.id == track.id) ||
+                                (track.source == "bilibili" &&
+                                    track.bvid.isNotBlank() &&
+                                    track.isChapter != true &&
+                                    candidate.isChapter != true &&
+                                    candidate.bvid == track.bvid &&
+                                    if (track.cid != 0L) candidate.cid == track.cid else candidate.page == track.page)
+                        }
+                        if (existing != null) {
+                            if (track.id.isNotBlank() && track.id != existing.id) {
+                                idRemap[track.id] = existing.id
+                            }
+                        } else {
+                            addedTracks += track.copy(id = track.id.ifBlank { "tr_${randomHex(10)}" })
+                        }
+                    }
+                    val mergedTracks = addedTracks + document.tracks
+                    val validTrackIds = mergedTracks.mapTo(hashSetOf()) { it.id }
+                    val mergedPlaylists = document.playlists.toMutableList()
+                    var touchedPlaylists = 0
+                    for (pl in cleanedIncomingPlaylists) {
+                        val normalizedIds = pl.trackIds
+                            .map { idRemap[it] ?: it }
+                            .filter { it in validTrackIds }
+                            .distinct()
+                        val existingIdx = mergedPlaylists.indexOfFirst { pl.id.isNotBlank() && it.id == pl.id }
+                        if (existingIdx >= 0) {
+                            val existing = mergedPlaylists[existingIdx]
+                            mergedPlaylists[existingIdx] = existing.copy(
+                                trackIds = (existing.trackIds + normalizedIds).distinct(),
+                            )
+                        } else {
+                            mergedPlaylists += pl.copy(
+                                id = pl.id.ifBlank { "pl_${randomHex(10)}" },
+                                trackIds = normalizedIds,
+                            )
+                        }
+                        touchedPlaylists++
+                    }
+                    val mergedUps = (document.settings.priorityUps + imported.settings.priorityUps)
+                        .distinctBy { it.mid }
+                    document = document.copy(
+                        tracks = mergedTracks,
+                        playlists = mergedPlaylists,
+                        settings = document.settings.copy(priorityUps = mergedUps, hasCookie = hasStoredCookie()),
+                    )
+                    SanitizedImportReport(
+                        mode = LibraryImportMode.MERGE.wireValue,
+                        importedTracks = addedTracks.size,
+                        skippedDeadLocalTracks = skippedDeadLocal,
+                        importedPlaylists = touchedPlaylists,
+                    )
+                }
+            }
             saveDocumentAtomic()
-            snapshotUnlocked()
+            snapshotUnlocked(importReport = report)
         }
     }
 
@@ -915,11 +1066,27 @@ class LocalDemoCoreGateway(
                 LibrarySanitizer.parseSanitizedImport(file.readText(Charsets.UTF_8))
             }.getOrNull()
             if (loaded != null) {
+                degradedFromCorrupt = false
+                corruptBackupPath = null
                 document = loaded.copy(
                     settings = loaded.settings.copy(hasCookie = hasStoredCookie()),
                 )
                 return
             }
+            val backupFile = File(file.parentFile, "library.json.corrupt.${System.currentTimeMillis() / 1000L}")
+            runCatching { file.copyTo(backupFile, overwrite = true) }
+            degradedFromCorrupt = true
+            corruptBackupPath = backupFile.takeIf { it.exists() }?.absolutePath
+            document = LibraryDocumentV1(
+                version = 1,
+                tracks = emptyList(),
+                playlists = emptyList(),
+                settings = SettingsViewData(
+                    buvid3 = "${UUID.randomUUID()}infoc",
+                    hasCookie = hasStoredCookie(),
+                ),
+            )
+            return
         }
         val initialTracks = if (seedDemoTracksIfEmpty) defaultDemoTracks() else emptyList()
         val initialPlaylists = if (initialTracks.isNotEmpty()) {
@@ -958,13 +1125,16 @@ class LocalDemoCoreGateway(
         }
     }
 
-    private fun snapshotUnlocked(): LibrarySnapshot {
+    private fun snapshotUnlocked(importReport: SanitizedImportReport? = null): LibrarySnapshot {
         val settings = document.settings.copy(hasCookie = hasStoredCookie())
         return LibrarySnapshot(
             tracks = document.tracks,
             playlists = document.playlists,
             settings = settings,
             cacheStats = computeCacheStatsUnlocked(),
+            degradedFromCorrupt = degradedFromCorrupt,
+            corruptBackupPath = corruptBackupPath,
+            importReport = importReport,
         )
     }
 

@@ -29,6 +29,24 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * One-shot cold-start `library.json` snapshot holder (`BW-007`).
+ *
+ * Ensures ONLY the very first ViewModel consumes the cold-start snapshot, while any recreated
+ * ViewModel (e.g. after pressing Back while [BiliWavePlaybackService] keeps the process alive)
+ * gets `null` and reloads fresh state from `gateway.loadLibrary()`.
+ */
+internal class ColdStartSnapshotSlot {
+    private val ref = AtomicReference<LibrarySnapshot?>(null)
+
+    fun publish(snapshot: LibrarySnapshot?) {
+        ref.set(snapshot)
+    }
+
+    fun consume(): LibrarySnapshot? = ref.getAndSet(null)
+}
 
 /**
  * Cold-start initialization state of the process-scoped Rust/UniFFI core.
@@ -36,8 +54,9 @@ import kotlinx.coroutines.withContext
 sealed interface CoreInitState {
     data object Loading : CoreInitState
     /**
-     * [initialSnapshot] is the single cold-start `library.json` load (`F-03`): the ViewModel
-     * consumes it directly instead of issuing a second `loadLibrary()`.
+     * [initialSnapshot] is kept optional for binary compatibility; cold-start snapshots are
+     * delivered via [BiliWaveApplication.consumeColdStartSnapshot] so recreated ViewModels
+     * never read stale cold-start data (`BW-007`).
      */
     data class Ready(
         val backendName: String,
@@ -103,6 +122,14 @@ class BiliWaveApplication : Application(), ImageLoaderFactory {
     private val _initState = MutableStateFlow<CoreInitState>(CoreInitState.Loading)
     val initState: StateFlow<CoreInitState> = _initState.asStateFlow()
 
+    private val coldStartSnapshotSlot = ColdStartSnapshotSlot()
+
+    /**
+     * Atomically consumes the one-shot cold-start library snapshot (`BW-007`).
+     * Subsequent calls return `null` so recreated ViewModels always reload fresh `library.json`.
+     */
+    fun consumeColdStartSnapshot(): LibrarySnapshot? = coldStartSnapshotSlot.consume()
+
     override fun onCreate() {
         super.onCreate()
         startInitializationAsync()
@@ -155,12 +182,19 @@ class BiliWaveApplication : Application(), ImageLoaderFactory {
                 return@withLock _initState.value
             }
             _initState.value = CoreInitState.Loading
+            if (forceRetry) {
+                coldStartSnapshotSlot.publish(null)
+            }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    // BW-011 & BW-085: pre-warm persisted stores off the main thread.
+                    collectionProgressStore.ensureLoaded()
+                    runCatching { themePreferences.state.value }
                     val dataDir = filesDir.absolutePath
                     val cacheDir = cacheDir.absolutePath
                     gateway.initPaths(dataDir = dataDir, cacheDir = cacheDir)
                     val snapshot = gateway.loadLibrary()
+                    coldStartSnapshotSlot.publish(snapshot)
                     mediaCacheManager.updateSettings(
                         autoCache = snapshot.settings.autoCache,
                         maxCacheMB = snapshot.settings.maxCacheMB,
@@ -173,9 +207,9 @@ class BiliWaveApplication : Application(), ImageLoaderFactory {
                     }
                     CoreInitState.Ready(
                         backendName = gateway.backendName,
-                        initialSnapshot = snapshot,
                     )
                 }.getOrElse { err ->
+                    coldStartSnapshotSlot.publish(null)
                     CoreInitState.Error(err.message ?: "核心引擎初始化失败")
                 }
             }

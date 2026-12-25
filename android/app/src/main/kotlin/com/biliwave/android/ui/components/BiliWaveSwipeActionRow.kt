@@ -28,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +41,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -48,6 +52,7 @@ import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.LocalReducedMotion
 import com.biliwave.android.ui.theme.rememberBiliWaveHaptics
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -140,13 +145,41 @@ internal fun BiliWaveSwipeActionRow(
     onSwipeActive: (String, Boolean) -> Unit = { _, _ -> },
     content: @Composable () -> Unit,
 ) {
-    if (!enabled || !LocalListSwipeGesturesEnabled.current || (startToEnd == null && endToStart == null)) {
+    if (!enabled || (startToEnd == null && endToStart == null)) {
         Box(modifier.fillMaxWidth()) { content() }
         return
     }
 
     val start by rememberUpdatedState(startToEnd)
     val end by rememberUpdatedState(endToStart)
+
+    val a11yCustomActions = remember(startToEnd?.label, endToStart?.label) {
+        buildList {
+            if (startToEnd != null) {
+                add(CustomAccessibilityAction(label = startToEnd.label) {
+                    start?.onTrigger()
+                    true
+                })
+            }
+            if (endToStart != null) {
+                add(CustomAccessibilityAction(label = endToStart.label) {
+                    end?.onTrigger()
+                    true
+                })
+            }
+        }
+    }
+    val a11yModifier = if (a11yCustomActions.isNotEmpty()) {
+        Modifier.semantics { customActions = a11yCustomActions }
+    } else {
+        Modifier
+    }
+
+    if (!LocalListSwipeGesturesEnabled.current) {
+        Box(modifier.fillMaxWidth().then(a11yModifier)) { content() }
+        return
+    }
+
     val notify by rememberUpdatedState(onSwipeActive)
     val coordinator = LocalSwipeRowCoordinator.current
     val reducedMotion = LocalReducedMotion.current
@@ -160,21 +193,25 @@ internal fun BiliWaveSwipeActionRow(
     var armed by remember(rowKey) { mutableStateOf(false) }
     var rebound by remember(rowKey) { mutableStateOf<Job?>(null) }
 
-    // Smoothly collapse this row if another row claims swipe ownership or scroll calls resetAll().
-    val coordinatorActiveKey = coordinator.activeRowKey
-    LaunchedEffect(coordinatorActiveKey, rowKey) {
-        if (coordinatorActiveKey != rowKey && (currentOffset != 0f || swipeSide != 0)) {
-            armed = false
-            rebound?.cancel()
-            offsetAnim.snapTo(currentOffset)
-            offsetAnim.animateTo(
-                targetValue = 0f,
-                animationSpec = BiliWaveMotion.spatialSnappySpec(reducedMotion),
-            ) {
-                currentOffset = value
+    // BW-050: observe coordinator.activeRowKey via snapshotFlow in LaunchedEffect rather than
+    // reading it in Composition, preventing 1-row swipe from recomposing 10-15 sibling rows.
+    LaunchedEffect(coordinator, rowKey, reducedMotion) {
+        snapshotFlow { coordinator.activeRowKey }
+            .distinctUntilChanged()
+            .collect { activeKey ->
+                if (activeKey != rowKey && (currentOffset != 0f || swipeSide != 0)) {
+                    armed = false
+                    rebound?.cancel()
+                    offsetAnim.snapTo(currentOffset)
+                    offsetAnim.animateTo(
+                        targetValue = 0f,
+                        animationSpec = BiliWaveMotion.spatialSnappySpec(reducedMotion),
+                    ) {
+                        currentOffset = value
+                    }
+                    swipeSide = 0
+                }
             }
-            swipeSide = 0
-        }
     }
 
     DisposableEffect(rowKey, coordinator) {
@@ -194,6 +231,7 @@ internal fun BiliWaveSwipeActionRow(
     Box(
         modifier
             .fillMaxWidth()
+            .then(a11yModifier)
             .clip(RoundedCornerShape(BiliWaveRadius.Sm))
             .pointerInput(rowKey, direction, startToEnd?.destructive, endToStart?.destructive, reducedMotion) {
                 awaitEachGesture {

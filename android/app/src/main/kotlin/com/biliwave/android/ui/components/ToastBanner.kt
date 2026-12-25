@@ -44,15 +44,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.animation.core.Animatable
-import com.biliwave.android.ui.theme.AccentErrorDark
-import com.biliwave.android.ui.theme.AccentInfoDark
-import com.biliwave.android.ui.theme.AccentSuccessDark
 import com.biliwave.android.ui.theme.BiliWaveMotion
 import com.biliwave.android.ui.theme.BiliWaveRadius
 import com.biliwave.android.ui.theme.BiliWaveSpacing
@@ -248,15 +248,15 @@ fun BiliWaveToastBanner(
             NoticeTone.ERROR -> Icons.Rounded.ErrorOutline
         }
         val iconTint = when (rendered.tone) {
-            NoticeTone.INFO -> if (isDarkFloating) AccentInfoDark else palette.accentInfo
-            NoticeTone.SUCCESS -> if (isDarkFloating) AccentSuccessDark else palette.accentSuccess
-            NoticeTone.ERROR -> if (isDarkFloating) AccentErrorDark else palette.accentError
+            NoticeTone.INFO -> if (isDarkFloating) palette.floatingInfoTint else palette.accentInfo
+            NoticeTone.SUCCESS -> if (isDarkFloating) palette.floatingSuccessTint else palette.accentSuccess
+            NoticeTone.ERROR -> if (isDarkFloating) palette.floatingErrorTint else palette.accentError
         }
-        val actionTint = if (isDarkFloating) AccentInfoDark else palette.accentInfo
+        val actionTint = if (isDarkFloating) palette.floatingInfoTint else palette.accentInfo
         val borderColor = if (isError) {
             iconTint.copy(alpha = 0.55f)
         } else if (isDarkFloating) {
-            Color(0x1FFFFFFF)
+            palette.floatingBorderSubtle
         } else {
             palette.borderHairline
         }
@@ -270,6 +270,9 @@ fun BiliWaveToastBanner(
             shadowElevation = 8.dp,
             modifier = Modifier
                 .widthIn(max = 360.dp)
+                .semantics {
+                    liveRegion = if (isError) LiveRegionMode.Assertive else LiveRegionMode.Polite
+                }
                 .graphicsLayer {
                     translationX = dragOffsetX.value
                     alpha = (1f - (abs(dragOffsetX.value) / (dismissThresholdPx * 2.5f))).coerceIn(0.35f, 1f)
@@ -383,8 +386,8 @@ fun BiliWaveUndoBanner(
     ) {
         val rendered = lastRendered ?: return@AnimatedVisibility
         val isDarkFloating = palette.surfaceFloating.copy(alpha = 1f).luminance() < 0.35f
-        val accentTint = if (isDarkFloating) AccentInfoDark else palette.accentInfo
-        val borderColor = if (isDarkFloating) Color(0x26FFFFFF) else palette.borderHairline
+        val accentTint = if (isDarkFloating) palette.floatingInfoTint else palette.accentInfo
+        val borderColor = if (isDarkFloating) palette.floatingBorderStrong else palette.borderHairline
         val cardShape = RoundedCornerShape(BiliWaveRadius.Md)
         val actionPillShape = RoundedCornerShape(BiliWaveRadius.Full)
 
@@ -396,6 +399,9 @@ fun BiliWaveUndoBanner(
             shadowElevation = 8.dp,
             modifier = Modifier
                 .widthIn(max = 380.dp)
+                .semantics {
+                    liveRegion = LiveRegionMode.Polite
+                }
                 .graphicsLayer {
                     translationX = dragOffsetX.value
                     alpha = (1f - (abs(dragOffsetX.value) / (dismissThresholdPx * 2.5f))).coerceIn(0.35f, 1f)

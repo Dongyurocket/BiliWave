@@ -35,7 +35,7 @@ impl SessionToken {
             ));
         }
         let mut out = [0u8; 32];
-        for (index, chunk) in bytes.chunks_exact(2).enumerate() {
+        for (index, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
             let high = decode_hex_digit(chunk[0]).ok_or_else(invalid_hex)?;
             let low = decode_hex_digit(chunk[1]).ok_or_else(invalid_hex)?;
             out[index] = (high << 4) | low;

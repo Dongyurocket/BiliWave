@@ -1,5 +1,6 @@
 package com.biliwave.android.ui.theme
 
+import android.annotation.SuppressLint
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -52,6 +53,7 @@ object BiliWaveHaptics {
      * Resolves the best Android [HapticFeedbackConstants] value for [effect] at [sdkInt],
      * or `null` for [BiliWaveHapticEffect.SILENT].
      */
+    @SuppressLint("InlinedApi")
     fun resolvePlatformConstant(
         effect: BiliWaveHapticEffect,
         sdkInt: Int = Build.VERSION.SDK_INT,

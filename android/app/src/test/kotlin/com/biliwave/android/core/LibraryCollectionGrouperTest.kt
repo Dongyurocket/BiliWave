@@ -37,6 +37,7 @@ class LibraryCollectionGrouperTest {
         playCount: Long = 0L,
         addedAt: Long = 1_000L,
         localPath: String? = null,
+        cacheKey: String? = null,
         isChapter: Boolean? = null,
         cached: Boolean = false,
         collectionId: String? = null,
@@ -58,6 +59,7 @@ class LibraryCollectionGrouperTest {
         playCount = playCount,
         addedAt = addedAt,
         localPath = localPath,
+        cacheKey = cacheKey,
         isChapter = isChapter,
         cached = cached,
         collectionId = collectionId,
@@ -472,5 +474,82 @@ class LibraryCollectionGrouperTest {
         val patched = gateway.patchTrack(imported.first().id, TrackPatch(album = "重命名合集"))
         assertEquals("重命名合集", patched.album)
         assertEquals("重命名合集", gateway.loadLibrary().tracks.first { it.id == imported.first().id }.album)
+    }
+
+    @Test
+    fun bw021Bw053ChapterGroupKeyUsesCacheKeyAndMatchesCoreGoldenTitleAndSortRules() {
+        // 1. BW-021: Same-bvid multi-P chapter splits separate by chapter:<cacheKey> instead of colliding under chapter:<bvid>.
+        val p1c1 = track(id = "p1_c1", bvid = "BV1MULTI0001", page = 1, title = "P1第一章", trimStart = 0.0, cacheKey = "tr_parent_p1", isChapter = true)
+        val p1c2 = track(id = "p1_c2", bvid = "BV1MULTI0001", page = 1, title = "P1第二章", trimStart = 120.0, cacheKey = "tr_parent_p1", isChapter = true)
+        val p2c1 = track(id = "p2_c1", bvid = "BV1MULTI0001", page = 2, title = "P2第一章", trimStart = 0.0, cacheKey = "tr_parent_p2", isChapter = true)
+        val p2c2 = track(id = "p2_c2", bvid = "BV1MULTI0001", page = 2, title = "P2第二章", trimStart = 150.0, cacheKey = "tr_parent_p2", isChapter = true)
+        assertEquals("chapter:tr_parent_p1", LibraryCollectionGrouper.groupKeyForTrack(p1c1))
+        assertEquals("chapter:tr_parent_p2", LibraryCollectionGrouper.groupKeyForTrack(p2c1))
+
+        val entries = LibraryCollectionGrouper.buildEntries(
+            allTracks = listOf(p1c1, p1c2, p2c1, p2c2),
+            filteredTracks = listOf(p1c1, p1c2, p2c1, p2c2),
+            sortOrder = LibrarySortOrder.ADDED_DESC,
+        )
+        assertEquals(2, entries.size)
+        assertEquals(setOf("chapter:tr_parent_p1", "chapter:tr_parent_p2"), entries.map { it.key }.toSet())
+
+        // Legacy chapter without cacheKey still falls back to chapter:<bvid>.
+        val legacy = track(id = "legacy", bvid = "BV1OLD000001", cacheKey = null, isChapter = true)
+        assertEquals("chapter:BV1OLD000001", LibraryCollectionGrouper.groupKeyForTrack(legacy))
+
+        // 2. BW-053: Core golden LCP rules — digit backtrack ("History_01" / "History_02" -> "History")
+        //    and trailing episode word ("三体全集第01集" / "三体全集第02集" -> "三体全集").
+        assertEquals(
+            "History",
+            LibraryCollectionGrouper.deriveCollectionTitle(
+                listOf(
+                    track(id = "h1", bvid = "BV1H", title = "History_01"),
+                    track(id = "h2", bvid = "BV1H", title = "History_02"),
+                ),
+                "BV1H",
+            ),
+        )
+        assertEquals(
+            "三体全集",
+            LibraryCollectionGrouper.deriveCollectionTitle(
+                listOf(
+                    track(id = "b1", bvid = "BV1B", title = "三体全集第01集"),
+                    track(id = "b2", bvid = "BV1B", title = "三体全集第02集"),
+                ),
+                "BV1B",
+            ),
+        )
+
+        // 3. BW-053: Single-track fallback title strips leading P1 / 第01集 noise.
+        assertEquals(
+            "晴天现场版",
+            LibraryCollectionGrouper.deriveCollectionTitle(
+                listOf(
+                    track(id = "f1", bvid = "BV1F", title = "P1 · 【Hi-Res】晴天现场版"),
+                    track(id = "f2", bvid = "BV1F", title = "完全不相关第二首"),
+                ),
+                "BV1F",
+            ),
+        )
+        assertEquals(
+            "夜曲",
+            LibraryCollectionGrouper.deriveCollectionTitle(
+                listOf(
+                    track(id = "f3", bvid = "BV1F2", title = "第01集 - 夜曲"),
+                    track(id = "f4", bvid = "BV1F2", title = "稻香"),
+                ),
+                "BV1F2",
+            ),
+        )
+
+        // 4. BW-053: Reverse order never alters derived title, and multi-part sort breaks ties on trimStart before id.
+        val tieLate = track(id = "a_first_id", bvid = "BV1TIE", page = 1, addedAt = 100L, trimStart = 30.0)
+        val tieEarly = track(id = "z_last_id", bvid = "BV1TIE", page = 1, addedAt = 100L, trimStart = 5.0)
+        val sortedTie = LibraryCollectionGrouper.sortCollectionTracks(
+            listOf(tieLate, tieEarly),
+            LibraryCollectionKind.MULTI_PART,
+        )
+        assertEquals(listOf("z_last_id", "a_first_id"), sortedTie.map { it.id })
     }
 }

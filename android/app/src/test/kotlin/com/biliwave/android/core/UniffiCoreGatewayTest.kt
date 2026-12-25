@@ -96,22 +96,265 @@ class UniffiCoreGatewayTest {
     }
 
     @Test
-    fun authRejectionClassifierDistinguishesInvalidCookieFromOffline() {
-        assertTrue(UniffiCoreGateway.isAuthRejectionMessage("账号未登录 (-101)"))
-        assertTrue(UniffiCoreGateway.isAuthRejectionMessage("Cookie 已失效，请重新登录"))
-        assertFalse(UniffiCoreGateway.isAuthRejectionMessage("dns error: failed to lookup address"))
-        assertFalse(UniffiCoreGateway.isAuthRejectionMessage("[network timeout] request timed out"))
-        assertTrue(UniffiCoreGateway.isNetworkUnreachableMessage("dns error: failed to lookup address"))
-        assertTrue(UniffiCoreGateway.isNetworkUnreachableMessage("connection timed out"))
-        // LD-05: Wave 1 structured [network ...] markers
-        assertTrue(UniffiCoreGateway.isNetworkUnreachableMessage("[network timeout] error sending request"))
-        assertTrue(UniffiCoreGateway.isNetworkUnreachableMessage("[network connect failed] tcp connect error"))
-        assertTrue(UniffiCoreGateway.isNetworkUnreachableMessage("[network error] connection reset"))
-        // LD-05: HTTP 412 / 429 / -352 / -412 risk control must NOT be misclassified as offline
+    fun typedFfiExceptionMappingCoversAllTenVariantsAndPreventsInvalidArgumentAuthMisclassification() = runTest {
+        val allVariants: List<Pair<FfiException, CoreErrorKind>> = listOf(
+            FfiException.InvalidArgument("参数无效：BV 号格式错误") to CoreErrorKind.INVALID_ARGUMENT,
+            FfiException.NotFound("曲目不存在") to CoreErrorKind.NOT_FOUND,
+            FfiException.Unauthorized("账号未登录 (-101)") to CoreErrorKind.UNAUTHORIZED,
+            FfiException.RateLimited("请求过于频繁 (-412)") to CoreErrorKind.RATE_LIMITED,
+            FfiException.Network("[network timeout] request timed out") to CoreErrorKind.NETWORK,
+            FfiException.Upstream("B 站服务异常") to CoreErrorKind.UPSTREAM,
+            FfiException.Io("读写磁盘失败") to CoreErrorKind.IO,
+            FfiException.Parse("JSON 解析失败") to CoreErrorKind.PARSE,
+            FfiException.CorruptLibrary("曲库文件损坏，已进入只读保护") to CoreErrorKind.CORRUPT_LIBRARY,
+            FfiException.Core("核心内部错误") to CoreErrorKind.CORE,
+        )
+
+        val gateway = createGateway(
+            LocalDemoCoreGateway(
+                AndroidKeystoreCredentialStore(InMemoryEncryptedStorage(), InMemoryAesGcmCipherBackend()),
+                seedDemoTracksIfEmpty = false,
+            ),
+        )
+
+        for ((ffiErr, expectedKind) in allVariants) {
+            try {
+                gateway.runUnwrapped { throw ffiErr }
+                fail("Expected BiliWaveCoreException for $expectedKind")
+            } catch (ex: BiliWaveCoreException) {
+                assertEquals(expectedKind, ex.kind)
+                assertEquals(UniffiCoreGateway.extractFfiDetail(ffiErr), ex.message)
+                assertFalse(ex.message.orEmpty().contains("detail="))
+            }
+        }
+
+        // BW-017: ONLY FfiException.Unauthorized is auth rejection; InvalidArgument("参数无效：...") is NEVER misclassified!
+        assertTrue(UniffiCoreGateway.isAuthRejection(FfiException.Unauthorized("账号未登录 (-101)")))
+        assertFalse(UniffiCoreGateway.isAuthRejection(FfiException.InvalidArgument("参数无效：缺少 BV 号")))
+        assertFalse(UniffiCoreGateway.isAuthRejection(FfiException.InvalidArgument("Cookie 格式无效")))
+        assertFalse(UniffiCoreGateway.isAuthRejection(FfiException.RateLimited("B 站风控拦截 (-352)")))
+        assertFalse(UniffiCoreGateway.isAuthRejection(FfiException.Network("[network timeout] request timed out")))
+
+        // Typed network detection: Network -> true; RateLimited/Unauthorized/InvalidArgument -> false
+        assertTrue(UniffiCoreGateway.isNetworkUnreachable(FfiException.Network("[network timeout] request timed out")))
+        assertTrue(UniffiCoreGateway.isNetworkUnreachable(FfiException.Upstream("[network connect failed] tcp connect error")))
+        assertFalse(UniffiCoreGateway.isNetworkUnreachable(FfiException.RateLimited("HTTP 412 Precondition Failed")))
+        assertFalse(UniffiCoreGateway.isNetworkUnreachable(FfiException.Unauthorized("账号未登录 (-101)")))
+        assertFalse(UniffiCoreGateway.isNetworkUnreachable(FfiException.InvalidArgument("参数无效")))
         assertFalse(UniffiCoreGateway.isNetworkUnreachableMessage("HTTP 412 Precondition Failed"))
         assertFalse(UniffiCoreGateway.isNetworkUnreachableMessage("HTTP 429 Too Many Requests"))
         assertFalse(UniffiCoreGateway.isNetworkUnreachableMessage("B 站风控拦截 (-352)"))
-        assertFalse(UniffiCoreGateway.isNetworkUnreachableMessage("请求过于频繁 (-412)"))
+    }
+
+    @Test
+    fun loginWithCookieOfflineFallbackTriggersOnlyOnNetworkAndRejectsUnauthorizedOrInvalidArgument() = runTest {
+        val credStore = AndroidKeystoreCredentialStore(InMemoryEncryptedStorage(), InMemoryAesGcmCipherBackend())
+        var remoteError: FfiException? = null
+        var offlineSaveCalls = 0
+        val baseFake = fakeFfiCore { method, _ ->
+            when (method) {
+                "coreVersion" -> "biliwave-core 3.2.1 (test)"
+                "setCredentials" -> Unit
+                else -> error("Unexpected FFI call: $method")
+            }
+        }
+        val fakeNative = object : BiliWaveFfiCoreInterface by baseFake {
+            override fun loginWithCookieJson(rawCookieInput: String, verifyRemote: Boolean): String {
+                return if (verifyRemote) {
+                    throw remoteError!!
+                } else {
+                    offlineSaveCalls++
+                    """{"hasCookie":true,"dedeUserId":"123","sessdata":"offline_sess","biliJct":"","user":null}"""
+                }
+            }
+        }
+        val gw = UniffiCoreGateway(
+            credentialStore = credStore,
+            fallback = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false),
+            allowFallbackOnNativeFailure = false,
+            nativeCoreFactory = { _, _ -> fakeNative },
+        )
+        gw.initPaths("/tmp/data", "/tmp/cache")
+
+        // 1. Unauthorized -> throws with CoreErrorKind.UNAUTHORIZED, never falls back offline
+        remoteError = FfiException.Unauthorized("Cookie 已过期 (-101)")
+        try {
+            gw.loginWithCookie("SESSDATA=expired_tok", "", "")
+            fail("Expected Unauthorized")
+        } catch (err: BiliWaveCoreException) {
+            assertEquals(CoreErrorKind.UNAUTHORIZED, err.kind)
+            assertEquals(0, offlineSaveCalls)
+        }
+
+        // 2. InvalidArgument -> throws with CoreErrorKind.INVALID_ARGUMENT (NOT UNAUTHORIZED), never falls back offline
+        remoteError = FfiException.InvalidArgument("参数无效：Cookie 包含非法字符")
+        try {
+            gw.loginWithCookie("SESSDATA=bad_tok", "", "")
+            fail("Expected InvalidArgument")
+        } catch (err: BiliWaveCoreException) {
+            assertEquals(CoreErrorKind.INVALID_ARGUMENT, err.kind)
+            assertEquals(0, offlineSaveCalls)
+        }
+
+        // 3. RateLimited -> throws with CoreErrorKind.RATE_LIMITED, never falls back offline
+        remoteError = FfiException.RateLimited("触发风控 (-412)")
+        try {
+            gw.loginWithCookie("SESSDATA=risk_tok", "", "")
+            fail("Expected RateLimited")
+        } catch (err: BiliWaveCoreException) {
+            assertEquals(CoreErrorKind.RATE_LIMITED, err.kind)
+            assertEquals(0, offlineSaveCalls)
+        }
+
+        // 4. Network -> falls back cleanly to verify_remote=false offline save
+        remoteError = FfiException.Network("[network timeout] dns failed")
+        val settings = gw.loginWithCookie("SESSDATA=offline_sess", "", "")
+        assertTrue(settings.hasCookie)
+        assertEquals(1, offlineSaveCalls)
+    }
+
+    @Test
+    fun wave2bFfiPayloadsDecodeCorruptStatePreviewStreamExactExpiryIsCustomAndSanitizedImportV2() = runTest {
+        val credStore = AndroidKeystoreCredentialStore(InMemoryEncryptedStorage(), InMemoryAesGcmCipherBackend())
+        var capturedImportMode = ""
+        val exactDeadline = 1_900_000_123L
+        val fakeNative = fakeFfiCore { method, args ->
+            when (method) {
+                "coreVersion" -> "biliwave-core 3.2.1 (test)"
+                "setCredentials" -> Unit
+                "loadLibraryJson" -> """
+                    {
+                      "tracks": [],
+                      "playlists": [],
+                      "settings": {},
+                      "cacheStats": { "cachedCount": 0, "cachedBytes": 0 },
+                      "degradedFromCorrupt": true,
+                      "corruptBackupPath": "/data/files/library.json.corrupt.1766000000"
+                    }
+                """.trimIndent()
+                "acknowledgeCorruptResetJson" -> """
+                    {
+                      "tracks": [],
+                      "playlists": [],
+                      "settings": {},
+                      "cacheStats": { "cachedCount": 0, "cachedBytes": 0 },
+                      "degradedFromCorrupt": false,
+                      "corruptBackupPath": "/data/files/library.json.corrupt.1766000000"
+                    }
+                """.trimIndent()
+                "resolveAudioStreamFreshJson" -> """
+                    {
+                      "trackId": "tr_vip",
+                      "url": "https://upos-sz-mirrorcos.bilivideo.com/trial.m4s?deadline=$exactDeadline",
+                      "backupUrls": ["https://backup.bilivideo.com/trial.m4s"],
+                      "mimeType": "audio/mp4",
+                      "qualityLabel": "192K AAC",
+                      "isLocalFile": false,
+                      "headers": { "Referer": "https://www.bilibili.com/" },
+                      "expiresAtEpochSec": $exactDeadline,
+                      "qualities": [{ "qn": 80, "label": "1080P 高清", "vip": false }],
+                      "activeQn": 80,
+                      "hasFlac": true,
+                      "bitrate": 192,
+                      "codecs": "ec-3",
+                      "isPreview": true,
+                      "timelengthMs": 45000
+                    }
+                """.trimIndent()
+                "getLyricsJson" -> """
+                    {
+                      "trackId": "tr_vip",
+                      "source": "网易云音乐",
+                      "offsetSec": 0.5,
+                      "isCustom": true,
+                      "lines": [{ "timeSec": 1.0, "text": "手选歌词", "trans": "Chosen lyric" }]
+                    }
+                """.trimIndent()
+                "importSanitizedLibraryV2Json" -> {
+                    capturedImportMode = args[1] as String
+                    """
+                    {
+                      "tracks": [{ "id": "tr_1", "bvid": "BV1TEST", "title": "合并曲目", "artist": "UP" }],
+                      "playlists": [{ "id": "pl_1", "name": "合并歌单", "trackIds": ["tr_1"] }],
+                      "settings": {},
+                      "cacheStats": { "cachedCount": 0, "cachedBytes": 0 },
+                      "degradedFromCorrupt": false,
+                      "report": {
+                        "mode": "$capturedImportMode",
+                        "importedTracks": 1,
+                        "skippedDeadLocalTracks": 2,
+                        "importedPlaylists": 1,
+                        "orphanLocalFiles": ["/data/local_audio/old.mp3"],
+                        "cleanedOrphanLocalFiles": 1
+                      }
+                    }
+                    """.trimIndent()
+                }
+                "importTracksV2Json" -> """
+                    {
+                      "added": [{ "id": "tr_new", "bvid": "BV1NEW", "title": "新曲目", "artist": "UP" }],
+                      "playlist": { "id": "pl_new", "name": "新歌单", "trackIds": ["tr_new"] }
+                    }
+                """.trimIndent()
+                "cleanTrackNamesByIdsJson" -> """
+                    {
+                      "cleaned": 1,
+                      "tracks": [{ "id": "tr_new", "bvid": "BV1NEW", "title": "清洗后", "artist": "UP" }]
+                    }
+                """.trimIndent()
+                else -> error("Unexpected FFI call: $method")
+            }
+        }
+        val gw = UniffiCoreGateway(
+            credentialStore = credStore,
+            fallback = LocalDemoCoreGateway(credStore, seedDemoTracksIfEmpty = false),
+            allowFallbackOnNativeFailure = false,
+            nativeCoreFactory = { _, _ -> fakeNative },
+        )
+        gw.initPaths("/tmp/data", "/tmp/cache")
+
+        // BW-002
+        val corruptSnap = gw.loadLibrary()
+        assertTrue(corruptSnap.degradedFromCorrupt)
+        assertEquals("/data/files/library.json.corrupt.1766000000", corruptSnap.corruptBackupPath)
+        val unlockedSnap = gw.acknowledgeCorruptReset()
+        assertFalse(unlockedSnap.degradedFromCorrupt)
+        assertEquals("/data/files/library.json.corrupt.1766000000", unlockedSnap.corruptBackupPath)
+
+        // BW-004, BW-013, BW-018, BW-056
+        val stream = gw.resolveAudioStream("tr_vip", forceRefresh = true)
+        assertEquals(exactDeadline, stream.expiresAtEpochSec)
+        assertTrue(stream.isPreview)
+        assertEquals(45_000L, stream.timelengthMs)
+        assertEquals("ec-3", stream.codecs)
+        assertEquals(80, stream.activeQn)
+        assertTrue(stream.hasFlac)
+        assertEquals(192L, stream.bitrate)
+        assertEquals(1, stream.qualities.size)
+
+        // BW-016
+        val lyrics = gw.getLyrics("tr_vip")
+        assertTrue(lyrics.isCustom)
+        assertEquals("网易云音乐", lyrics.source)
+
+        // BW-019
+        val mergedSnap = gw.importSanitizedLibraryJson("""{"version":1,"tracks":[],"playlists":[]}""", LibraryImportMode.MERGE)
+        assertEquals("merge", capturedImportMode)
+        assertEquals(1, mergedSnap.tracks.size)
+        val report = mergedSnap.importReport
+        assertNotNull(report)
+        assertEquals("merge", report!!.mode)
+        assertEquals(2, report.skippedDeadLocalTracks)
+        assertEquals(1, report.cleanedOrphanLocalFiles)
+
+        // BW-056 exports
+        val importV2 = gw.importTracksV2(listOf(TrackImportInput(bvid = "BV1NEW", title = "新曲目")), newPlaylistName = "新歌单")
+        assertEquals("tr_new", importV2.added.single().id)
+        assertEquals("pl_new", importV2.playlist?.id)
+
+        val cleaned = gw.cleanTrackNamesByIds(listOf("tr_new"))
+        assertEquals(1, cleaned.cleaned)
+        assertEquals("清洗后", cleaned.tracks.single().title)
     }
 
     @Test

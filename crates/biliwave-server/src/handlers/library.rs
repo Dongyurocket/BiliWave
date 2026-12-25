@@ -52,6 +52,38 @@ pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
     }))
 }
 
+/// 以单次 `read_dir` 生成文件名集合，替代每曲目多次同步 `stat`（`BW-062`）。
+fn cached_audio_names_from_dir(dir: &FsPath) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() && meta.len() > 4096 {
+            names.insert(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    names
+}
+
+fn cached_audio_name_matches(names: &HashSet<String>, track: &Track) -> bool {
+    let mut keys = [track.id.as_str(), track.cache_key.as_deref().unwrap_or("")];
+    for key in keys.iter_mut() {
+        if key.is_empty() {
+            continue;
+        }
+        for ext in biliwave_core::cache::AUDIO_CACHE_EXTENSIONS {
+            if names.contains(&format!("{key}{ext}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `GET /api/library`：返回脱敏设置、曲目（带缓存状态）、歌单与损坏降级保护状态（`CD-05`）。
 pub(crate) async fn get_library(State(state): State<Arc<AppState>>) -> Response {
     let (tracks, playlists, degraded_from_corrupt, corrupt_backup_path) = {
@@ -65,7 +97,24 @@ pub(crate) async fn get_library(State(state): State<Arc<AppState>>) -> Response 
                 .map(|path| path.to_string_lossy().to_string()),
         )
     };
-    let enriched: Vec<EnrichedTrack> = tracks.iter().map(|track| state.enrich_track(track)).collect();
+    // BW-062：单次 read_dir 在 spawn_blocking 中建立文件名 HashSet，消除 8N 次 Tokio 线程同步 stat。
+    let cache_for_names = state.cache.clone();
+    let cached_audio_names = tokio::task::spawn_blocking(move || {
+        cached_audio_names_from_dir(cache_for_names.audio_dir())
+    })
+    .await
+    .unwrap_or_default();
+    let enriched: Vec<EnrichedTrack> = tracks
+        .iter()
+        .map(|track| {
+            let cached = if track.source == "local" {
+                track.is_cached(&state.cache)
+            } else {
+                cached_audio_name_matches(&cached_audio_names, track)
+            };
+            EnrichedTrack::from_track(track, cached, state.is_caching(track.effective_cache_key()))
+        })
+        .collect();
     let settings = state.settings_view();
     let cache = state.cache.compute_cache_stats();
     json_response(json!({
@@ -108,6 +157,13 @@ pub(crate) async fn ups_add(State(state): State<Arc<AppState>>, body: Bytes) -> 
 
     let ups = {
         let mut store = lock_unpoison(&state.store);
+        // BW-096：上锁后二次去重，防止并发 POST /api/ups 穿透释放锁前的预检。
+        if store.settings().priority_ups.iter().any(|up| up.mid == mid) {
+            return json_response(json!({
+                "priorityUps": store.settings().priority_ups.clone(),
+                "message": "该 UP 已在聚合列表中",
+            }));
+        }
         let settings = &mut store.document_mut().settings;
         settings.priority_ups.push(PriorityUp {
             mid,
@@ -276,41 +332,8 @@ pub(crate) async fn import_tracks(
                 tasks.spawn(async move {
                     let _permit = sem_clone.acquire_owned().await;
                     if let Ok(view) = bili.resolve_view(Some(&item.bvid), None, &eff).await {
-                        if let Some(first) = view.items.into_iter().next() {
-                            let preserve_page =
-                                item.collection_id.is_some() && item.page > 1;
-                            let prev_album = item.album.clone();
-                            item.source = first.source;
-                            item.bvid = first.bvid;
-                            item.cid = first.cid;
-                            if !preserve_page {
-                                item.page = first.page;
-                            }
-                            if item.title.is_empty() || item.title == "Untitled" {
-                                item.title = first.title;
-                            } else if item.collection_id.is_none() {
-                                item.title = first.title;
-                            }
-                            if item.artist.is_empty() || item.artist == "Unknown" {
-                                item.artist = first.artist;
-                            } else if item.collection_id.is_none() {
-                                item.artist = first.artist;
-                            }
-                            item.album = if !prev_album.trim().is_empty() {
-                                prev_album
-                            } else {
-                                first.album.unwrap_or_default()
-                            };
-                            if item.cover.is_empty() || item.collection_id.is_none() {
-                                item.cover = first.cover;
-                            }
-                            if item.duration <= 0 || item.collection_id.is_none() {
-                                item.duration = first.duration;
-                            }
-                            if item.source_url.is_empty() || item.collection_id.is_none() {
-                                item.source_url = first.source_url;
-                            }
-                        }
+                        // BW-053：与 FFI 共用核心统一 `cid` 补齐逻辑（按 `item.page` 精确匹配分 P）。
+                        let _ = biliwave_core::apply_cid_backfill(&mut item, &view.items);
                     }
                     (idx, item)
                 });
@@ -368,6 +391,22 @@ pub(crate) async fn upload_local(
 ) -> Response {
     let mut pending_tracks: Vec<Track> = Vec::new();
     let mut written_paths: Vec<PathBuf> = Vec::new();
+    let mut duplicate_files: Vec<String> = Vec::new();
+    // BW-068：现有本地音频的内容哈希，用于重复本地导入检测（同内容重复导入给出明确提示）。
+    let mut existing_local_hashes: HashSet<String> = HashSet::new();
+    {
+        let store = lock_unpoison(&state.store);
+        for existing in store.tracks() {
+            if existing.source != "local" {
+                continue;
+            }
+            if let Some(local_path) = existing.local_path.as_deref() {
+                if let Ok(hash) = biliwave_core::update::sha256_file_hex(FsPath::new(local_path)) {
+                    existing_local_hashes.insert(hash);
+                }
+            }
+        }
+    }
     loop {
         let mut field = match multipart.next_field().await {
             Ok(Some(field)) => field,
@@ -456,34 +495,45 @@ pub(crate) async fn upload_local(
             rollback_uploaded_files(&written_paths).await;
             return error_response(StatusCode::BAD_REQUEST, "上传的音频文件不能为空");
         }
+        let uploaded_hash = biliwave_core::update::sha256_file_hex(&dest).unwrap_or_default();
+        if !uploaded_hash.is_empty() && existing_local_hashes.contains(&uploaded_hash) {
+            duplicate_files.push(filename.clone());
+            let _ = tokio::fs::remove_file(&dest).await;
+            written_paths.pop();
+            continue;
+        }
+        if !uploaded_hash.is_empty() {
+            existing_local_hashes.insert(uploaded_hash);
+        }
 
         let stem = FsPath::new(&filename)
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())
             .unwrap_or_else(|| filename.clone());
-        let mut track = Track::default();
-        track.id = tid;
-        track.source = "local".to_string();
-        track.bvid = String::new();
-        track.cid = 0;
-        track.page = 1;
-        track.title = stem;
-        track.artist = "本地音乐".to_string();
-        track.album = String::new();
-        track.cover = String::new();
-        track.duration = 0;
-        track.source_url = String::new();
-        track.favorite = false;
-        track.trim_start = 0.0;
-        track.trim_end = 0.0;
-        track.play_count = 0;
-        track.added_at = unix_now();
-        track.local_path = Some(dest.to_string_lossy().to_string());
-        track.cache_key = None;
-        track.is_chapter = None;
-        track.lyric_offset = None;
-        track.quality = None;
-        track.extra = BTreeMap::new();
+        let track = Track {
+            id: tid,
+            source: "local".to_string(),
+            bvid: String::new(),
+            cid: 0,
+            page: 1,
+            title: stem,
+            artist: "本地音乐".to_string(),
+            album: String::new(),
+            cover: String::new(),
+            duration: 0,
+            source_url: String::new(),
+            favorite: false,
+            trim_start: 0.0,
+            trim_end: 0.0,
+            play_count: 0,
+            added_at: unix_now(),
+            local_path: Some(dest.to_string_lossy().to_string()),
+            cache_key: None,
+            is_chapter: None,
+            lyric_offset: None,
+            quality: None,
+            extra: BTreeMap::new(),
+        };
         pending_tracks.push(track);
     }
 
@@ -519,7 +569,11 @@ pub(crate) async fn upload_local(
         .iter()
         .map(|track| state.enrich_track(track))
         .collect();
-    json_response(json!({ "added": added }))
+    json_response(json!({
+        "added": added,
+        "duplicateCount": duplicate_files.len(),
+        "duplicates": duplicate_files,
+    }))
 }
 
 /// `PATCH /api/tracks/{id}`：按白名单更新曲目字段。
@@ -706,8 +760,11 @@ pub(crate) async fn delete_track(
         (track, active_keys)
     };
 
-    // 取消该曲目可能的在途后台下载，防止删曲后落盘孤儿缓存（CD-10）。
-    state.invalidate_cache_downloads();
+    // BW-057：只取消该曲目自己的、无其他曲目共享的在途后台下载，绝不误杀其他曲目缓存。
+    let removed_cache_key = removed_track.effective_cache_key().to_string();
+    if !active_cache_keys.contains(&removed_cache_key) {
+        state.cancel_cache_download_for_key(&removed_cache_key);
+    }
 
     let local_path = if removed_track.source == "local" {
         removed_track
@@ -910,6 +967,7 @@ pub(crate) async fn patch_settings(
                 return core_error_response(&err);
             }
         }
+        let was_dirty = store.is_dirty();
         let prev_settings = store.settings().clone();
         if clear_ytdlp_path && store.settings().extra.contains_key("ytDlpPath") {
             store.document_mut().settings.extra.remove("ytDlpPath");
@@ -920,6 +978,8 @@ pub(crate) async fn patch_settings(
                 Err(err) => {
                     if clear_ytdlp_path {
                         store.document_mut().settings = prev_settings;
+                        // BW-058：恢复 document_mut 置上的脏标记，避免回滚后仍被当作脏数据刷盘。
+                        store.set_dirty(was_dirty);
                     }
                     return core_error_response(&err);
                 }

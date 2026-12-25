@@ -12,13 +12,13 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{delete, get, patch, post};
 use axum::Router;
-use biliwave_core::CoreError;
+use biliwave_core::{CoreError, LibraryImportMode, SanitizedImportReport};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ServerConfig;
 use crate::handlers;
-use crate::state::AppState;
+use crate::state::{lock_unpoison, AppState};
 use crate::token::SessionToken;
 
 /// 上传本地音频路由的请求体上限（200 MB，对齐基线 `client_max_size`）。
@@ -237,6 +237,31 @@ impl ServerHandle {
     /// 当前会话令牌的十六进制文本（供宿主注入 WebView；调用方避免写入日志）。
     pub fn session_token_hex(&self) -> String {
         self.inner.token.to_hex()
+    }
+
+    /// 将内存曲库中尚未落盘的变更原子刷盘，但**不停止**本地服务（`BW-006`）。
+    ///
+    /// 供 Windows 更新启动器在 `Command::spawn()` 之前预刷盘：即使随后 UAC 取消导致
+    /// `spawn()` 失败，内嵌服务仍保持可响应，用户也不会丢失未刷盘编辑态。
+    pub fn flush_library(&self) -> Result<(), CoreError> {
+        self.inner.state.save_library_if_dirty().map(|_| ())
+    }
+
+    /// 导出完全脱敏的 `library.json` v1 JSON 文本（`BW-019`）。
+    pub fn export_sanitized_library(&self) -> Result<String, CoreError> {
+        let store = lock_unpoison(&self.inner.state.store);
+        store.export_sanitized_library()
+    }
+
+    /// 导入脱敏 `library.json` v1 备份（`replace` / `merge`），返回导入报告（`BW-019`）。
+    pub fn import_sanitized_library(
+        &self,
+        raw_json: &str,
+        mode: &str,
+    ) -> Result<SanitizedImportReport, CoreError> {
+        let import_mode = LibraryImportMode::parse(mode)?;
+        let mut store = lock_unpoison(&self.inner.state.store);
+        store.import_sanitized_library(raw_json, import_mode, &self.inner.state.cache)
     }
 
     /// 触发优雅退出：停止接收新连接、取消后台缓存与在途代理流，并按脏标记刷盘曲库。

@@ -1,8 +1,6 @@
 //! 媒体缓存管理：缓存命中查找、容量统计、LRU 限额淘汰与清理。
 //!
-//! 行为与只读基线 `server.py` 中 `get_cached_audio_path`、`get_cached_cover_path`、
-//! `enforce_cache_limit`、`compute_cache_stats` 与 `handle_cache_clear` 保持一致。
-//! 本模块不持有全局锁，调用方（本地服务或未来移动端）负责串行化写操作。
+//! 本模块不持有全局锁，调用方（本地服务或移动端）负责串行化写操作。
 
 use std::collections::HashSet;
 use std::fs;
@@ -14,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::paths::AppPaths;
 
 /// 音频缓存文件可接受的扩展名顺序。
-pub const AUDIO_CACHE_EXTENSIONS: [&str; 8] = [
+pub const AUDIO_CACHE_EXTENSIONS: [&str; 9] = [
     ".hires.m4a",
     ".m4a",
     ".mp3",
@@ -23,6 +21,7 @@ pub const AUDIO_CACHE_EXTENSIONS: [&str; 8] = [
     ".ogg",
     ".webm",
     ".aac",
+    ".mp4",
 ];
 
 /// 封面缓存文件可接受的扩展名顺序。
@@ -39,6 +38,15 @@ pub const DEFAULT_LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(300);
 
 /// 启动清理孤儿 `.part` 临时文件的默认陈旧阈值：1 小时。
 pub const DEFAULT_ORPHAN_PART_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// 手动清空音频缓存时保护活跃在途 `.part` 下载文件的默认窗口：5 分钟（`BW-023`）。
+pub const DEFAULT_ACTIVE_PART_PROTECT_AGE: Duration = Duration::from_secs(300);
+
+/// 封面缓存默认 LRU 容量上限：100 MB（`BW-023`）。
+pub const DEFAULT_MAX_COVER_CACHE_MB: i64 = 100;
+
+/// 歌词缓存默认 LRU 容量上限：20 MB（`BW-023`，保护 `*.custom.json` 不被淘汰）。
+pub const DEFAULT_MAX_LYRIC_CACHE_MB: i64 = 20;
 
 /// 校验 `track_id` 或 `cache_key` 是否为安全的文件名主干（核心层路径穿越纵深防御，`CD-04`）。
 ///
@@ -324,51 +332,79 @@ impl CacheManager {
         stats
     }
 
-    /// 按容量上限（MB）淘汰音频缓存。
+    /// 按容量上限（MB）淘汰音频缓存，并顺带将封面（100 MB）与歌词（20 MB）纳入 LRU 治理。
     ///
     /// - `max_cache_mb == 0`：删除音频缓存目录下全部非 `.part` 普通文件；
-    /// - `max_cache_mb < 0`：不限制，直接返回；
+    /// - `max_cache_mb < 0`：不限制音频缓存，直接返回；
     /// - `max_cache_mb > 0`：按修改时间从新到旧保留文件，允许单个最新文件
-    ///   在不超过上限 1.5 倍时单独保留（与基线保持一致）。
+    ///   在不超过上限 1.5 倍时单独保留。
     pub fn enforce_cache_limit(&self, max_cache_mb: i64) {
         if max_cache_mb < 0 {
             return;
         }
-        if max_cache_mb == 0 {
-            for entry in list_regular_files(&self.audio_dir, false) {
-                let _ = fs::remove_file(&entry.path);
-            }
-            return;
-        }
-
-        let limit_bytes = (max_cache_mb as u64).saturating_mul(1024 * 1024);
-        let single_file_limit = (limit_bytes as f64 * 1.5) as u64;
-
-        let mut files = list_regular_files(&self.audio_dir, false);
-        // 修改时间降序：最新的文件优先保留；时间相同保持目录遍历的稳定顺序。
-        files.sort_by(|a, b| b.modified.cmp(&a.modified));
-
-        let mut total: u64 = 0;
-        for entry in files {
-            let size = entry.size;
-            let keep = total.saturating_add(size) <= limit_bytes
-                || (total == 0 && size <= single_file_limit);
-            if keep {
-                total = total.saturating_add(size);
-            } else {
-                let _ = fs::remove_file(&entry.path);
-            }
-        }
+        enforce_dir_lru_limit(&self.audio_dir, max_cache_mb, true, |_| false);
+        self.enforce_aux_cache_limits();
     }
 
-    /// 清空音频缓存目录下全部普通文件（含 `.part` 临时文件），返回最新统计。
+    /// 按容量上限（MB）执行封面缓存目录 LRU 淘汰（默认 100 MB，跳过 `.part`）。
+    pub fn enforce_cover_cache_limit(&self, max_cover_mb: i64) {
+        if max_cover_mb < 0 {
+            return;
+        }
+        enforce_dir_lru_limit(&self.cover_dir, max_cover_mb, false, |_| false);
+    }
+
+    /// 按容量上限（MB）执行歌词缓存目录 LRU 淘汰（默认 20 MB，跳过 `.part` 且保护 `*.custom.json` 用户自定义歌词）。
+    pub fn enforce_lyric_cache_limit(&self, max_lyric_mb: i64) {
+        if max_lyric_mb < 0 {
+            return;
+        }
+        enforce_dir_lru_limit(&self.lyric_dir, max_lyric_mb, false, |path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".custom.json"))
+        });
+    }
+
+    /// 执行封面（100 MB）与歌词（20 MB）辅助缓存的默认容量上限淘汰。
+    pub fn enforce_aux_cache_limits(&self) {
+        self.enforce_cover_cache_limit(DEFAULT_MAX_COVER_CACHE_MB);
+        self.enforce_lyric_cache_limit(DEFAULT_MAX_LYRIC_CACHE_MB);
+    }
+
+    /// 清空音频缓存目录下普通文件，保护近 5 分钟内活跃写入的 `.part` 临时文件（`BW-023`），返回最新统计。
     pub fn clear_audio_cache(&self) -> CacheStats {
+        self.clear_audio_cache_with_part_protect_age(DEFAULT_ACTIVE_PART_PROTECT_AGE)
+    }
+
+    /// 清空音频缓存目录，跳过修改时间在 `active_part_protect_age` 之内的活跃 `.part` 文件。
+    pub fn clear_audio_cache_with_part_protect_age(
+        &self,
+        active_part_protect_age: Duration,
+    ) -> CacheStats {
+        let now = SystemTime::now();
         if let Ok(entries) = fs::read_dir(&self.audio_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if is_regular_file(&path) {
-                    let _ = fs::remove_file(&path);
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
                 }
+                let is_part = entry.file_name().to_string_lossy().ends_with(".part");
+                if is_part && !active_part_protect_age.is_zero() {
+                    let is_active = meta
+                        .modified()
+                        .ok()
+                        .and_then(|modified| now.duration_since(modified).ok())
+                        .map(|age| age < active_part_protect_age)
+                        .unwrap_or(true);
+                    if is_active {
+                        continue;
+                    }
+                }
+                let _ = fs::remove_file(&path);
             }
         }
         self.compute_cache_stats()
@@ -457,10 +493,44 @@ pub fn resolve_managed_local_path(local_path: &str, managed_dir: &Path) -> Optio
     Some(canonical_file)
 }
 
-fn is_regular_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.is_file())
-        .unwrap_or(false)
+fn enforce_dir_lru_limit<F>(dir: &Path, max_mb: i64, allow_single_oversize: bool, is_protected: F)
+where
+    F: Fn(&Path) -> bool,
+{
+    if max_mb == 0 {
+        for entry in list_regular_files(dir, false) {
+            if !is_protected(&entry.path) {
+                let _ = fs::remove_file(&entry.path);
+            }
+        }
+        return;
+    }
+
+    let limit_bytes = (max_mb as u64).saturating_mul(1024 * 1024);
+    let single_file_limit = if allow_single_oversize {
+        (limit_bytes as f64 * 1.5) as u64
+    } else {
+        limit_bytes
+    };
+
+    let mut files = list_regular_files(dir, false);
+    // 修改时间降序：最新的文件优先保留；时间相同保持目录遍历的稳定顺序。
+    files.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
+
+    let mut total: u64 = 0;
+    for entry in files {
+        if is_protected(&entry.path) {
+            continue;
+        }
+        let size = entry.size;
+        let keep = total.saturating_add(size) <= limit_bytes
+            || (allow_single_oversize && total == 0 && size <= single_file_limit);
+        if keep {
+            total = total.saturating_add(size);
+        } else {
+            let _ = fs::remove_file(&entry.path);
+        }
+    }
 }
 
 fn is_regular_file_larger_than(path: &Path, threshold: u64) -> bool {
@@ -701,15 +771,22 @@ mod tests {
     }
 
     #[test]
-    fn clear_audio_cache_removes_parts_but_keeps_other_dirs() {
+    fn clear_audio_cache_protects_active_parts_removes_stale_parts_and_keeps_other_dirs() {
         let (_tmp, _paths, cache) = make_cache("cache-clear");
+        let now_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let audio_file = cache.audio_dir().join("tr_a.m4a");
-        let part_file = cache.audio_dir().join("tr_a.m4a.part");
+        let active_part = cache.audio_dir().join("tr_active.m4a.part");
+        let stale_part = cache.audio_dir().join("tr_stale.m4a.part");
         let nested_file = cache.audio_dir().join("nested").join("keep.m4a");
         let cover_file = cache.cover_dir().join("tr_a.jpg");
         let lyric_file = cache.lyric_dir().join("tr_a.json");
         write_bytes(&audio_file, 128);
-        write_bytes(&part_file, 8);
+        write_bytes(&active_part, 8);
+        write_bytes(&stale_part, 8);
+        set_mtime(&stale_part, now_secs.saturating_sub(600));
         write_bytes(&nested_file, 128);
         write_bytes(&cover_file, 512);
         write_bytes(&lyric_file, 64);
@@ -717,10 +794,41 @@ mod tests {
         let stats = cache.clear_audio_cache();
         assert_eq!(stats, CacheStats::default());
         assert!(!audio_file.exists());
-        assert!(!part_file.exists());
+        assert!(active_part.exists(), "5 分钟内活跃 .part 不应被清缓存误删");
+        assert!(!stale_part.exists(), "超过 5 分钟陈旧 .part 应被清理");
         assert!(nested_file.exists(), "非顶层目录文件不应被递归删除");
         assert!(cover_file.exists(), "封面缓存不应被音频清理删除");
         assert!(lyric_file.exists(), "歌词缓存不应被音频清理删除");
+    }
+
+    #[test]
+    fn bw023_cover_and_lyric_lru_caps_evict_oldest_and_protect_custom_lyrics() {
+        let (_tmp, _paths, cache) = make_cache("cache-aux-lru");
+        let base = 1_700_000_000u64;
+
+        let old_cover = cache.cover_dir().join("old.jpg");
+        let new_cover = cache.cover_dir().join("new.jpg");
+        write_bytes(&old_cover, 700_000);
+        set_mtime(&old_cover, base + 100);
+        write_bytes(&new_cover, 600_000);
+        set_mtime(&new_cover, base + 200);
+        cache.enforce_cover_cache_limit(1);
+        assert!(!old_cover.exists(), "超 1MB 时最旧封面应被淘汰");
+        assert!(new_cover.exists(), "最新封面应被保留");
+
+        let old_lyric = cache.lyric_dir().join("old.json");
+        let new_lyric = cache.lyric_dir().join("new.json");
+        let custom_lyric = cache.lyric_dir().join("mine.custom.json");
+        write_bytes(&old_lyric, 700_000);
+        set_mtime(&old_lyric, base + 100);
+        write_bytes(&custom_lyric, 700_000);
+        set_mtime(&custom_lyric, base + 50);
+        write_bytes(&new_lyric, 600_000);
+        set_mtime(&new_lyric, base + 200);
+        cache.enforce_lyric_cache_limit(1);
+        assert!(!old_lyric.exists(), "超限时旧自动歌词应被淘汰");
+        assert!(new_lyric.exists(), "最新自动歌词应被保留");
+        assert!(custom_lyric.exists(), "用户自定义 .custom.json 歌词不得被 LRU 淘汰");
     }
 
     #[test]
@@ -923,5 +1031,37 @@ mod tests {
         assert!(decoy_audio.exists(), "路径穿越绝不得删除上级目录音频");
         assert!(decoy_cover.exists(), "路径穿越绝不得删除上级目录封面");
         assert!(decoy_lyric.exists(), "路径穿越绝不得删除上级目录歌词");
+    }
+
+    #[test]
+    fn d01_mp4_audio_cache_variant_is_discovered_removed_and_cleared() {
+        let (_tmp, _paths, cache) = make_cache("cache-mp4-ext");
+        assert!(AUDIO_CACHE_EXTENSIONS.contains(&".mp4"));
+
+        let mp4 = cache.audio_dir().join("tr_durl.mp4");
+        write_bytes(&mp4, 8192);
+        assert_eq!(
+            cache.get_cached_audio_path("tr_durl", None),
+            Some(mp4.clone()),
+            ".mp4 回退缓存必须可被 get_cached_audio_path 命中"
+        );
+        assert_eq!(cache.compute_cache_stats().cached_count, 1);
+
+        // 纯音频 .m4a 存在时优先于 .mp4。
+        let m4a = cache.audio_dir().join("tr_durl.m4a");
+        write_bytes(&m4a, 8192);
+        assert_eq!(cache.get_cached_audio_path("tr_durl", None), Some(m4a.clone()));
+
+        // 删除曲目时 remove_audio_variants 同步清理 .mp4 与 .m4a。
+        cache.cleanup_track_files("tr_durl", None, None);
+        assert!(!mp4.exists(), "cleanup_track_files 必须清理 .mp4 缓存文件");
+        assert!(!m4a.exists());
+
+        // 清空音频缓存同样清理 .mp4。
+        let mp4_clear = cache.audio_dir().join("tr_durl2.mp4");
+        write_bytes(&mp4_clear, 8192);
+        let stats = cache.clear_audio_cache();
+        assert!(!mp4_clear.exists());
+        assert_eq!(stats.cached_count, 0);
     }
 }

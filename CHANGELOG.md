@@ -6,6 +6,40 @@
 
 ---
 
+## [3.3.0] - 2026-12-25
+
+基于 [BiliWave v3.2.1 跨平台全栈深度审计与系统性优化总计划](doc/plan/2026-12-25-cross-platform-deep-audit-and-optimization-plan.md)（`D-01`–`D-08` 全选推荐方案 A），完成 Batch O1–O6 全部 **107 项问题**治理、双端未登录+已登录态 175 张实机/模拟器高清复拍验收及全仓自动化门禁升级：
+
+### Added
+- **桌面端浅色 / 跟随系统主题与跨端能力对齐**：
+  - 桌面端新增完整浅色（`light`）与跟随系统（`system`）主题令牌，支持原生窗口标题栏同步（Tauri `set_window_theme`）并全面修复登录态弹窗、收藏夹、追更批量导入与窄窗底栏的高对比度呈现。
+  - 将脱敏 `library.json` 导出/恢复（支持「合并 / 覆盖」双模式、自动过滤死本地曲目、尊重空 `priorityUps` 与清理孤儿文件）下沉 `biliwave-core`，桌面端通过 Tauri Commands（零新增 HTTP 路由）补齐设置页备份入口，Android 端同步开放合并/覆盖模式切换。
+  - 桌面端新增播放队列冷启动轻量快照持久化（`localStorage` 就绪暂停态恢复）、打开数据/缓存目录 Tauri Commands、离线重试与本地 `.lrc`/`.srt` 导入导出，以及空闲态暂停背景大光球低功耗优化。
+- **Android 端能力对齐、损坏自愈与无障碍升级**：
+  - 暴露 `degradedFromCorrupt` 状态与 `acknowledge_corrupt_reset_json`，新增曲库损坏告警横幅与二次确认解锁重建流程。
+  - 设置页开放 `preferredQn` 4 档音频偏好（含 64K 省流档），发现搜索补齐 `最新发布（pubdate）` 排序；补齐 TalkBack 5 项核心无障碍语义（进度滑轨、Toast `liveRegion`、精选栏嵌套滚动、开关合并焦点与滑动 `customActions`）及单色通知栏品牌图标 `ic_stat_biliwave`。
+- **共享核心与工程防线升级**：
+  - 新增 `biliwave-core::collections` 纯函数合集归组模块统一双端排序/标题/分集前缀口径；新增零依赖 Web 静态卫生测试（`tests/web/test_static_hygiene.mjs`）与零 npm 依赖离线 Chromium CDP 浏览器级 E2E 套件（`tests/web/e2e_desktop_smoke.mjs`，7 场景 39 断言）。
+  - `.github/workflows/ci.yml` 与 `release.yml` 接入严格 `cargo clippy -- -D warnings`、PR 阶段 `uniffi-bindgen` 新鲜度校验、macOS `cargo test --workspace` 与 Windows `verify_windows.ps1` 验收门禁。
+
+### Fixed
+- **跨端共享核心与 FFI 关键修复（`Batch O1` + 登录态热修）**：
+  - **修复 WBI 空格编码 P0**：`wbi.rs` 切换为 RFC 3986 `%20` 编码并显式识别 `v_voucher` 风控，根治三端 `Hi-Res` / `翻唱` / `歌单` 推荐频道与全部含空格搜索词返回空态。
+  - **修复付费/大会员/充电专属试看流污染缓存 P0**：识别 `is_preview`、`vhead`、`is_upower_preview` 及单段 `durl`/`dash` 时长截断试看流（如 2 小时充电专属视频返 5 分钟 `.mp4` 试看），双端跳过离线缓存写入、前端禁止覆写原时长、Android 展示清晰试看提示；同步将 `.mp4` 纳入 `AUDIO_CACHE_EXTENSIONS`。
+  - **修复 `LibraryStore` 写失败无回滚 P0**：8 个核心写方法及 `handlers/auth.rs` 统一走 `mutate_and_save` 事务回滚；FFI 强制启用明文凭据剥离，升级 10 变体结构化 `FfiError` 与 `lock_unpoison`，精确对齐 `expiresAtEpochSec`（CDN `deadline=`），歌词暴露 `isCustom` 并修复 `[offset:]`/双语粘贴/字幕超时预算；杜比 `30250` 降级至 192k AAC 之后防无硬解静音；全链路共享 SPI `buvid3`/`buvid4`；多 P 拆章精确取分 P 时长与 `chapter:<cacheKey>`；活跃 `.part` 免误删并补齐封面/歌词 LRU 上限；更新检查补逐跳重定向白名单与异步写盘。
+- **Android 端 6 项 P0、120Hz 流畅度与多级 UI 修复（`Batch O2` / `O4` / `O5`）**：
+  - 根治返回键退回桌面（进程保活）重开后复用过期冷启快照致曲库示空、起播误重置熔断器致 CDN 故障无限切歌、「播完本首」定时永不解除、恢复备份绕过 `LibraryMutationQueue` 快照撕裂、`CollectionProgressStore` 延迟加载早写清空续播断点、以及 `DynamicLruCacheEvictor` 无进展自旋死锁。
+  - 修复冷唤醒 `onPlaybackResumption`、5 秒进度滞后、5xx/429/超时 CDN 备链与 `activeCall.cancel()`、歌单重排防抖、队列 1000 首居中窗口、Keystore `ProviderException` 原子批写入与 `TrackTitles` 误杀 2–4 字短歌名。
+  - `PlayerOverlayHost` 收口单状态机手势并消除上滑卸载中断、修复 `LiveLyricTeaser` 缩词越界崩溃、补全抽屉内联红框报错、队列 72% 展开保证 Undo 可见、60 项批量导入抽屉键盘态防裁切、状态栏避让与深色图标反白、1.3x 字体适配及 120Hz 四大重组热点治理（`DiscoverScreen` 13 MB JIT 尖峰归零）。
+- **桌面端 2 项 P0、安全纵深与多档窗口 UI 修复（`Batch O3` / `O4`）**：
+  - 修复损坏曲库解锁误调不存在的 `BiliWaveModals.confirm` 绕过确认，以及 Windows 更新在 `Command::spawn()` 前提前关服致取消 UAC 变砖。
+  - 加固外部缓存 `SafeDnsResolver` 与容量上限、启用短效路径绑定媒体令牌 `m1.` 与 `blob:` 封面、macOS 凭据存储 Keychain 迁移防误删与 `0600` 原子写、收窄 `opener` 权限；解耦画质与离线缓存、VIP 本地缓存零阻塞秒播、支持 `?retry=1`、修复合集自然播完断点回退、歌单 `Delete` 仅移出歌单、10 处中文 IME 守卫、沉浸舞台切标签隐藏歌词抽屉、试听转正保留码率及 `860×680` 窄窗底栏布局。
+
+### Changed
+- **静态分析清零与测试扩展（`Batch O6`）**：全仓自动化测试增至 **704 项全绿**（Rust 248 + Tauri 38 + Web 88 + Android JVM 316 + Android Compose 仪器 14）+ **39 项离线浏览器 E2E 断言**；Rust 双 Workspace `clippy -- -D warnings` 清零至 **0 警告**；Android Lint 清零至 **0 错误 / 0 未纳管警告**（28 条外部依赖提示纳管于 `lint-baseline.xml`）。
+
+---
+
 ## [3.2.1] - 2026-12-25
 
 基于 [Android 发现页链接入口原地化与收藏夹分类切换修复优化计划](doc/plan/2026-12-25-android-discover-link-and-favorites-fix-plan.md)（`D-01=A`、`D-02=A`、`D-03=A2`、`D-04=A`）完成 Batch F1–F3 修复、全套 UI 回归用例同步与 AVD 双主题实拍验收：

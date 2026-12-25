@@ -32,8 +32,8 @@ class DynamicLruCacheEvictor(
 
     private val lock = Any()
     private val leastRecentlyUsed = TreeSet<CacheSpan> { lhs, rhs ->
-        val d = lhs.lastTouchTimestamp - rhs.lastTouchTimestamp
-        if (d == 0L) lhs.compareTo(rhs) else if (d < 0L) -1 else 1
+        val cmp = lhs.lastTouchTimestamp.compareTo(rhs.lastTouchTimestamp)
+        if (cmp == 0) lhs.compareTo(rhs) else cmp
     }
     private var currentSize: Long = 0L
 
@@ -81,7 +81,12 @@ class DynamicLruCacheEvictor(
     private fun evictCache(cache: Cache, requiredSpace: Long) {
         val limit = maxBytes
         if (limit <= 0L || limit == Long.MAX_VALUE) return
-        while (true) {
+        // BW-012: bounded loop + no-progress guard so a Cache.removeSpan() that silently returns
+        // without calling onSpanRemoved() can never spin forever inside SimpleCache's lock.
+        val maxIterations = synchronized(lock) { leastRecentlyUsed.size }
+        var iterations = 0
+        while (iterations < maxIterations) {
+            iterations++
             val candidate = synchronized(lock) {
                 if (currentSize + requiredSpace <= limit || leastRecentlyUsed.isEmpty()) {
                     null
@@ -89,12 +94,21 @@ class DynamicLruCacheEvictor(
                     leastRecentlyUsed.first()
                 }
             } ?: break
-            runCatching { cache.removeSpan(candidate) }
-                .onFailure {
-                    synchronized(lock) {
-                        leastRecentlyUsed.remove(candidate)
+            val failed = runCatching { cache.removeSpan(candidate) }.isFailure
+            val madeNoProgress = synchronized(lock) {
+                val stillPresent = leastRecentlyUsed.firstOrNull() === candidate
+                if (failed || stillPresent) {
+                    if (leastRecentlyUsed.remove(candidate)) {
+                        currentSize = (currentSize - candidate.length).coerceAtLeast(0L)
                     }
+                    stillPresent && !failed
+                } else {
+                    false
                 }
+            }
+            if (madeNoProgress) {
+                break
+            }
         }
     }
 }

@@ -5,8 +5,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
@@ -17,22 +25,63 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.espresso.Espresso
 import androidx.test.platform.app.InstrumentationRegistry
+import com.biliwave.android.core.LyricLineItem
 import com.biliwave.android.core.TrackItem
 import com.biliwave.android.playback.PlaybackProgressState
 import com.biliwave.android.playback.PlaybackQueue
 import com.biliwave.android.playback.PlaybackUiState
 import com.biliwave.android.ui.BiliWaveUiState
 import com.biliwave.android.ui.components.FullNowPlayingSheet
+import com.biliwave.android.ui.components.MiniPlayerBar
+import com.biliwave.android.ui.components.PlayerOverlayHost
 import com.biliwave.android.ui.screens.LibraryScreen
 import com.biliwave.android.ui.theme.AppThemeMode
 import com.biliwave.android.ui.theme.BiliWaveTheme
 import com.biliwave.android.ui.theme.ThemePreferencesStore
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
+
+@Composable
+private fun RegressionFullNowPlayingSheet(
+    playback: PlaybackUiState,
+    progressStateFlow: StateFlow<PlaybackProgressState>,
+    onDismiss: () -> Unit,
+    sheetNestedScrollConnection: NestedScrollConnection? = null,
+) {
+    FullNowPlayingSheet(
+        playback = playback,
+        progressStateFlow = progressStateFlow,
+        lyricSearchResults = emptyList(),
+        isSearchingLyrics = false,
+        onDismiss = onDismiss,
+        onTogglePlayPause = {},
+        onSkipPrevious = {},
+        onSkipNext = {},
+        onSeekTo = {},
+        onCyclePlayMode = {},
+        onToggleFavorite = {},
+        onOpenQueue = {},
+        onSetPlaybackSpeed = {},
+        onSetSleepTimer = {},
+        onAdjustLyricOffset = {},
+        onResetLyricOffset = {},
+        onSearchLyrics = {},
+        onApplyLyricCandidate = {},
+        onSaveCustomLyrics = {},
+        onDeleteAndRefreshLyrics = {},
+        playlists = emptyList(),
+        onImportCurrentTrack = {},
+        onAddToPlaylist = { _, _ -> },
+        onCreatePlaylistAndAdd = { _, _ -> },
+        onUpdateTrackTrim = { _, _, _ -> },
+        sheetNestedScrollConnection = sheetNestedScrollConnection,
+    )
+}
 
 class BiliWaveUiRegressionTest {
     companion object {
@@ -248,6 +297,7 @@ class LibraryFilterRegressionTest {
 class FullNowPlayingSheetRegressionTest {
     @get:Rule val compose = createComposeRule()
     private var dismissals = 0
+    private val expanded = mutableStateOf(true)
 
     private fun showPlayer() {
         val track = TrackItem(id = "fixture", title = "Offline fixture")
@@ -255,33 +305,23 @@ class FullNowPlayingSheetRegressionTest {
         val progress = MutableStateFlow(PlaybackProgressState())
         compose.setContent {
             BiliWaveTheme {
-                FullNowPlayingSheet(
-                    playback = playback,
-                    progressStateFlow = progress,
-                    lyricSearchResults = emptyList(),
-                    isSearchingLyrics = false,
+                // BW-039 moved vertical sheet drag + PredictiveBackHandler to PlayerOverlayHost;
+                // mount the real unified production host so these tests exercise that path.
+                PlayerOverlayHost(
+                    expanded = expanded.value,
                     // Keep the layer mounted so a reset after the callback is observable.
-                    onDismiss = { dismissals++ },
-                    onTogglePlayPause = {},
-                    onSkipPrevious = {},
-                    onSkipNext = {},
-                    onSeekTo = {},
-                    onCyclePlayMode = {},
-                    onToggleFavorite = {},
-                    onOpenQueue = {},
-                    onSetPlaybackSpeed = {},
-                    onSetSleepTimer = {},
-                    onAdjustLyricOffset = {},
-                    onResetLyricOffset = {},
-                    onSearchLyrics = {},
-                    onApplyLyricCandidate = {},
-                    onSaveCustomLyrics = {},
-                    onDeleteAndRefreshLyrics = {},
-                    playlists = emptyList(),
-                    onImportCurrentTrack = {},
-                    onAddToPlaylist = { _, _ -> },
-                    onCreatePlaylistAndAdd = { _, _ -> },
-                    onUpdateTrackTrim = { _, _, _ -> },
+                    onExpandedChange = { isExpanded -> if (!isExpanded) dismissals++ },
+                    hasTrack = true,
+                    backgroundContent = {},
+                    miniPlayerContent = { _ -> },
+                    fullPlayerContent = { sheetNestedScrollConnection, onCollapse ->
+                        RegressionFullNowPlayingSheet(
+                            playback = playback,
+                            progressStateFlow = progress,
+                            onDismiss = onCollapse,
+                            sheetNestedScrollConnection = sheetNestedScrollConnection,
+                        )
+                    },
                 )
             }
         }
@@ -339,7 +379,9 @@ class FullNowPlayingSheetRegressionTest {
         assertEquals(if (dismiss) 1 else 0, dismissals)
     }
 
-    @Test fun longDragDismissesWithoutSnapBack() = checkDrag(168, dismiss = true)
+    // PlayerOverlayHost uses a 30%-of-container positional threshold (274dp on the test device),
+    // so the long drag must cross it; 168dp (the old standalone-sheet threshold) is only a rebound.
+    @Test fun longDragDismissesWithoutSnapBack() = checkDrag(360, dismiss = true)
 
     @Test fun shortDragReboundsToOrigin() = checkDrag(72, dismiss = false)
 
@@ -360,5 +402,166 @@ class FullNowPlayingSheetRegressionTest {
         assertEquals(0, dismissals)
         Espresso.pressBack()
         compose.runOnIdle { assertEquals(1, dismissals) }
+    }
+}
+
+class PlayerOverlayHostRegressionTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun liveLyricTeaserSurvivesReplacingFifteenLinesAtIndexElevenWithOneLine() {
+        val track = TrackItem(id = "lyric_fixture", title = "Lyric fixture")
+        val fifteen = (0 until 15).map { index ->
+            LyricLineItem(timeSec = index.toDouble(), text = "line-$index")
+        }
+        val playback = mutableStateOf(
+            PlaybackUiState(
+                queue = PlaybackQueue(listOf(track), currentIndex = 0),
+                lyrics = fifteen,
+                lyricSource = "custom",
+            ),
+        )
+        val progress = MutableStateFlow(PlaybackProgressState(activeLyricIndex = 11))
+        compose.setContent {
+            BiliWaveTheme {
+                RegressionFullNowPlayingSheet(
+                    playback = playback.value,
+                    progressStateFlow = progress,
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("line-11").assertIsDisplayed()
+
+        // R-1: save a 1-line custom LRC while the teaser is at lyric index 11. The outgoing
+        // AnimatedContent fade slot must render its captured line, not re-index the shrunken list.
+        playback.value = playback.value.copy(
+            lyrics = listOf(LyricLineItem(timeSec = 0.0, text = "custom one line")),
+        )
+        compose.waitForIdle()
+        compose.onNodeWithText("custom one line").assertIsDisplayed()
+
+        playback.value = playback.value.copy(lyrics = emptyList())
+        compose.waitForIdle()
+        compose.onNodeWithText("轻点查看歌词").assertIsDisplayed()
+    }
+
+    @Test
+    fun miniPlayerSwipeUpSettlesExpandedAndBackCollapsesToMiniPlayer() {
+        val track = TrackItem(id = "swipe_fixture", title = "Swipe fixture")
+        val playback = PlaybackUiState(queue = PlaybackQueue(listOf(track), currentIndex = 0))
+        val progress = MutableStateFlow(PlaybackProgressState())
+        val expanded = mutableStateOf(false)
+        val changes = mutableListOf<Boolean>()
+        compose.setContent {
+            BiliWaveTheme {
+                PlayerOverlayHost(
+                    expanded = expanded.value,
+                    onExpandedChange = { value ->
+                        changes += value
+                        expanded.value = value
+                    },
+                    hasTrack = true,
+                    backgroundContent = {},
+                    miniPlayerContent = { dragMod ->
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+                            MiniPlayerBar(
+                                playback = playback,
+                                progressStateFlow = progress,
+                                onExpand = { expanded.value = true },
+                                onTogglePlayPause = {},
+                                onSkipNext = {},
+                                onOpenQueue = {},
+                                modifier = dragMod,
+                            )
+                        }
+                    },
+                    fullPlayerContent = { _, _ ->
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            Text("Full player fixture")
+                        }
+                    },
+                )
+            }
+        }
+        compose.waitForIdle()
+        assertEquals(false, expanded.value)
+
+        val anchor = compose.onNodeWithText("Swipe fixture").fetchSemanticsNode().boundsInRoot
+        val root = compose.onRoot()
+        val rootHeight = root.fetchSemanticsNode().size.height.toFloat()
+        val start = Offset(anchor.center.x, anchor.center.y)
+        root.performTouchInput {
+            down(start)
+            for (step in 1..20) {
+                moveTo(Offset(start.x, start.y - rootHeight * 0.6f * step / 20f), delayMillis = 16)
+            }
+            up()
+        }
+        compose.waitForIdle()
+
+        // R-2: swipe-up must settle expanded=true (not leave it stuck false), so the
+        // PredictiveBackHandler is live and Back collapses to the MiniPlayer.
+        assertEquals(true, expanded.value)
+        assertTrue(changes.contains(true))
+        compose.onNodeWithText("Full player fixture").assertIsDisplayed()
+
+        Espresso.pressBack()
+        compose.waitForIdle()
+
+        assertEquals(false, expanded.value)
+        assertEquals(false, changes.last())
+        compose.onNodeWithText("Swipe fixture").assertIsDisplayed()
+    }
+
+    @Test
+    fun miniPlayerHorizontalSwipeStillSkipsTrackWithoutExpanding() {
+        val track = TrackItem(id = "swipe_h_fixture", title = "Swipe fixture")
+        val playback = PlaybackUiState(queue = PlaybackQueue(listOf(track), currentIndex = 0))
+        val progress = MutableStateFlow(PlaybackProgressState())
+        val expanded = mutableStateOf(false)
+        var skips = 0
+        compose.setContent {
+            BiliWaveTheme {
+                PlayerOverlayHost(
+                    expanded = expanded.value,
+                    onExpandedChange = { expanded.value = it },
+                    hasTrack = true,
+                    backgroundContent = {},
+                    miniPlayerContent = { dragMod ->
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+                            MiniPlayerBar(
+                                playback = playback,
+                                progressStateFlow = progress,
+                                onExpand = { expanded.value = true },
+                                onTogglePlayPause = {},
+                                onSkipNext = { skips++ },
+                                onOpenQueue = {},
+                                modifier = dragMod,
+                            )
+                        }
+                    },
+                    fullPlayerContent = { _, _ -> },
+                )
+            }
+        }
+        compose.waitForIdle()
+
+        val anchor = compose.onNodeWithText("Swipe fixture").fetchSemanticsNode().boundsInRoot
+        val root = compose.onRoot()
+        val rootWidth = root.fetchSemanticsNode().size.width.toFloat()
+        val start = Offset(anchor.center.x, anchor.center.y)
+        root.performTouchInput {
+            down(start)
+            for (step in 1..20) {
+                moveTo(Offset(start.x - rootWidth * 0.5f * step / 20f, start.y), delayMillis = 16)
+            }
+            up()
+        }
+        compose.waitForIdle()
+
+        assertEquals(1, skips)
+        assertEquals(false, expanded.value)
     }
 }

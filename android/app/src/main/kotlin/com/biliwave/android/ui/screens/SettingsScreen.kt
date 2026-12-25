@@ -16,6 +16,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,17 +82,21 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.biliwave.android.BuildConfig
+import com.biliwave.android.core.AudioQualityPreference
 import com.biliwave.android.core.BiliAuthDeepLinkHelper
 import com.biliwave.android.core.BiliUserInfo
+import com.biliwave.android.core.LibraryImportMode
 import com.biliwave.android.core.QrLoginStatus
 import com.biliwave.android.playback.MediaCacheManager
 import com.biliwave.android.ui.BiliWaveUiState
 import com.biliwave.android.ui.components.BiliWaveDestructiveButton
 import com.biliwave.android.ui.components.BiliWaveDialog
+import com.biliwave.android.ui.components.BiliWaveInlineErrorBanner
 import com.biliwave.android.ui.components.BiliWaveModalSheet
 import com.biliwave.android.ui.components.BiliWavePrimaryButton
 import com.biliwave.android.ui.components.BiliWaveSecondaryButton
@@ -99,7 +104,6 @@ import com.biliwave.android.ui.components.BiliWaveSegmentedControl
 import com.biliwave.android.ui.components.BiliWaveTopBar
 import com.biliwave.android.ui.components.QrCodeImage
 import com.biliwave.android.ui.components.SoftCardContainer
-import com.biliwave.android.ui.components.ToastNotice
 import com.biliwave.android.ui.components.UserAvatar
 import com.biliwave.android.ui.theme.AppThemeMode
 import com.biliwave.android.ui.theme.BiliWaveRadius
@@ -125,7 +129,7 @@ internal enum class SettingsMentalGroup(
     ),
     PLAYBACK_CACHE(
         titleZh = SettingsCopy.SECTION_PLAYBACK_CACHE,
-        itemKeys = listOf("hires", "auto_cache", "cache_limit", "cache_usage", "battery_protection"),
+        itemKeys = listOf("hires", "preferred_qn", "auto_cache", "cache_limit", "cache_usage", "battery_protection"),
     ),
     APPEARANCE_INTERACTION(
         titleZh = SettingsCopy.SECTION_APPEARANCE_INTERACTION,
@@ -187,6 +191,8 @@ internal object SettingsCopy {
     // Group 1: 播放与缓存 (level-1)
     const val HIRES_TITLE = "优先无损音质"
     const val HIRES_SUBTITLE = "自动选择最高可用音质（Hi-Res 需大会员）"
+    const val PREFERRED_QN_TITLE = "默认音质档位"
+    const val PREFERRED_QN_SUBTITLE = "按网络环境选择高码率或省流音质"
     const val AUTO_CACHE_TITLE = "边播边缓存"
     const val AUTO_CACHE_SUBTITLE = "播放过的歌曲自动存本地，断网可听"
     const val CACHE_LIMIT_TITLE = "缓存上限"
@@ -223,9 +229,12 @@ internal object SettingsCopy {
     const val BACKUP_COPY_TEXT_ACTION = "复制脱敏备份文本"
     const val BACKUP_IMPORT_TEXT_LABEL = "粘贴脱敏备份文本"
     const val BACKUP_IMPORT_TEXT_ACTION = "校验并导入"
-    const val BACKUP_OVERWRITE_TITLE = "确认覆盖当前曲库？"
+    const val BACKUP_OVERWRITE_TITLE = "确认恢复曲库备份？"
     const val BACKUP_OVERWRITE_LOCAL_NOTE = "本机导入的本地音频路径不会被保留，恢复后如需收听请重新导入手机本地音频。"
     const val BACKUP_OVERWRITE_ACTION = "覆盖恢复"
+    const val BACKUP_MERGE_ACTION = "合并导入"
+    const val BACKUP_REPLACE_MODE_DESC = "覆盖当前曲库、歌单和设置，无法撤销。"
+    const val BACKUP_MERGE_MODE_DESC = "保留现有曲库与歌单，增量合入新曲目和歌单。"
 
     // Login sheet (level-2)
     const val LOGIN_SHEET_SUBTITLE = "推荐使用哔哩哔哩 App 扫码，或一键唤起客户端授权登录。"
@@ -236,7 +245,7 @@ internal object SettingsCopy {
     const val GITHUB_REPO_URL = "https://github.com/Dongyurocket/BiliWave"
     const val GITHUB_ISSUES_URL = "https://github.com/Dongyurocket/BiliWave/issues"
     const val ORIGINAL_AUTHOR_BILI_URL = "https://space.bilibili.com/512412890"
-    const val MAINTAINER_COPY = "当前维护者（v2.x 跨平台重构）：Dongyurocket。使用中遇到问题或功能建议，欢迎在 GitHub Issues 反馈。"
+    const val MAINTAINER_COPY = "当前维护者（v3.x 跨平台重构）：Dongyurocket。使用中遇到问题或功能建议，欢迎在 GitHub Issues 反馈。"
     const val ORIGINAL_AUTHOR_COPY = "原作者致谢：基于 BiliWave v1.0.0 重构，衷心感谢原作者 sunyiming122-ai（B 站：极其极其极其Cat）。"
     const val MIT_COPYRIGHT_COPY = "开源协议：本项目严格延续 MIT License 开源（Copyright (c) 2026 BiliWave Contributors & Dongyurocket）。"
     const val LICENSE_ASSET_NAME = "LICENSE"
@@ -267,6 +276,8 @@ internal object SettingsCopy {
         SECTION_ABOUT_ADVANCED,
         HIRES_TITLE,
         HIRES_SUBTITLE,
+        PREFERRED_QN_TITLE,
+        PREFERRED_QN_SUBTITLE,
         AUTO_CACHE_TITLE,
         AUTO_CACHE_SUBTITLE,
         CACHE_LIMIT_TITLE,
@@ -290,7 +301,8 @@ internal object SettingsCopy {
         ABOUT_LEGAL_TITLE,
         ABOUT_LEGAL_SUBTITLE,
         UPDATE_BADGE_PREFIX,
-    ) + THEME_MODE_ORDER.map { it.labelZh }
+    ) + THEME_MODE_ORDER.map { it.labelZh } +
+        AudioQualityPreference.entries.flatMap { listOf(it.labelZh, it.descriptionZh) }
 
     fun allBackupAndConfirmationStrings(): List<String> = listOf(
         LOGOUT_CONFIRM_TITLE,
@@ -305,6 +317,9 @@ internal object SettingsCopy {
         BACKUP_OVERWRITE_TITLE,
         BACKUP_OVERWRITE_LOCAL_NOTE,
         BACKUP_OVERWRITE_ACTION,
+        BACKUP_MERGE_ACTION,
+        BACKUP_REPLACE_MODE_DESC,
+        BACKUP_MERGE_MODE_DESC,
     )
 }
 
@@ -374,6 +389,61 @@ private fun queryIgnoringBatteryOptimizations(context: Context): Boolean =
         powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
     }.getOrDefault(false)
 
+/**
+ * Immutable callback container for [SettingsScreen] (`BW-050`), cutting 28+ loose lambdas down
+ * to 4 parameters and eliminating the 5.3 MB JIT allocation spike.
+ */
+@Immutable
+data class SettingsScreenActions(
+    val onSelectThemeMode: (AppThemeMode) -> Unit,
+    val onToggleDynamicColor: (Boolean) -> Unit,
+    val onToggleListSwipe: (Boolean) -> Unit,
+    val onStartQrLogin: () -> Unit,
+    val onPollQrLogin: () -> Unit,
+    val onRetryQrLogin: () -> Unit,
+    val onCloseQrDialog: () -> Unit,
+    val onOpenQrAuthInBilibiliApp: (() -> Unit)? = null,
+    val onSaveQrToGallery: () -> Unit = {},
+    val onOpenCookieDialog: (Boolean) -> Unit,
+    val onSubmitCookieLogin: (sessdata: String, biliJct: String, dedeUserId: String) -> Unit,
+    val onClearCookieLoginError: () -> Unit = {},
+    val onLogout: () -> Unit,
+    val onToggleHiRes: (Boolean) -> Unit,
+    val onSelectPreferredQn: (Int) -> Unit = {},
+    val onToggleAutoCache: (Boolean) -> Unit,
+    val onSelectMaxCacheMB: (Long) -> Unit,
+    val onClearCache: () -> Unit,
+    val onOpenExportImport: () -> Unit,
+    val onCloseExportImport: () -> Unit,
+    val onImportSanitizedJson: (String) -> Unit,
+    val onClearBackupImportError: () -> Unit = {},
+    val onConfirmBackup: () -> Unit,
+    val onConfirmBackupWithMode: (LibraryImportMode) -> Unit = { onConfirmBackup() },
+    val onCancelBackup: () -> Unit,
+    val onExportLibraryToUri: (Uri) -> Unit,
+    val onImportLibraryFromUri: (Uri) -> Unit,
+    val onShowMessage: (String) -> Unit,
+    val onCheckUpdates: () -> Unit = {},
+    val onToggleAutoCheckUpdate: (Boolean) -> Unit = {},
+    val onOpenUpdateDialog: () -> Unit = {},
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    state: BiliWaveUiState,
+    themePreference: ThemePreferenceState,
+    actions: SettingsScreenActions,
+    listState: LazyListState = rememberLazyListState(),
+) {
+    SettingsScreenContent(
+        state = state,
+        themePreference = themePreference,
+        actions = actions,
+        listState = listState,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -408,11 +478,87 @@ fun SettingsScreen(
     onOpenUpdateDialog: () -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
 ) {
+    val actions = SettingsScreenActions(
+        onSelectThemeMode = onSelectThemeMode,
+        onToggleDynamicColor = onToggleDynamicColor,
+        onToggleListSwipe = onToggleListSwipe,
+        onStartQrLogin = onStartQrLogin,
+        onPollQrLogin = onPollQrLogin,
+        onRetryQrLogin = onRetryQrLogin,
+        onCloseQrDialog = onCloseQrDialog,
+        onOpenQrAuthInBilibiliApp = onOpenQrAuthInBilibiliApp,
+        onSaveQrToGallery = onSaveQrToGallery,
+        onOpenCookieDialog = onOpenCookieDialog,
+        onSubmitCookieLogin = onSubmitCookieLogin,
+        onLogout = onLogout,
+        onToggleHiRes = onToggleHiRes,
+        onToggleAutoCache = onToggleAutoCache,
+        onSelectMaxCacheMB = onSelectMaxCacheMB,
+        onClearCache = onClearCache,
+        onOpenExportImport = onOpenExportImport,
+        onCloseExportImport = onCloseExportImport,
+        onImportSanitizedJson = onImportSanitizedJson,
+        onConfirmBackup = onConfirmBackup,
+        onCancelBackup = onCancelBackup,
+        onExportLibraryToUri = onExportLibraryToUri,
+        onImportLibraryFromUri = onImportLibraryFromUri,
+        onShowMessage = onShowMessage,
+        onCheckUpdates = onCheckUpdates,
+        onToggleAutoCheckUpdate = onToggleAutoCheckUpdate,
+        onOpenUpdateDialog = onOpenUpdateDialog,
+    )
+    SettingsScreenContent(
+        state = state,
+        themePreference = themePreference,
+        actions = actions,
+        listState = listState,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsScreenContent(
+    state: BiliWaveUiState,
+    themePreference: ThemePreferenceState,
+    actions: SettingsScreenActions,
+    listState: LazyListState,
+) {
+    val onSelectThemeMode = actions.onSelectThemeMode
+    val onToggleDynamicColor = actions.onToggleDynamicColor
+    val onToggleListSwipe = actions.onToggleListSwipe
+    val onStartQrLogin = actions.onStartQrLogin
+    val onPollQrLogin = actions.onPollQrLogin
+    val onRetryQrLogin = actions.onRetryQrLogin
+    val onCloseQrDialog = actions.onCloseQrDialog
+    val onOpenQrAuthInBilibiliApp = actions.onOpenQrAuthInBilibiliApp
+    val onSaveQrToGallery = actions.onSaveQrToGallery
+    val onOpenCookieDialog = actions.onOpenCookieDialog
+    val onSubmitCookieLogin = actions.onSubmitCookieLogin
+    val onClearCookieLoginError = actions.onClearCookieLoginError
+    val onLogout = actions.onLogout
+    val onToggleHiRes = actions.onToggleHiRes
+    val onSelectPreferredQn = actions.onSelectPreferredQn
+    val onToggleAutoCache = actions.onToggleAutoCache
+    val onSelectMaxCacheMB = actions.onSelectMaxCacheMB
+    val onClearCache = actions.onClearCache
+    val onOpenExportImport = actions.onOpenExportImport
+    val onCloseExportImport = actions.onCloseExportImport
+    val onImportSanitizedJson = actions.onImportSanitizedJson
+    val onClearBackupImportError = actions.onClearBackupImportError
+    val onConfirmBackupWithMode = actions.onConfirmBackupWithMode
+    val onCancelBackup = actions.onCancelBackup
+    val onExportLibraryToUri = actions.onExportLibraryToUri
+    val onImportLibraryFromUri = actions.onImportLibraryFromUri
+    val onShowMessage = actions.onShowMessage
+    val onCheckUpdates = actions.onCheckUpdates
+    val onToggleAutoCheckUpdate = actions.onToggleAutoCheckUpdate
+    val onOpenUpdateDialog = actions.onOpenUpdateDialog
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val palette = BiliWaveTheme.colors
     val haptics = rememberBiliWaveHaptics()
 
+    var showPreferredQnSheet by rememberSaveable { mutableStateOf(false) }
     var showCacheLimitSheet by rememberSaveable { mutableStateOf(false) }
     var showBackupSheet by rememberSaveable { mutableStateOf(false) }
     var showAboutSheet by rememberSaveable { mutableStateOf(false) }
@@ -466,7 +612,7 @@ fun SettingsScreen(
 
     fun openExternalUrl(url: String) {
         runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
@@ -667,6 +813,13 @@ fun SettingsScreen(
                     },
                 )
                 SettingsRowDivider()
+                SettingNavigationRow(
+                    title = SettingsCopy.PREFERRED_QN_TITLE,
+                    subtitle = SettingsCopy.PREFERRED_QN_SUBTITLE,
+                    trailingText = AudioQualityPreference.fromQn(state.settings.preferredQn).labelZh,
+                    onClick = { showPreferredQnSheet = true },
+                )
+                SettingsRowDivider()
                 SettingSwitchRow(
                     title = SettingsCopy.AUTO_CACHE_TITLE,
                     subtitle = SettingsCopy.AUTO_CACHE_SUBTITLE,
@@ -853,12 +1006,13 @@ fun SettingsScreen(
                     onClick = { showBackupSheet = true },
                 )
                 SettingsRowDivider()
+                // BW-107: show version badge once cleanly on the trailing side (remove duplicate v3.2.1).
                 SettingNavigationRow(
                     title = SettingsCopy.CHECK_UPDATE_TITLE,
                     subtitle = if (state.isCheckingUpdate) {
                         SettingsCopy.CHECK_UPDATE_CHECKING
                     } else {
-                        "当前版本 v${BuildConfig.VERSION_NAME}"
+                        "点击检查最新版本与更新说明"
                     },
                     trailingText = if (pendingUpdate == null && !state.isCheckingUpdate) {
                         "v${BuildConfig.VERSION_NAME}"
@@ -1114,7 +1268,10 @@ fun SettingsScreen(
                         )
                         OutlinedTextField(
                             value = cookieOrSessdata,
-                            onValueChange = { cookieOrSessdata = it },
+                            onValueChange = {
+                                cookieOrSessdata = it
+                                onClearCookieLoginError()
+                            },
                             label = { Text("Cookie 或 SESSDATA（必填）") },
                             placeholder = { Text("SESSDATA=...; bili_jct=...; DedeUserID=...") },
                             visualTransformation = if (showCookieText) {
@@ -1172,6 +1329,7 @@ fun SettingsScreen(
                                 )
                             }
                         }
+                        BiliWaveInlineErrorBanner(message = state.cookieLoginError)
                         BiliWavePrimaryButton(
                             text = if (state.isSubmittingCookie) "校验中…" else "校验并加密保存",
                             enabled = cookieOrSessdata.isNotBlank() && !state.isSubmittingCookie,
@@ -1216,6 +1374,89 @@ fun SettingsScreen(
                 }
             },
         )
+    }
+
+    // Preferred audio quality tier selector ModalBottomSheet (`BW-056`)
+    if (showPreferredQnSheet) {
+        val qnSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val currentPref = AudioQualityPreference.fromQn(state.settings.preferredQn)
+        BiliWaveModalSheet(
+            onDismissRequest = { showPreferredQnSheet = false },
+            sheetState = qnSheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 20.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = BiliWaveSpacing.SheetHorizontal, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = SettingsCopy.PREFERRED_QN_TITLE,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.textPrimary,
+                    )
+                    Text(
+                        text = SettingsCopy.PREFERRED_QN_SUBTITLE,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                AudioQualityPreference.entries.forEachIndexed { index, option ->
+                    val selected = currentPref == option
+                    if (index > 0) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = BiliWaveSpacing.SheetHorizontal),
+                            color = palette.borderSubtle,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clickable(role = Role.RadioButton) {
+                                haptics.microTick()
+                                showPreferredQnSheet = false
+                                onSelectPreferredQn(option.qn)
+                            }
+                            .padding(horizontal = BiliWaveSpacing.SheetHorizontal, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = option.labelZh,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (selected) palette.brandPrimary else palette.textPrimary,
+                            )
+                            Text(
+                                text = option.descriptionZh,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textSecondary,
+                            )
+                        }
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "已选中",
+                                tint = palette.brandPrimary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Cache Limit selector ModalBottomSheet
@@ -1451,12 +1692,16 @@ fun SettingsScreen(
                 OutlinedTextField(
                     label = { Text(SettingsCopy.BACKUP_IMPORT_TEXT_LABEL) },
                     value = editableBackupText,
-                    onValueChange = { editableBackupText = it },
+                    onValueChange = {
+                        editableBackupText = it
+                        onClearBackupImportError()
+                    },
                     minLines = 5,
                     maxLines = 10,
                     shape = RoundedCornerShape(BiliWaveRadius.Sm),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                BiliWaveInlineErrorBanner(message = state.backupImportError)
                 BiliWavePrimaryButton(
                     text = SettingsCopy.BACKUP_IMPORT_TEXT_ACTION,
                     enabled = editableBackupText.isNotBlank(),
@@ -1467,29 +1712,72 @@ fun SettingsScreen(
         }
     }
 
-    // Overwrite Backup confirmation dialog (BiliWaveDialog + BiliWaveDestructiveButton, zero `local_path`)
+    // Backup restore confirmation dialog with Replace vs Merge mode (`BW-019`)
     state.pendingBackup?.let { backup ->
+        var selectedMode by remember(backup) { mutableStateOf(LibraryImportMode.REPLACE) }
+        val modeOptions = listOf(LibraryImportMode.MERGE, LibraryImportMode.REPLACE)
         BiliWaveDialog(
             onDismissRequest = onCancelBackup,
             title = { Text(SettingsCopy.BACKUP_OVERWRITE_TITLE) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "备份包含 ${backup.tracks} 首曲目、${backup.playlists} 个歌单。恢复将覆盖当前曲库、歌单和设置，无法撤销。",
+                        "备份包含 ${backup.tracks} 首曲目、${backup.playlists} 个歌单。",
+                        color = palette.textPrimary,
                     )
-                    Text(SettingsCopy.BACKUP_OVERWRITE_LOCAL_NOTE)
+                    BiliWaveSegmentedControl(
+                        options = modeOptions.map { it.labelZh },
+                        selectedIndex = modeOptions.indexOf(selectedMode).coerceAtLeast(0),
+                        onSelect = { idx ->
+                            val next = modeOptions.getOrElse(idx) { LibraryImportMode.REPLACE }
+                            if (next != selectedMode) {
+                                haptics.microTick()
+                                selectedMode = next
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = if (selectedMode == LibraryImportMode.MERGE) {
+                            SettingsCopy.BACKUP_MERGE_MODE_DESC
+                        } else {
+                            SettingsCopy.BACKUP_REPLACE_MODE_DESC
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (selectedMode == LibraryImportMode.REPLACE) {
+                            palette.accentError
+                        } else {
+                            palette.textSecondary
+                        },
+                    )
+                    Text(
+                        text = SettingsCopy.BACKUP_OVERWRITE_LOCAL_NOTE,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                    )
                 }
             },
             confirmButton = {
-                BiliWaveDestructiveButton(
-                    text = if (state.isImportingBackup) "恢复中…" else SettingsCopy.BACKUP_OVERWRITE_ACTION,
-                    filled = true,
-                    enabled = !state.isImportingBackup,
-                    onClick = {
-                        haptics.heavyConfirm()
-                        onConfirmBackup()
-                    },
-                )
+                if (selectedMode == LibraryImportMode.MERGE) {
+                    BiliWavePrimaryButton(
+                        text = if (state.isImportingBackup) "导入中…" else SettingsCopy.BACKUP_MERGE_ACTION,
+                        enabled = !state.isImportingBackup,
+                        onClick = {
+                            haptics.crispClick()
+                            onConfirmBackupWithMode(LibraryImportMode.MERGE)
+                        },
+                    )
+                } else {
+                    BiliWaveDestructiveButton(
+                        text = if (state.isImportingBackup) "恢复中…" else SettingsCopy.BACKUP_OVERWRITE_ACTION,
+                        filled = true,
+                        enabled = !state.isImportingBackup,
+                        onClick = {
+                            haptics.heavyConfirm()
+                            onConfirmBackupWithMode(LibraryImportMode.REPLACE)
+                        },
+                    )
+                }
             },
             dismissButton = {
                 TextButton(
@@ -1738,8 +2026,10 @@ fun SettingsScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 180.dp, max = 400.dp)
-                                    .verticalScroll(rememberScrollState()),
+                                    .heightIn(min = 180.dp, max = 380.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .navigationBarsPadding()
+                                    .padding(bottom = 24.dp),
                             ) {
                                 Text(
                                     text = loadState.text,
@@ -1759,14 +2049,6 @@ fun SettingsScreen(
         }
     }
 }
-
-/**
- * Retained as a no-op compatibility shim while parallel screen migrations remove cross-talk calls.
- * Modal sheets and dialogs must never consume global [ToastNotice].
- */
-@Deprecated("Modals must not consume global toastNotice; use flow-local state or global ToastBanner.")
-@Composable
-internal fun ModalFeedback(@Suppress("UNUSED_PARAMETER") notice: ToastNotice?) = Unit
 
 @Composable
 private fun SettingsSectionHeader(title: String) {
@@ -1810,11 +2092,16 @@ private fun SettingSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
+    // BW-051: single toggleable semantics target with Switch(onCheckedChange = null) eliminates double TalkBack focus.
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 54.dp)
-            .clickable(role = Role.Switch) { onCheckedChange(!checked) }
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
             .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -1828,7 +2115,7 @@ private fun SettingSwitchRow(
             Text(title, style = MaterialTheme.typography.bodyLarge, color = palette.textPrimary)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 

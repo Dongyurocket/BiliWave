@@ -1,8 +1,7 @@
 //! 曲库持久化与领域操作（`library.json` v1 兼容）。
 //!
-//! 覆盖 `server.py` 中 `LibraryStore`、`handle_get_library`、`handle_import_tracks`、
-//! `handle_patch_track`、`smart_clean_meta`、`handle_clean_names`、`handle_delete_track`、
-//! 歌单 CRUD 与 `handle_settings_patch` 的行为。持久化统一使用同目录临时文件加原子替换。
+//! 覆盖曲目导入、字段修补、智能洗歌名、拆章拆分、歌单 CRUD、设置更新与脱敏备份恢复。
+//! 持久化统一使用同目录临时文件加原子替换，并在落盘失败时回滚内存文档与脏标记。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -20,10 +19,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::bilibili::ChapterTimeline;
-use crate::cache::{CacheManager, CacheStats};
+use crate::bilibili::{clear_login_settings, ChapterTimeline};
+use crate::cache::{resolve_managed_local_path, CacheManager, CacheStats};
 use crate::error::CoreError;
 use crate::util::{python_round_to, write_file_atomic};
+
+/// 损坏曲库进入只读保护模式时的统一错误提示（供 FFI 精确映射 `CorruptLibrary`，`BW-003` / `BW-017`）。
+pub const CORRUPT_LIBRARY_READONLY_MSG: &str =
+    "曲库文件损坏，已进入只读保护模式以防覆盖原数据，请先恢复备份或在界面确认重建后再保存";
 
 /// 默认优先 UP 列表：VV音乐局、JLRS-jayfm。
 pub fn default_priority_ups() -> Vec<PriorityUp> {
@@ -429,7 +432,7 @@ impl Deref for EnrichedTrack {
 /// 校验并归一化全局 `settings.playMode`（`CD-12`）：
 /// - `"sequence"` 归一化为 `"list_loop"`；
 /// - 接受 4 态标准值 `"list_loop"` / `"shuffle"` / `"single"` / `"order_once"`；
-/// - 保留历史 v1 契约值 `"loop"` 以兼容 `server.py` 回归基线；
+/// - 保留历史 v1 契约值 `"loop"` 以兼容旧曲库数据；
 /// - 其余非法值返回 `CoreError::InvalidArgument`。
 pub fn normalize_global_play_mode(raw: &str) -> Result<&'static str, CoreError> {
     match raw.trim() {
@@ -749,6 +752,47 @@ pub struct ChapterSplitResult {
     pub playlist: Playlist,
     /// 新建的章节曲目（按章节顺序）。
     pub tracks: Vec<Track>,
+}
+
+/// 脱敏曲库备份导入模式（`BW-019`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LibraryImportMode {
+    /// 覆盖替换当前曲库（保留本机登录画像与 UID，清理孤儿本地音频与移除曲目缓存）。
+    Replace,
+    /// 增量合并至当前曲库（曲目去重、歌单按 ID 合并曲目列表，不删除现有曲目）。
+    Merge,
+}
+
+impl LibraryImportMode {
+    /// 从字符串解析导入模式（默认接受 `"replace"` / `"merge"`）。
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "replace" => Ok(Self::Replace),
+            "merge" => Ok(Self::Merge),
+            other => Err(CoreError::InvalidArgument(format!(
+                "不支持的备份导入模式：{other}（仅支持 replace 或 merge）"
+            ))),
+        }
+    }
+}
+
+/// 脱敏曲库备份导入报告（`BW-019`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedImportReport {
+    /// 执行的导入模式。
+    pub mode: String,
+    /// 导入后生效的曲目数（覆盖模式为总导入曲目数，合并模式为本次新增曲目数）。
+    pub imported_tracks: usize,
+    /// 因缺失本地音频文件或越界而被过滤的失效 `source == "local"` 曲目数。
+    pub skipped_dead_local_tracks: usize,
+    /// 导入/合并的歌单数。
+    pub imported_playlists: usize,
+    /// 检测到不再被任何曲目引用的受管本地音频孤儿文件路径列表。
+    pub orphan_local_files: Vec<String>,
+    /// 已安全清理的孤儿本地音频文件数量。
+    pub cleaned_orphan_local_files: usize,
 }
 
 /// 补丁数据来源抽象：支持 JSON 值或字符串键映射及其引用。
@@ -1088,8 +1132,7 @@ impl LibraryStore {
     pub fn save(&self) -> Result<(), CoreError> {
         if self.is_degraded_from_corrupt() {
             return Err(CoreError::InvalidArgument(
-                "曲库文件损坏，已进入只读保护模式以防覆盖原数据，请先恢复备份或在界面确认重建后再保存"
-                    .to_string(),
+                CORRUPT_LIBRARY_READONLY_MSG.to_string(),
             ));
         }
         self.dirty.store(true, Ordering::Release);
@@ -1099,6 +1142,37 @@ impl LibraryStore {
         write_document_atomic(&self.library_file, &self.document, strip)?;
         self.dirty.store(false, Ordering::Release);
         Ok(())
+    }
+
+    /// 统一事务写辅助（`BW-003`）：
+    /// 1. 损坏降级只读保护态下立即提前拒绝，绝不改动内存；
+    /// 2. 变更前保存 `document` 与 `dirty` 快照；
+    /// 3. 若变更闭包或 `save()` 落盘失败，严格回滚内存文档与脏标记，保障内存/磁盘一致。
+    pub fn mutate_and_save<T, F>(&mut self, mutate: F) -> Result<T, CoreError>
+    where
+        F: FnOnce(&mut LibraryDocument) -> Result<T, CoreError>,
+    {
+        if self.is_degraded_from_corrupt() {
+            return Err(CoreError::InvalidArgument(
+                CORRUPT_LIBRARY_READONLY_MSG.to_string(),
+            ));
+        }
+        let prev_doc = self.document.clone();
+        let was_dirty = self.is_dirty();
+        let outcome = match mutate(&mut self.document) {
+            Ok(value) => value,
+            Err(err) => {
+                self.document = prev_doc;
+                self.set_dirty(was_dirty);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.save() {
+            self.document = prev_doc;
+            self.set_dirty(was_dirty);
+            return Err(err);
+        }
+        Ok(outcome)
     }
 
     /// 用户显式确认放弃损坏的原 `library.json`（保留 `.corrupt.*` 备份），解锁写入并原子落盘当前文档（`CD-05`）。
@@ -1127,195 +1201,221 @@ impl LibraryStore {
     ///
     /// - 空列表返回 `InvalidArgument`；
     /// - `new_playlist_name` 去空白后非空时新建 `pl_<10 hex>` 歌单并以其为准；
-    /// - 非章节拆分的同 `(bvid, cid)` B 站曲目复用已有曲目；
-    /// - 新曲目插入 `tracks` 头部，并追加到指定歌单（不重复追加）。
+    /// - 指定既有 `playlist_id` 但不存在时返回 `NotFound`（`BW-054`）；
+    /// - 非章节拆分的同 `(bvid, cid)`（或 `cid == 0` 时同 `(bvid, page)`）B 站曲目复用已有曲目（`BW-054`）；
+    /// - 新曲目插入 `tracks` 头部，并追加到指定歌单（不重复追加）；落盘失败时完整回滚（`BW-003`）。
     pub fn import_tracks(
         &mut self,
         items: &[TrackImportItem],
         playlist_id: Option<&str>,
         new_playlist_name: Option<&str>,
     ) -> Result<ImportResult, CoreError> {
+        self.import_tracks_with_local_paths(items, playlist_id, new_playlist_name, &[])
+    }
+
+    /// 单事务导入曲目并同步写入可选受管 `local_path`（消除 FFI 二次原子写盘，`BW-023`）。
+    pub fn import_tracks_with_local_paths(
+        &mut self,
+        items: &[TrackImportItem],
+        playlist_id: Option<&str>,
+        new_playlist_name: Option<&str>,
+        local_paths: &[Option<String>],
+    ) -> Result<ImportResult, CoreError> {
         if items.is_empty() {
             return Err(CoreError::InvalidArgument("没有可导入的曲目".to_string()));
         }
 
-        let now = now_unix_seconds();
-        let mut effective_playlist_id = playlist_id.map(str::to_string);
-        let mut created_playlist_id: Option<String> = None;
-
         let trimmed_new_name = new_playlist_name.map(str::trim).unwrap_or("");
-        if !trimmed_new_name.is_empty() {
-            let playlist = Playlist {
-                id: generate_prefixed_id("pl_"),
-                name: trimmed_new_name.to_string(),
-                track_ids: Vec::new(),
-                created_at: now,
-                extra: BTreeMap::new(),
-            };
-            effective_playlist_id = Some(playlist.id.clone());
-            created_playlist_id = Some(playlist.id.clone());
-            self.document.playlists.push(playlist);
-        }
+        let requested_playlist_id = playlist_id.map(str::trim).filter(|s| !s.is_empty());
 
-        let mut added: Vec<Track> = Vec::with_capacity(items.len());
-        let mut new_tracks: Vec<Track> = Vec::new();
-        for raw in items {
-            let existing_doc_index =
-                if raw.source == "bilibili" && !raw.bvid.is_empty() && raw.cid != 0 {
-                    self.document.tracks.iter().position(|track| {
-                        track.bvid == raw.bvid
-                            && track.cid == raw.cid
-                            && track.is_chapter != Some(true)
-                    })
+        self.mutate_and_save(|doc| {
+            let now = now_unix_seconds();
+            let mut effective_playlist_id: Option<String> = None;
+            let mut created_playlist_id: Option<String> = None;
+
+            if !trimmed_new_name.is_empty() {
+                let playlist = Playlist {
+                    id: generate_prefixed_id("pl_"),
+                    name: trimmed_new_name.to_string(),
+                    track_ids: Vec::new(),
+                    created_at: now,
+                    extra: BTreeMap::new(),
+                };
+                effective_playlist_id = Some(playlist.id.clone());
+                created_playlist_id = Some(playlist.id.clone());
+                doc.playlists.push(playlist);
+            } else if let Some(pid) = requested_playlist_id {
+                if !doc.playlists.iter().any(|pl| pl.id == pid) {
+                    return Err(CoreError::not_found("目标歌单不存在"));
+                }
+                effective_playlist_id = Some(pid.to_string());
+            }
+
+            let mut added: Vec<Track> = Vec::with_capacity(items.len());
+            let mut new_tracks: Vec<Track> = Vec::new();
+            for (idx, raw) in items.iter().enumerate() {
+                let raw_local_path = local_paths.get(idx).and_then(|p| p.clone());
+                let is_bili_dedup = raw.source == "bilibili" && !raw.bvid.is_empty();
+                let matches_track = |track: &Track| -> bool {
+                    if !is_bili_dedup || track.is_chapter == Some(true) || track.bvid != raw.bvid {
+                        return false;
+                    }
+                    if raw.cid != 0 {
+                        track.cid == raw.cid
+                    } else {
+                        track.page == raw.page
+                    }
+                };
+
+                let existing_doc_index = if is_bili_dedup {
+                    doc.tracks.iter().position(matches_track)
                 } else {
                     None
                 };
-            let existing = if let Some(index) = existing_doc_index {
-                Some(self.document.tracks[index].clone())
-            } else if raw.source == "bilibili" && !raw.bvid.is_empty() && raw.cid != 0 {
-                new_tracks
-                    .iter()
-                    .find(|track| {
-                        track.bvid == raw.bvid
-                            && track.cid == raw.cid
-                            && track.is_chapter != Some(true)
-                    })
-                    .cloned()
-            } else {
-                None
-            };
-
-            let mut track = if let Some(found) = existing {
-                found
-            } else {
-                let mut extra = BTreeMap::new();
-                if let Some(cid) = raw
-                    .collection_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    extra.insert("collectionId".to_string(), Value::String(cid.to_string()));
-                }
-                if let Some(ctitle) = raw
-                    .collection_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    extra.insert(
-                        "collectionTitle".to_string(),
-                        Value::String(ctitle.to_string()),
-                    );
-                }
-                let track = Track {
-                    id: generate_prefixed_id("tr_"),
-                    source: raw.source.clone(),
-                    bvid: raw.bvid.clone(),
-                    cid: raw.cid,
-                    page: raw.page,
-                    title: raw.title.clone(),
-                    artist: raw.artist.clone(),
-                    album: raw.album.clone(),
-                    cover: raw.cover.clone(),
-                    duration: raw.duration,
-                    source_url: raw.source_url.clone(),
-                    favorite: false,
-                    trim_start: 0.0,
-                    trim_end: 0.0,
-                    play_count: 0,
-                    added_at: now,
-                    local_path: None,
-                    cache_key: None,
-                    is_chapter: None,
-                    lyric_offset: None,
-                    quality: None,
-                    extra,
+                let existing = if let Some(index) = existing_doc_index {
+                    Some(doc.tracks[index].clone())
+                } else if is_bili_dedup {
+                    new_tracks.iter().find(|track| matches_track(track)).cloned()
+                } else {
+                    None
                 };
-                new_tracks.push(track.clone());
-                track
-            };
 
-            // D-05 方案 A：已入库的普通单曲再被「导入整套合集」命中时，就地补挂合集归组元数据；
-            // 只补 collectionId/collectionTitle 及空的 album，严禁覆盖播放次数、收藏状态与裁剪等用户数据。
-            if let Some(index) = existing_doc_index {
-                let existing_collection_id = track
-                    .extra
-                    .get("collectionId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let incoming_collection_id = raw
-                    .collection_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                if track.is_chapter != Some(true)
-                    && existing_collection_id.is_none()
-                    && incoming_collection_id.is_some()
-                {
-                    let collection_id = incoming_collection_id.unwrap().to_string();
-                    track.extra.insert(
-                        "collectionId".to_string(),
-                        Value::String(collection_id),
-                    );
-                    if let Some(collection_title) = raw
+                let mut track = if let Some(found) = existing {
+                    found
+                } else {
+                    let mut extra = BTreeMap::new();
+                    if let Some(cid) = raw
+                        .collection_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        extra.insert("collectionId".to_string(), Value::String(cid.to_string()));
+                    }
+                    if let Some(ctitle) = raw
                         .collection_title
                         .as_deref()
                         .map(str::trim)
-                        .filter(|value| !value.is_empty())
+                        .filter(|s| !s.is_empty())
                     {
-                        track.extra.insert(
+                        extra.insert(
                             "collectionTitle".to_string(),
-                            Value::String(collection_title.to_string()),
+                            Value::String(ctitle.to_string()),
                         );
                     }
-                    if track.album.trim().is_empty() && !raw.album.trim().is_empty() {
-                        track.album = raw.album.clone();
+                    let track = Track {
+                        id: generate_prefixed_id("tr_"),
+                        source: raw.source.clone(),
+                        bvid: raw.bvid.clone(),
+                        cid: raw.cid,
+                        page: raw.page,
+                        title: raw.title.clone(),
+                        artist: raw.artist.clone(),
+                        album: raw.album.clone(),
+                        cover: raw.cover.clone(),
+                        duration: raw.duration,
+                        source_url: raw.source_url.clone(),
+                        favorite: false,
+                        trim_start: 0.0,
+                        trim_end: 0.0,
+                        play_count: 0,
+                        added_at: now,
+                        local_path: raw_local_path.clone(),
+                        cache_key: None,
+                        is_chapter: None,
+                        lyric_offset: None,
+                        quality: None,
+                        extra,
+                    };
+                    new_tracks.push(track.clone());
+                    track
+                };
+
+                // D-05 方案 A：已入库的普通单曲再被「导入整套合集」命中时，就地补挂合集归组元数据并更新集序 page（BW-021）；
+                // 严禁覆盖播放次数、收藏状态与裁剪等用户数据。
+                if let Some(index) = existing_doc_index {
+                    let existing_collection_id = track
+                        .extra
+                        .get("collectionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let incoming_collection_id = raw
+                        .collection_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let mut modified_existing = false;
+                    if track.is_chapter != Some(true) && existing_collection_id.is_none() {
+                        if let Some(collection_id) = incoming_collection_id {
+                            track.extra.insert(
+                                "collectionId".to_string(),
+                                Value::String(collection_id.to_string()),
+                            );
+                            if let Some(collection_title) = raw
+                                .collection_title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                            {
+                                track.extra.insert(
+                                    "collectionTitle".to_string(),
+                                    Value::String(collection_title.to_string()),
+                                );
+                            }
+                            if track.album.trim().is_empty() && !raw.album.trim().is_empty() {
+                                track.album = raw.album.clone();
+                            }
+                            if raw.page > 0 {
+                                track.page = raw.page;
+                            }
+                            modified_existing = true;
+                        }
                     }
-                    self.document.tracks[index] = track.clone();
+                    if let Some(path) = raw_local_path {
+                        track.local_path = Some(path);
+                        modified_existing = true;
+                    }
+                    if modified_existing {
+                        doc.tracks[index] = track.clone();
+                    }
+                }
+
+                added.push(track.clone());
+
+                if let Some(playlist_id) = effective_playlist_id.as_deref() {
+                    if let Some(playlist) = doc
+                        .playlists
+                        .iter_mut()
+                        .find(|playlist| playlist.id == playlist_id)
+                    {
+                        if !playlist.track_ids.iter().any(|id| id == &track.id) {
+                            playlist.track_ids.push(track.id.clone());
+                        }
+                    }
                 }
             }
 
-            added.push(track.clone());
+            // 批量新建曲目按原顺序整体插入头部（避免多 P 导入 P1..Pn 被倒置为 Pn..P1）。
+            if !new_tracks.is_empty() {
+                doc.tracks.splice(0..0, new_tracks);
+            }
 
-            if let Some(playlist_id) = effective_playlist_id.as_deref() {
-                if let Some(playlist) = self
-                    .document
-                    .playlists
-                    .iter_mut()
+            let created_playlist = created_playlist_id.and_then(|playlist_id| {
+                doc.playlists
+                    .iter()
                     .find(|playlist| playlist.id == playlist_id)
-                {
-                    if !playlist.track_ids.iter().any(|id| id == &track.id) {
-                        playlist.track_ids.push(track.id.clone());
-                    }
-                }
-            }
-        }
+                    .cloned()
+            });
 
-        // 批量新建曲目按原顺序整体插入头部（避免多 P 导入 P1..Pn 被倒置为 Pn..P1）。
-        if !new_tracks.is_empty() {
-            self.document.tracks.splice(0..0, new_tracks);
-        }
-
-        self.save()?;
-
-        // 与基线一致：返回的新建歌单包含本次追加的 trackIds。
-        let created_playlist = created_playlist_id.and_then(|playlist_id| {
-            self.document
-                .playlists
-                .iter()
-                .find(|playlist| playlist.id == playlist_id)
-                .cloned()
-        });
-
-        Ok(ImportResult {
-            added,
-            playlist: created_playlist,
+            Ok(ImportResult {
+                added,
+                playlist: created_playlist,
+            })
         })
     }
 
-    /// 按白名单更新曲目字段并落盘。
+    /// 按白名单更新曲目字段并落盘（含数值范围校验 `BW-054` 与落盘失败回滚 `BW-003`）。
     ///
     /// 仅接受 `title`、`artist`、`album`、`favorite`、`trimStart`、`trimEnd`、`duration`、
     /// `playCount`、`lyricOffset` 与可选合集扩展字段 `collectionId`、`collectionTitle`；
@@ -1325,71 +1425,116 @@ impl LibraryStore {
         track_id: &str,
         patch: P,
     ) -> Result<Track, CoreError> {
-        let index = self
-            .document
-            .tracks
-            .iter()
-            .position(|track| track.id == track_id)
-            .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
         let entries = patch.to_patch_entries()?;
-        let mut updated = self.document.tracks[index].clone();
+        self.mutate_and_save(|doc| {
+            let index = doc
+                .tracks
+                .iter()
+                .position(|track| track.id == track_id)
+                .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
+            let mut updated = doc.tracks[index].clone();
+            let mut touched_trim = false;
 
-        for (key, value) in &entries {
-            match key.as_str() {
-                "title" => updated.title = json_value_to_string(key, value)?,
-                "artist" => updated.artist = json_value_to_string(key, value)?,
-                "album" => updated.album = json_value_to_string(key, value)?,
-                "favorite" => updated.favorite = json_value_to_bool(key, value)?,
-                "trimStart" => updated.trim_start = json_value_to_f64(key, value)?,
-                "trimEnd" => updated.trim_end = json_value_to_f64(key, value)?,
-                "duration" => updated.duration = json_value_to_i64(key, value)?,
-                "playCount" => updated.play_count = json_value_to_i64(key, value)?,
-                "lyricOffset" => updated.lyric_offset = Some(json_value_to_f64(key, value)?),
-                "collectionId" | "collectionTitle" => {
-                    if value.is_null() {
-                        updated.extra.remove(key);
-                    } else {
-                        let s = json_value_to_string(key, value)?;
-                        let trimmed = s.trim();
-                        if trimmed.is_empty() {
+            for (key, value) in &entries {
+                match key.as_str() {
+                    "title" => updated.title = json_value_to_string(key, value)?,
+                    "artist" => updated.artist = json_value_to_string(key, value)?,
+                    "album" => updated.album = json_value_to_string(key, value)?,
+                    "favorite" => updated.favorite = json_value_to_bool(key, value)?,
+                    "trimStart" => {
+                        let v = json_value_to_finite_f64(key, value)?;
+                        if v < 0.0 {
+                            return Err(CoreError::InvalidArgument(
+                                "字段 `trimStart` 不能为负数".to_string(),
+                            ));
+                        }
+                        updated.trim_start = v;
+                        touched_trim = true;
+                    }
+                    "trimEnd" => {
+                        let v = json_value_to_finite_f64(key, value)?;
+                        if v < 0.0 {
+                            return Err(CoreError::InvalidArgument(
+                                "字段 `trimEnd` 不能为负数".to_string(),
+                            ));
+                        }
+                        updated.trim_end = v;
+                        touched_trim = true;
+                    }
+                    "duration" => {
+                        let v = json_value_to_i64(key, value)?;
+                        if v < 0 {
+                            return Err(CoreError::InvalidArgument(
+                                "字段 `duration` 不能为负数".to_string(),
+                            ));
+                        }
+                        updated.duration = v;
+                    }
+                    "playCount" => {
+                        let v = json_value_to_i64(key, value)?;
+                        if v < 0 {
+                            return Err(CoreError::InvalidArgument(
+                                "字段 `playCount` 不能为负数".to_string(),
+                            ));
+                        }
+                        updated.play_count = v;
+                    }
+                    "lyricOffset" => {
+                        updated.lyric_offset = Some(json_value_to_finite_f64(key, value)?);
+                    }
+                    "collectionId" | "collectionTitle" => {
+                        if value.is_null() {
                             updated.extra.remove(key);
                         } else {
-                            updated
-                                .extra
-                                .insert(key.clone(), Value::String(trimmed.to_string()));
+                            let s = json_value_to_string(key, value)?;
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                updated.extra.remove(key);
+                            } else {
+                                updated
+                                    .extra
+                                    .insert(key.clone(), Value::String(trimmed.to_string()));
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        self.document.tracks[index] = updated.clone();
-        self.save()?;
-        Ok(updated)
+            if touched_trim
+                && updated.trim_end != 0.0
+                && updated.trim_end <= updated.trim_start + 0.5
+            {
+                return Err(CoreError::InvalidArgument(
+                    "字段 `trimEnd` 必须为 0 或大于 `trimStart + 0.5` 秒".to_string(),
+                ));
+            }
+
+            doc.tracks[index] = updated.clone();
+            Ok(updated)
+        })
     }
 
-    /// 删除曲目、从所有歌单移除引用、落盘并清理对应缓存与本地音频文件。
+    /// 删除曲目、从所有歌单移除引用、落盘（失败回滚）并清理对应缓存与本地音频文件。
     pub fn delete_track(
         &mut self,
         track_id: &str,
         cache: &CacheManager,
     ) -> Result<CacheStats, CoreError> {
-        let index = self
-            .document
-            .tracks
-            .iter()
-            .position(|track| track.id == track_id)
-            .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
+        let track = self.mutate_and_save(|doc| {
+            let index = doc
+                .tracks
+                .iter()
+                .position(|track| track.id == track_id)
+                .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
+            let removed = doc.tracks.remove(index);
+            for playlist in &mut doc.playlists {
+                playlist.track_ids.retain(|id| id != track_id);
+            }
+            Ok(removed)
+        })?;
 
-        let track = self.document.tracks.remove(index);
-        for playlist in &mut self.document.playlists {
-            playlist.track_ids.retain(|id| id != track_id);
-        }
-        self.save()?;
-
-        // 与基线一致：仅本地来源曲目才删除 local_path 指向的文件；
-        // 按剩余曲目引用计数保护拆章共享 cacheKey（C-P0-4）。
+        // 仅在落盘成功后才清理磁盘文件：仅本地来源曲目删除 local_path，并按剩余引用保护共享 cacheKey。
         let local_path = if track.source == "local" {
             track.local_path.as_deref()
         } else {
@@ -1405,183 +1550,205 @@ impl LibraryStore {
         Ok(cache.compute_cache_stats())
     }
 
-    /// 将合集视频曲目按章节时间轴拆分为多个带裁剪点的章节曲目。
+    /// 将合集视频曲目按章节时间轴拆分为多个带裁剪点的章节曲目（`BW-003` / `BW-021`）。
     ///
-    /// 行为对齐 `server.py::handle_split_chapters`：
     /// - 原曲目保留并共享 `cacheKey`（缺省取原曲目 id）；
+    /// - 对已存在的同 `cacheKey` + 相近起止裁剪点章节自动去重复用，避免重复拆分堆积重复曲目；
+    /// - 末章 `end <= start` 时按 `(total_duration - start_s).max(1)` 计算精确时长；
     /// - 新建 `pl_<10 hex>` 歌单，名称取原标题（缺失时取 bvid）前 28 个字符；
-    /// - 章节曲目插入 `tracks` 头部并保持章节顺序，设置 `isChapter=true`、
-    ///   `cacheKey`、`trimStart`/`trimEnd` 与 `sourceUrl?t=<起始秒>`；
-    /// - 章节不足 2 条或曲目非 B 站视频时返回参数错误。
+    /// - 章节曲目插入 `tracks` 头部并保持章节顺序，落盘失败完整回滚。
     pub fn split_track_into_chapters(
         &mut self,
         track_id: &str,
         timeline: &ChapterTimeline,
     ) -> Result<ChapterSplitResult, CoreError> {
-        let index = self
-            .document
-            .tracks
-            .iter()
-            .position(|track| track.id == track_id)
-            .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
-        let original = self.document.tracks[index].clone();
-        if original.source != "bilibili" || original.bvid.is_empty() {
-            return Err(CoreError::InvalidArgument(
-                "仅支持 B 站视频拆分".to_string(),
-            ));
-        }
         if timeline.chapters.len() < 2 {
             return Err(CoreError::InvalidArgument(
                 "该视频没有官方章节或简介时间戳，无法自动拆分".to_string(),
             ));
         }
-        let bvid = original.bvid.clone();
-        let shared_cache_key = original
-            .cache_key
-            .as_deref()
-            .filter(|key| !key.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| original.id.clone());
-        let mut updated_original = original.clone();
-        updated_original.cache_key = Some(shared_cache_key.clone());
-        self.document.tracks[index] = updated_original;
+        self.mutate_and_save(|doc| {
+            let index = doc
+                .tracks
+                .iter()
+                .position(|track| track.id == track_id)
+                .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
+            let original = doc.tracks[index].clone();
+            if original.source != "bilibili" || original.bvid.is_empty() {
+                return Err(CoreError::InvalidArgument(
+                    "仅支持 B 站视频拆分".to_string(),
+                ));
+            }
+            let bvid = original.bvid.clone();
+            let shared_cache_key = original
+                .cache_key
+                .as_deref()
+                .filter(|key| !key.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| original.id.clone());
+            let mut updated_original = original.clone();
+            updated_original.cache_key = Some(shared_cache_key.clone());
+            doc.tracks[index] = updated_original;
 
-        let now = now_unix_seconds();
-        let name_source = if original.title.is_empty() {
-            bvid.clone()
-        } else {
-            original.title.clone()
-        };
-        let playlist = Playlist {
-            id: generate_prefixed_id("pl_"),
-            name: name_source.chars().take(28).collect(),
-            track_ids: Vec::new(),
-            created_at: now,
-            extra: BTreeMap::new(),
-        };
-        let mut playlist = playlist;
-        let mut created_tracks: Vec<Track> = Vec::with_capacity(timeline.chapters.len());
-        for (chapter_index, chapter) in timeline.chapters.iter().enumerate() {
-            let start_s = chapter.start.max(0.0);
-            let end_s = chapter.end.max(0.0);
-            let segment_duration = if end_s > start_s {
-                (end_s - start_s) as i64
+            let now = now_unix_seconds();
+            let name_source = if original.title.is_empty() {
+                bvid.clone()
             } else {
-                timeline.total_duration
+                original.title.clone()
             };
-            let track = Track {
-                id: generate_prefixed_id("tr_"),
-                source: "bilibili".to_string(),
-                bvid: bvid.clone(),
-                cid: timeline.cid,
-                page: original.page,
-                title: chapter.title.clone(),
-                artist: original.artist.clone(),
-                album: original.title.clone(),
-                cover: original.cover.clone(),
-                duration: segment_duration.max(1),
-                source_url: format!(
-                    "https://www.bilibili.com/video/{bvid}?t={}",
-                    start_s as i64
-                ),
-                favorite: false,
-                trim_start: python_round_to(start_s, 1),
-                trim_end: if end_s > start_s + 2.0 {
+            let mut playlist = Playlist {
+                id: generate_prefixed_id("pl_"),
+                name: name_source.chars().take(28).collect(),
+                track_ids: Vec::new(),
+                created_at: now,
+                extra: BTreeMap::new(),
+            };
+            let mut result_tracks: Vec<Track> = Vec::with_capacity(timeline.chapters.len());
+            let mut newly_created: Vec<Track> = Vec::new();
+            for chapter in &timeline.chapters {
+                let start_s = chapter.start.max(0.0);
+                let end_s = chapter.end.max(0.0);
+                let rounded_start = python_round_to(start_s, 1);
+                let rounded_end = if end_s > start_s + 2.0 {
                     python_round_to(end_s, 1)
                 } else {
                     0.0
-                },
-                play_count: 0,
-                added_at: now,
-                local_path: None,
-                cache_key: Some(shared_cache_key.clone()),
-                is_chapter: Some(true),
-                lyric_offset: None,
-                quality: None,
-                extra: BTreeMap::new(),
-            };
-            self.document.tracks.insert(chapter_index, track.clone());
-            playlist.track_ids.push(track.id.clone());
-            created_tracks.push(track);
-        }
-        self.document.playlists.push(playlist.clone());
-        self.save()?;
-        Ok(ChapterSplitResult {
-            count: created_tracks.len(),
-            playlist,
-            tracks: created_tracks,
+                };
+                // BW-021: 重复拆分去重——复用同 shared_cache_key 下起止点一致的已有章节曲目。
+                let existing_chapter = doc.tracks.iter().find(|t| {
+                    t.is_chapter == Some(true)
+                        && t.effective_cache_key() == shared_cache_key
+                        && (t.trim_start - rounded_start).abs() < 0.5
+                        && (t.trim_end - rounded_end).abs() < 0.5
+                });
+                if let Some(existing) = existing_chapter.cloned() {
+                    if !playlist.track_ids.iter().any(|id| id == &existing.id) {
+                        playlist.track_ids.push(existing.id.clone());
+                    }
+                    result_tracks.push(existing);
+                    continue;
+                }
+
+                // BW-021: 末章时长改为 (total_duration - start_s).max(1)，而非整视频总时长。
+                let segment_duration = if end_s > start_s {
+                    (end_s - start_s) as i64
+                } else {
+                    (timeline.total_duration - start_s as i64).max(1)
+                };
+                let track = Track {
+                    id: generate_prefixed_id("tr_"),
+                    source: "bilibili".to_string(),
+                    bvid: bvid.clone(),
+                    cid: timeline.cid,
+                    page: original.page,
+                    title: chapter.title.clone(),
+                    artist: original.artist.clone(),
+                    album: original.title.clone(),
+                    cover: original.cover.clone(),
+                    duration: segment_duration.max(1),
+                    source_url: format!(
+                        "https://www.bilibili.com/video/{bvid}?t={}",
+                        start_s as i64
+                    ),
+                    favorite: false,
+                    trim_start: rounded_start,
+                    trim_end: rounded_end,
+                    play_count: 0,
+                    added_at: now,
+                    local_path: None,
+                    cache_key: Some(shared_cache_key.clone()),
+                    is_chapter: Some(true),
+                    lyric_offset: None,
+                    quality: None,
+                    extra: BTreeMap::new(),
+                };
+                playlist.track_ids.push(track.id.clone());
+                newly_created.push(track.clone());
+                result_tracks.push(track);
+            }
+            if !newly_created.is_empty() {
+                doc.tracks.splice(0..0, newly_created);
+            }
+            doc.playlists.push(playlist.clone());
+            Ok(ChapterSplitResult {
+                count: result_tracks.len(),
+                playlist,
+                tracks: result_tracks,
+            })
         })
     }
 
-    /// 新建歌单；名称去空白后为空时返回 `InvalidArgument`。
+    /// 新建歌单；名称去空白后为空时返回 `InvalidArgument`，落盘失败完整回滚。
     pub fn create_playlist(&mut self, name: &str) -> Result<Playlist, CoreError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(CoreError::InvalidArgument("歌单名不能为空".to_string()));
         }
-        let playlist = Playlist {
-            id: generate_prefixed_id("pl_"),
-            name: trimmed.to_string(),
-            track_ids: Vec::new(),
-            created_at: now_unix_seconds(),
-            extra: BTreeMap::new(),
-        };
-        self.document.playlists.push(playlist.clone());
-        self.save()?;
-        Ok(playlist)
+        let name_owned = trimmed.to_string();
+        self.mutate_and_save(|doc| {
+            let playlist = Playlist {
+                id: generate_prefixed_id("pl_"),
+                name: name_owned,
+                track_ids: Vec::new(),
+                created_at: now_unix_seconds(),
+                extra: BTreeMap::new(),
+            };
+            doc.playlists.push(playlist.clone());
+            Ok(playlist)
+        })
     }
 
     /// 以类型化补丁原子更新歌单（名称、有序曲目列表、单条增删与可选 `defaultPlayMode`）并落盘。
     ///
-    /// 若校验失败（如非法 `defaultPlayMode`），不会改动内存文档或落盘。
+    /// 若校验或落盘失败，不会改动内存文档或脏标记。
     pub fn update_playlist(
         &mut self,
         playlist_id: &str,
         patch: &PlaylistPatch,
     ) -> Result<Playlist, CoreError> {
-        let index = self
-            .document
-            .playlists
-            .iter()
-            .position(|playlist| playlist.id == playlist_id)
-            .ok_or_else(|| CoreError::not_found("歌单不存在"))?;
+        self.mutate_and_save(|doc| {
+            let index = doc
+                .playlists
+                .iter()
+                .position(|playlist| playlist.id == playlist_id)
+                .ok_or_else(|| CoreError::not_found("歌单不存在"))?;
 
-        let mut playlist = self.document.playlists[index].clone();
-        // 与基线一致：固定按 name → trackIds → addTrackId → removeTrackId → defaultPlayMode 顺序应用。
-        if let Some(raw_name) = &patch.name {
-            let trimmed = raw_name.trim();
-            if !trimmed.is_empty() {
-                playlist.name = trimmed.to_string();
-            }
-        }
-        if let Some(new_ids) = &patch.track_ids {
-            let mut deduped = Vec::with_capacity(new_ids.len());
-            for id in new_ids {
-                if !id.is_empty() && !deduped.contains(id) {
-                    deduped.push(id.clone());
+            let mut playlist = doc.playlists[index].clone();
+            // 固定按 name → trackIds → addTrackId → removeTrackId → defaultPlayMode 顺序应用。
+            if let Some(raw_name) = &patch.name {
+                let trimmed = raw_name.trim();
+                if !trimmed.is_empty() {
+                    playlist.name = trimmed.to_string();
                 }
             }
-            playlist.track_ids = deduped;
-        }
-        if let Some(track_id) = &patch.add_track_id {
-            let trimmed = track_id.trim();
-            if trimmed.is_empty() {
-                return Err(CoreError::InvalidArgument("曲目 ID 不能为空".to_string()));
+            if let Some(new_ids) = &patch.track_ids {
+                let mut deduped = Vec::with_capacity(new_ids.len());
+                for id in new_ids {
+                    if !id.is_empty() && !deduped.contains(id) {
+                        deduped.push(id.clone());
+                    }
+                }
+                playlist.track_ids = deduped;
             }
-            if !playlist.track_ids.iter().any(|id| id == trimmed) {
-                playlist.track_ids.push(trimmed.to_string());
+            if let Some(track_id) = &patch.add_track_id {
+                let trimmed = track_id.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::InvalidArgument("曲目 ID 不能为空".to_string()));
+                }
+                if !playlist.track_ids.iter().any(|id| id == trimmed) {
+                    playlist.track_ids.push(trimmed.to_string());
+                }
             }
-        }
-        if let Some(track_id) = &patch.remove_track_id {
-            playlist.track_ids.retain(|id| id != track_id);
-        }
-        if let Some(mode_update) = &patch.default_play_mode {
-            playlist.set_default_play_mode(mode_update.as_deref())?;
-        }
+            if let Some(track_id) = &patch.remove_track_id {
+                playlist.track_ids.retain(|id| id != track_id);
+            }
+            if let Some(mode_update) = &patch.default_play_mode {
+                playlist.set_default_play_mode(mode_update.as_deref())?;
+            }
 
-        self.document.playlists[index] = playlist.clone();
-        self.save()?;
-        Ok(playlist)
+            doc.playlists[index] = playlist.clone();
+            Ok(playlist)
+        })
     }
 
     /// 更新歌单：支持重命名、替换 `trackIds`、去重追加 `addTrackId`、移除 `removeTrackId`
@@ -1638,12 +1805,13 @@ impl LibraryStore {
         self.update_playlist(playlist_id, &typed)
     }
 
-    /// 幂等删除歌单（不存在也视为成功）。
+    /// 幂等删除歌单（不存在也视为成功），落盘失败完整回滚。
     pub fn delete_playlist(&mut self, playlist_id: &str) -> Result<(), CoreError> {
-        self.document
-            .playlists
-            .retain(|playlist| playlist.id != playlist_id);
-        self.save()
+        let target_id = playlist_id.to_string();
+        self.mutate_and_save(|doc| {
+            doc.playlists.retain(|playlist| playlist.id != target_id);
+            Ok(())
+        })
     }
 
     /// 仅更新并持久化设置文档，返回是否变更了 `maxCacheMB`（供异步服务在释放锁后执行磁盘淘汰，`CD-10`）。
@@ -1652,69 +1820,66 @@ impl LibraryStore {
         patch_map: P,
     ) -> Result<(Settings, Option<i64>), CoreError> {
         let entries = patch_map.to_patch_entries()?;
-        let mut updated = self.document.settings.clone();
-        let mut max_cache_value: Option<Value> = None;
+        self.mutate_and_save(|doc| {
+            let mut updated = doc.settings.clone();
+            let mut max_cache_value: Option<Value> = None;
 
-        for (key, value) in entries {
-            match key.as_str() {
-                "volume" => {
-                    let volume = json_value_to_f64(&key, &value)?;
-                    if !volume.is_finite() {
-                        return Err(CoreError::InvalidArgument(
-                            "字段 `volume` 必须是有限数字".to_string(),
-                        ));
+            for (key, value) in entries {
+                match key.as_str() {
+                    "volume" => {
+                        let volume = json_value_to_f64(&key, &value)?;
+                        if !volume.is_finite() {
+                            return Err(CoreError::InvalidArgument(
+                                "字段 `volume` 必须是有限数字".to_string(),
+                            ));
+                        }
+                        updated.volume = volume.clamp(0.0, 1.0);
                     }
-                    updated.volume = volume.clamp(0.0, 1.0);
-                }
-                "playMode" => {
-                    let raw = json_value_to_string(&key, &value)?;
-                    updated.play_mode = normalize_global_play_mode(&raw)?.to_string();
-                }
-                "visualizer" => updated.visualizer = json_value_to_bool(&key, &value)?,
-                "vinylMode" => updated.vinyl_mode = json_value_to_bool(&key, &value)?,
-                "autoCache" => updated.auto_cache = json_value_to_bool(&key, &value)?,
-                "maxCacheMB" => {
-                    // 与其他字段分开处理，确保 autoCache = (mc != 0) 始终生效。
-                    max_cache_value = Some(value);
-                }
-                "sessdata" => updated.sessdata = json_value_to_string(&key, &value)?,
-                "biliJct" => updated.bili_jct = json_value_to_string(&key, &value)?,
-                "dedeUserId" => updated.dede_user_id = json_value_to_string(&key, &value)?,
-                "buvid3" => updated.buvid3 = json_value_to_string(&key, &value)?,
-                "user" => updated.user = if value.is_null() { None } else { Some(value) },
-                "preferredQn" => updated.preferred_qn = json_value_to_i64(&key, &value)?,
-                "enableHiRes" => updated.enable_hi_res = json_value_to_bool(&key, &value)?,
-                "priorityUps" => {
-                    updated.priority_ups = serde_json::from_value::<Vec<PriorityUp>>(value)
-                        .map_err(|err| {
-                            CoreError::InvalidArgument(format!(
-                                "字段 `priorityUps` 格式无效：{err}"
-                            ))
-                        })?;
-                }
-                _ => {
-                    updated.extra.insert(key, value);
+                    "playMode" => {
+                        let raw = json_value_to_string(&key, &value)?;
+                        updated.play_mode = normalize_global_play_mode(&raw)?.to_string();
+                    }
+                    "visualizer" => updated.visualizer = json_value_to_bool(&key, &value)?,
+                    "vinylMode" => updated.vinyl_mode = json_value_to_bool(&key, &value)?,
+                    "autoCache" => updated.auto_cache = json_value_to_bool(&key, &value)?,
+                    "maxCacheMB" => {
+                        // 与其他字段分开处理，确保 autoCache = (mc != 0) 始终生效。
+                        max_cache_value = Some(value);
+                    }
+                    "sessdata" => updated.sessdata = json_value_to_string(&key, &value)?,
+                    "biliJct" => updated.bili_jct = json_value_to_string(&key, &value)?,
+                    "dedeUserId" => updated.dede_user_id = json_value_to_string(&key, &value)?,
+                    "buvid3" => updated.buvid3 = json_value_to_string(&key, &value)?,
+                    "user" => updated.user = if value.is_null() { None } else { Some(value) },
+                    "preferredQn" => updated.preferred_qn = json_value_to_i64(&key, &value)?,
+                    "enableHiRes" => updated.enable_hi_res = json_value_to_bool(&key, &value)?,
+                    "priorityUps" => {
+                        updated.priority_ups = serde_json::from_value::<Vec<PriorityUp>>(value)
+                            .map_err(|err| {
+                                CoreError::InvalidArgument(format!(
+                                    "字段 `priorityUps` 格式无效：{err}"
+                                ))
+                            })?;
+                    }
+                    _ => {
+                        updated.extra.insert(key, value);
+                    }
                 }
             }
-        }
 
-        let max_cache_mb = match max_cache_value {
-            Some(value) => {
-                let mc = json_value_to_i64("maxCacheMB", &value)?;
-                updated.max_cache_mb = mc;
-                updated.auto_cache = mc != 0;
-                Some(mc)
-            }
-            None => None,
-        };
+            let max_cache_mb = match max_cache_value {
+                Some(value) => {
+                    let mc = json_value_to_i64("maxCacheMB", &value)?;
+                    updated.max_cache_mb = mc;
+                    updated.auto_cache = mc != 0;
+                    Some(mc)
+                }
+                None => None,
+            };
 
-        let prev_settings = self.document.settings.clone();
-        self.document.settings = updated;
-        if let Err(err) = self.save() {
-            self.document.settings = prev_settings;
-            return Err(err);
-        }
-        Ok((self.document.settings.clone(), max_cache_mb))
+            doc.settings = updated.clone();
+            Ok((updated, max_cache_mb))
+        })
     }
 
     /// 合并设置补丁；包含 `maxCacheMB` 时同步 `autoCache` 并执行缓存限额清理。
@@ -1736,32 +1901,54 @@ impl LibraryStore {
         })
     }
 
-    /// 清洗全部曲目名称，有变更时保存并返回更新条数。
+    /// 清洗全部曲目名称，有变更时保存并返回更新条数（落盘失败自动回滚且返回 0）。
     ///
-    /// 保存失败不会中断调用（与基线一致），需要感知写入错误时使用
-    /// [`LibraryStore::try_clean_all_track_names`]。
+    /// 需要感知写入错误时请使用 [`LibraryStore::try_clean_all_track_names`]。
     pub fn clean_all_track_names(&mut self) -> usize {
-        let changed = self.apply_clean_all_track_names();
-        if changed > 0 {
-            let _ = self.save();
-        }
-        changed
+        self.try_clean_all_track_names().unwrap_or(0)
     }
 
-    /// 清洗全部曲目名称并在保存失败时返回错误。
+    /// 清洗全部曲目名称并在保存失败时回滚并返回错误（`BW-003`）。
     pub fn try_clean_all_track_names(&mut self) -> Result<usize, CoreError> {
-        let changed = self.apply_clean_all_track_names();
+        self.try_clean_track_names_by_ids(None)
+    }
+
+    /// 按可选曲目 ID 子集清洗曲目名称（`ids == None` 或空切片表示清洗全部曲目，`BW-056`）。
+    pub fn try_clean_track_names_by_ids(
+        &mut self,
+        ids: Option<&[String]>,
+    ) -> Result<usize, CoreError> {
+        if self.is_degraded_from_corrupt() {
+            return Err(CoreError::InvalidArgument(
+                CORRUPT_LIBRARY_READONLY_MSG.to_string(),
+            ));
+        }
+        let filter_set: Option<HashSet<&str>> = ids
+            .filter(|list| !list.is_empty())
+            .map(|list| list.iter().map(String::as_str).collect());
+        let prev_doc = self.document.clone();
+        let was_dirty = self.is_dirty();
+        let changed = self.apply_clean_track_names(filter_set.as_ref());
         if changed > 0 {
-            self.save()?;
+            if let Err(err) = self.save() {
+                self.document = prev_doc;
+                self.set_dirty(was_dirty);
+                return Err(err);
+            }
         }
         Ok(changed)
     }
 
-    fn apply_clean_all_track_names(&mut self) -> usize {
+    fn apply_clean_track_names(&mut self, filter_ids: Option<&HashSet<&str>>) -> usize {
         let mut changed = 0usize;
         for track in &mut self.document.tracks {
+            if let Some(ids) = filter_ids {
+                if !ids.contains(track.id.as_str()) {
+                    continue;
+                }
+            }
             let (new_title, new_artist) = smart_clean_meta(&track.title, &track.artist);
-            // 与基线一致：新标题为空不更新；标题或非空歌手有变化才计入。
+            // 新标题为空不更新；标题或非空歌手有变化才计入。
             if !new_title.is_empty()
                 && (new_title != track.title
                     || (!new_artist.is_empty() && new_artist != track.artist))
@@ -1774,6 +1961,281 @@ impl LibraryStore {
             }
         }
         changed
+    }
+
+    /// 导出完全脱敏的 `library.json` v1 文本（不含任何 `sessdata`/`biliJct`/`dedeUserId`/`user`/`SessionToken`/`cookie`，`BW-019`）。
+    pub fn export_sanitized_library(&self) -> Result<String, CoreError> {
+        let mut doc = self.document.clone();
+        doc.version = 1;
+        clear_login_settings(&mut doc.settings);
+        let mut value = serde_json::to_value(&doc)
+            .map_err(|err| CoreError::parse(format!("导出曲库序列化失败：{err}")))?;
+        strip_sensitive_json_keys(&mut value);
+        serde_json::to_string_pretty(&value)
+            .map_err(|err| CoreError::parse(format!("导出曲库格式化失败：{err}")))
+    }
+
+    /// 导入脱敏 `library.json` v1 备份（支持 `Replace` / `Merge` 双模式，`BW-019`）：
+    ///
+    /// - 强制剥离备份中的任何敏感凭据与越界 `local_path`；
+    /// - 自动过滤缺失本地音频文件或不在受管目录内的 `source == "local"` 死曲目并清理歌单悬空引用；
+    /// - 严格尊重用户显式清空的 `priorityUps: []`（CD-12）；
+    /// - 保留本机当前登录画像与 `dedeUserId`；
+    /// - 原子落盘成功后扫描并安全清理受管 `local_audio` 目录中的孤儿本地文件及覆盖模式下不再被引用的缓存。
+    pub fn import_sanitized_library(
+        &mut self,
+        raw_json: &str,
+        mode: LibraryImportMode,
+        cache: &CacheManager,
+    ) -> Result<SanitizedImportReport, CoreError> {
+        let mut raw_value: Value = serde_json::from_str(raw_json)
+            .map_err(|err| CoreError::parse(format!("备份 JSON 解析失败：{err}")))?;
+        strip_sensitive_json_keys(&mut raw_value);
+        let mut incoming: LibraryDocument = serde_json::from_value(raw_value)
+            .map_err(|err| CoreError::parse(format!("library.json 结构解析失败：{err}")))?;
+        if incoming.version != 1 {
+            return Err(CoreError::InvalidArgument(format!(
+                "不支持的 library.json 版本：{}（仅支持 v1）",
+                incoming.version
+            )));
+        }
+        clear_login_settings(&mut incoming.settings);
+
+        // 过滤失效本地曲目并规范化受管路径；非本地曲目强制清空 local_path 防任意文件访问。
+        let mut skipped_dead_local_tracks = 0usize;
+        let mut dropped_ids: HashSet<String> = HashSet::new();
+        let mut sanitized_tracks: Vec<Track> = Vec::with_capacity(incoming.tracks.len());
+        for mut track in incoming.tracks {
+            if track.source == "local" {
+                let valid_local = track
+                    .local_path
+                    .as_deref()
+                    .and_then(|lp| {
+                        cache
+                            .local_audio_dir()
+                            .and_then(|managed| resolve_managed_local_path(lp, managed))
+                    })
+                    .map(|safe| safe.to_string_lossy().to_string());
+                match valid_local {
+                    Some(safe_str) => {
+                        track.local_path = Some(safe_str);
+                        sanitized_tracks.push(track);
+                    }
+                    None => {
+                        skipped_dead_local_tracks += 1;
+                        if !track.id.is_empty() {
+                            dropped_ids.insert(track.id);
+                        }
+                    }
+                }
+            } else {
+                track.local_path = None;
+                sanitized_tracks.push(track);
+            }
+        }
+        incoming.tracks = sanitized_tracks;
+        if !dropped_ids.is_empty() {
+            for playlist in &mut incoming.playlists {
+                playlist
+                    .track_ids
+                    .retain(|tid| !dropped_ids.contains(tid));
+            }
+        }
+
+        let previous_tracks_for_replace = if mode == LibraryImportMode::Replace {
+            self.document.tracks.clone()
+        } else {
+            Vec::new()
+        };
+
+        let (imported_tracks, imported_playlists) = self.mutate_and_save(|doc| {
+            let current_user = doc.settings.user.clone();
+            let current_uid = doc.settings.dede_user_id.clone();
+
+            match mode {
+                LibraryImportMode::Replace => {
+                    let track_count = incoming.tracks.len();
+                    let playlist_count = incoming.playlists.len();
+                    incoming.settings.user = current_user;
+                    incoming.settings.dede_user_id = current_uid;
+                    incoming.settings.sessdata.clear();
+                    incoming.settings.bili_jct.clear();
+                    *doc = incoming;
+                    Ok((track_count, playlist_count))
+                }
+                LibraryImportMode::Merge => {
+                    let mut id_remap: HashMap<String, String> = HashMap::new();
+                    let mut added_tracks: Vec<Track> = Vec::new();
+                    for mut track in incoming.tracks {
+                        let existing_id = doc
+                            .tracks
+                            .iter()
+                            .chain(added_tracks.iter())
+                            .find(|existing| {
+                                (!track.id.is_empty() && existing.id == track.id)
+                                    || (track.source == "bilibili"
+                                        && !track.bvid.is_empty()
+                                        && track.is_chapter != Some(true)
+                                        && existing.is_chapter != Some(true)
+                                        && existing.bvid == track.bvid
+                                        && if track.cid != 0 {
+                                            existing.cid == track.cid
+                                        } else {
+                                            existing.page == track.page
+                                        })
+                            })
+                            .map(|existing| existing.id.clone());
+
+                        if let Some(found_id) = existing_id {
+                            if !track.id.is_empty() && track.id != found_id {
+                                id_remap.insert(track.id, found_id);
+                            }
+                        } else {
+                            if track.id.is_empty() {
+                                track.id = generate_prefixed_id("tr_");
+                            }
+                            added_tracks.push(track);
+                        }
+                    }
+                    let added_count = added_tracks.len();
+                    if !added_tracks.is_empty() {
+                        doc.tracks.splice(0..0, added_tracks);
+                    }
+
+                    let valid_track_ids: HashSet<String> =
+                        doc.tracks.iter().map(|t| t.id.clone()).collect();
+                    let mut merged_playlists = 0usize;
+                    for mut pl in incoming.playlists {
+                        let mut normalized_ids: Vec<String> = Vec::with_capacity(pl.track_ids.len());
+                        for tid in pl.track_ids {
+                            let mapped = id_remap.get(&tid).cloned().unwrap_or(tid);
+                            if valid_track_ids.contains(&mapped)
+                                && !normalized_ids.contains(&mapped)
+                            {
+                                normalized_ids.push(mapped);
+                            }
+                        }
+                        if let Some(existing) =
+                            doc.playlists.iter_mut().find(|p| !pl.id.is_empty() && p.id == pl.id)
+                        {
+                            for tid in normalized_ids {
+                                if !existing.track_ids.contains(&tid) {
+                                    existing.track_ids.push(tid);
+                                }
+                            }
+                            merged_playlists += 1;
+                        } else {
+                            if pl.id.is_empty() {
+                                pl.id = generate_prefixed_id("pl_");
+                            }
+                            pl.track_ids = normalized_ids;
+                            doc.playlists.push(pl);
+                            merged_playlists += 1;
+                        }
+                    }
+
+                    // 合并模式补充备份中新增的优先 UP，不覆写用户现有其他设置。
+                    for up in incoming.settings.priority_ups {
+                        if !doc.settings.priority_ups.iter().any(|e| e.mid == up.mid) {
+                            doc.settings.priority_ups.push(up);
+                        }
+                    }
+                    doc.settings.user = current_user;
+                    doc.settings.dede_user_id = current_uid;
+                    doc.settings.sessdata.clear();
+                    doc.settings.bili_jct.clear();
+
+                    Ok((added_count, merged_playlists))
+                }
+            }
+        })?;
+
+        // 落盘成功后清理孤儿本地音频文件（严格限制在受管 local_audio_dir 内）。
+        let mut orphan_local_files: Vec<String> = Vec::new();
+        let mut cleaned_orphan_local_files = 0usize;
+        if let Some(managed_dir) = cache.local_audio_dir() {
+            let referenced_canon: HashSet<PathBuf> = self
+                .document
+                .tracks
+                .iter()
+                .filter(|t| t.source == "local")
+                .filter_map(|t| t.local_path.as_deref())
+                .filter_map(|lp| resolve_managed_local_path(lp, managed_dir))
+                .collect();
+            if let Ok(entries) = fs::read_dir(managed_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(canon) = path
+                        .to_str()
+                        .and_then(|s| resolve_managed_local_path(s, managed_dir))
+                    else {
+                        continue;
+                    };
+                    if !referenced_canon.contains(&canon) {
+                        orphan_local_files.push(canon.to_string_lossy().to_string());
+                        if fs::remove_file(&canon).is_ok() {
+                            cleaned_orphan_local_files += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 覆盖模式下清理不再被引用的旧曲目音频/封面/歌词缓存。
+        if mode == LibraryImportMode::Replace && !previous_tracks_for_replace.is_empty() {
+            let active_keys = self.active_cache_keys();
+            for old_track in &previous_tracks_for_replace {
+                if !active_keys.contains(&old_track.id) {
+                    cache.cleanup_track_files_with_refcheck(
+                        &old_track.id,
+                        old_track.cache_key.as_deref(),
+                        None,
+                        &active_keys,
+                    );
+                }
+            }
+        }
+
+        Ok(SanitizedImportReport {
+            mode: match mode {
+                LibraryImportMode::Replace => "replace".to_string(),
+                LibraryImportMode::Merge => "merge".to_string(),
+            },
+            imported_tracks,
+            skipped_dead_local_tracks,
+            imported_playlists,
+            orphan_local_files,
+            cleaned_orphan_local_files,
+        })
+    }
+}
+
+fn strip_sensitive_json_keys(value: &mut Value) {
+    const SENSITIVE: [&str; 8] = [
+        "sessdata",
+        "SESSDATA",
+        "biliJct",
+        "bili_jct",
+        "SessionToken",
+        "sessionToken",
+        "cookie",
+        "Cookie",
+    ];
+    match value {
+        Value::Object(map) => {
+            for key in SENSITIVE {
+                map.remove(key);
+            }
+            for child in map.values_mut() {
+                strip_sensitive_json_keys(child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                strip_sensitive_json_keys(child);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1869,6 +2331,16 @@ fn json_value_to_f64(field: &str, value: &Value) -> Result<f64, CoreError> {
         .ok_or_else(|| CoreError::InvalidArgument(format!("字段 `{field}` 必须是数字")))
 }
 
+fn json_value_to_finite_f64(field: &str, value: &Value) -> Result<f64, CoreError> {
+    let number = json_value_to_f64(field, value)?;
+    if !number.is_finite() {
+        return Err(CoreError::InvalidArgument(format!(
+            "字段 `{field}` 必须是有限数字"
+        )));
+    }
+    Ok(number)
+}
+
 /// 将 JSON 值宽松转换为整数：接受整数、浮点截断、数字字符串与布尔值。
 fn json_value_to_i64(field: &str, value: &Value) -> Result<i64, CoreError> {
     if let Some(number) = value.as_i64() {
@@ -1945,7 +2417,7 @@ fn re_tag_word() -> &'static Regex {
     })
 }
 
-/// 智能清洗歌曲标题与歌手名（纯函数，行为对齐 `server.py::smart_clean_meta`）。
+/// 智能清洗歌曲标题与歌手名（纯函数）。
 ///
 /// 规则：
 /// 1. 标题包含 `《歌名》`（1–48 字符）时优先提取歌名，否则移除 `【...】`、`[...]` 与
@@ -2134,9 +2606,9 @@ mod tests {
         assert!(store.playlists().is_empty());
         assert_eq!(store.settings().volume, 0.85);
         assert_eq!(store.settings().play_mode, "sequence");
-        assert_eq!(store.settings().auto_cache, true);
+        assert!(store.settings().auto_cache);
         assert_eq!(store.settings().max_cache_mb, 500);
-        assert_eq!(store.settings().enable_hi_res, true);
+        assert!(store.settings().enable_hi_res);
         assert_eq!(store.settings().priority_ups, default_priority_ups());
 
         // 展示视图移除敏感字段并附加 hasCookie。
@@ -2307,9 +2779,9 @@ mod tests {
         let settings = store.settings();
         assert_eq!(settings.volume, 0.4);
         assert_eq!(settings.play_mode, "sequence");
-        assert_eq!(settings.visualizer, false);
-        assert_eq!(settings.vinyl_mode, false);
-        assert_eq!(settings.auto_cache, true);
+        assert!(!settings.visualizer);
+        assert!(!settings.vinyl_mode);
+        assert!(settings.auto_cache);
         assert_eq!(settings.max_cache_mb, 500);
         assert_eq!(settings.sessdata, "");
         assert_eq!(settings.bili_jct, "");
@@ -2317,7 +2789,7 @@ mod tests {
         assert!(settings.buvid3.ends_with("infoc"));
         assert_eq!(settings.user, None);
         assert_eq!(settings.preferred_qn, 0);
-        assert_eq!(settings.enable_hi_res, true);
+        assert!(settings.enable_hi_res);
         // 显式清空的 `priorityUps: []` 必须被保留，不再重启复活默认 UP（CD-12）。
         assert!(settings.priority_ups.is_empty());
 
@@ -2462,7 +2934,7 @@ mod tests {
             track.source_url,
             "https://www.bilibili.com/video/BV1xx411c7mD"
         );
-        assert_eq!(track.favorite, false);
+        assert!(!track.favorite);
         assert_eq!(track.trim_start, 0.0);
         assert_eq!(track.trim_end, 0.0);
         assert_eq!(track.play_count, 0);
@@ -2621,18 +3093,27 @@ mod tests {
         assert_ne!(result.added[0].id, result.added[1].id);
         assert_eq!(store.tracks().len(), 4);
 
-        // B 站曲目 cid 为 0（未解析）时不去重。
+        // BW-054: B 站曲目 cid 为 0 时按 (bvid, page, !is_chapter) 兜底去重；不同 page 各自入库。
         let zero_cid = TrackImportItem {
             bvid: "BV1zz411c7mZ".to_string(),
             cid: 0,
-            title: "未解析".to_string(),
+            page: 1,
+            title: "未解析P1".to_string(),
+            ..TrackImportItem::default()
+        };
+        let zero_cid_p2 = TrackImportItem {
+            bvid: "BV1zz411c7mZ".to_string(),
+            cid: 0,
+            page: 2,
+            title: "未解析P2".to_string(),
             ..TrackImportItem::default()
         };
         let result = store
-            .import_tracks(&[zero_cid.clone(), zero_cid], None, None)
+            .import_tracks(&[zero_cid.clone(), zero_cid, zero_cid_p2], None, None)
             .unwrap();
-        assert_eq!(result.added.len(), 2);
-        assert_ne!(result.added[0].id, result.added[1].id);
+        assert_eq!(result.added.len(), 3);
+        assert_eq!(result.added[0].id, result.added[1].id, "同 bvid+page 应去重复用");
+        assert_ne!(result.added[0].id, result.added[2].id, "不同 page 应独立入库");
         assert_eq!(store.tracks().len(), 6);
 
         // 缺省字段使用基线默认值。
@@ -2710,7 +3191,7 @@ mod tests {
 
         assert_eq!(updated.title, "改名曲目");
         assert_eq!(updated.artist, "新歌手");
-        assert_eq!(updated.favorite, true);
+        assert!(updated.favorite);
         assert_eq!(updated.trim_start, 1.5);
         assert_eq!(updated.trim_end, 205.0);
         assert_eq!(updated.duration, 211);
@@ -2735,13 +3216,13 @@ mod tests {
 
         let reloaded = LibraryStore::load_strict(paths.library_file.clone()).unwrap();
         assert_eq!(reloaded.get_track(&track_id).unwrap().title, "改名曲目");
-        assert_eq!(reloaded.get_track(&track_id).unwrap().favorite, true);
+        assert!(reloaded.get_track(&track_id).unwrap().favorite);
 
         // 只更新部分字段，其他保持不变。
         let partial = store
             .patch_track(&track_id, serde_json::json!({"favorite": false}))
             .unwrap();
-        assert_eq!(partial.favorite, false);
+        assert!(!partial.favorite);
         assert_eq!(partial.title, "改名曲目");
         assert_eq!(partial.lyric_offset, Some(-0.5));
 
@@ -3140,10 +3621,10 @@ mod tests {
 
         assert_eq!(result.settings.volume, 0.5);
         assert_eq!(result.settings.play_mode, "loop");
-        assert_eq!(result.settings.visualizer, true);
-        assert_eq!(result.settings.enable_hi_res, false);
+        assert!(result.settings.visualizer);
+        assert!(!result.settings.enable_hi_res);
         assert_eq!(result.settings.max_cache_mb, 1000);
-        assert_eq!(result.settings.auto_cache, true);
+        assert!(result.settings.auto_cache);
         assert_eq!(result.settings.preferred_qn, 30280);
         assert_eq!(result.settings.user, Some(serde_json::json!({"mid": 123})));
         assert_eq!(
@@ -3172,7 +3653,7 @@ mod tests {
             .patch_settings(serde_json::json!({"maxCacheMB": "0"}), &cache)
             .unwrap();
         assert_eq!(result.settings.max_cache_mb, 0);
-        assert_eq!(result.settings.auto_cache, false);
+        assert!(!result.settings.auto_cache);
         assert_eq!(result.cache, CacheStats::default());
         assert!(!audio_file.exists());
         assert!(part_file.exists());
@@ -3187,7 +3668,7 @@ mod tests {
             .patch_settings(serde_json::json!({"maxCacheMB": -1}), &cache)
             .unwrap();
         assert_eq!(result.settings.max_cache_mb, -1);
-        assert_eq!(result.settings.auto_cache, true);
+        assert!(result.settings.auto_cache);
         assert!(retained.exists());
         assert_eq!(
             result.cache,
@@ -3205,7 +3686,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result.settings.volume, 0.25);
-        assert_eq!(result.settings.auto_cache, false);
+        assert!(!result.settings.auto_cache);
         assert!(retained.exists());
         assert_eq!(result.cache.cached_count, 1);
 
@@ -3216,7 +3697,7 @@ mod tests {
             .patch_settings(serde_json::json!({"maxCacheMB": 1}), &cache)
             .unwrap();
         assert_eq!(result.settings.max_cache_mb, 1);
-        assert_eq!(result.settings.auto_cache, true);
+        assert!(result.settings.auto_cache);
         assert!(!oversize.exists());
 
         // 未知字段与自定义 UP 列表也能合并。
@@ -3386,7 +3867,7 @@ mod tests {
 
         let with_flag = store.enrich_track_with_caching(&bili, &cache, true);
         assert!(with_flag.caching);
-        assert_eq!(with_flag.cached, true);
+        assert!(with_flag.cached);
 
         let mut local = sample_track("tr_local");
         local.source = "local".to_string();
@@ -3491,7 +3972,8 @@ mod tests {
         let third = &result.tracks[2];
         assert_eq!(third.trim_start, 250.4);
         assert_eq!(third.trim_end, 0.0);
-        assert_eq!(third.duration, 400);
+        // BW-021: 末章时长为 (total_duration - start_s).max(1) = 400 - 250 = 150。
+        assert_eq!(third.duration, 150);
 
         // 章节曲目位于列表头部且保持顺序，原曲目保留并共享 cacheKey。
         let all_ids: Vec<&str> = store.tracks().iter().map(|t| t.id.as_str()).collect();
@@ -3838,5 +4320,286 @@ mod tests {
             store.patch_playlist(&pl.id, serde_json::json!({"addTrackId": "   "})),
             Err(CoreError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn bw003_all_eight_mutators_rollback_document_and_dirty_flag_on_save_failure() {
+        let tmp = TempDir::new("library-bw003-rollback");
+        let paths = tmp.app_paths();
+        paths.ensure_directories().unwrap();
+        let cache = CacheManager::from_paths(&paths);
+
+        // 1. 损坏只读态下：全部 8 个写方法均提前拒绝且绝不污染内存 document 与 dirty 标志。
+        fs::write(&paths.library_file, "{corrupt json").unwrap();
+        let mut corrupt_store = LibraryStore::load_or_init(paths.library_file.clone()).unwrap();
+        assert!(corrupt_store.is_degraded_from_corrupt());
+        let seed_track = Track {
+            id: "tr_seed".to_string(),
+            title: "【无损】晴天".to_string(),
+            ..sample_track("tr_seed")
+        };
+        let seed_pl = Playlist {
+            id: "pl_seed".to_string(),
+            name: "原歌单".to_string(),
+            track_ids: vec!["tr_seed".to_string()],
+            created_at: 1,
+            extra: BTreeMap::new(),
+        };
+        corrupt_store.document.tracks.push(seed_track);
+        corrupt_store.document.playlists.push(seed_pl);
+        corrupt_store.set_dirty(false);
+        let expected_doc = corrupt_store.document().clone();
+
+        let item = TrackImportItem {
+            bvid: "BV1NEW0000001".to_string(),
+            cid: 111,
+            title: "新曲".to_string(),
+            ..TrackImportItem::default()
+        };
+        let timeline = ChapterTimeline {
+            cid: 12345,
+            total_duration: 300,
+            chapters: vec![
+                Chapter { start: 0.0, end: 100.0, title: "A".to_string() },
+                Chapter { start: 100.0, end: 300.0, title: "B".to_string() },
+            ],
+        };
+
+        assert!(corrupt_store
+            .import_tracks(std::slice::from_ref(&item), None, Some("新单"))
+            .is_err());
+        assert_eq!(corrupt_store.document(), &expected_doc);
+        assert!(!corrupt_store.is_dirty());
+
+        assert!(corrupt_store.patch_track("tr_seed", serde_json::json!({"title": "改坏"})).is_err());
+        assert_eq!(corrupt_store.document(), &expected_doc);
+        assert!(!corrupt_store.is_dirty());
+
+        assert!(corrupt_store.delete_track("tr_seed", &cache).is_err());
+        assert_eq!(corrupt_store.document(), &expected_doc);
+        assert!(!corrupt_store.is_dirty());
+
+        assert!(corrupt_store.split_track_into_chapters("tr_seed", &timeline).is_err());
+        assert_eq!(corrupt_store.document(), &expected_doc);
+        assert!(!corrupt_store.is_dirty());
+
+        assert!(corrupt_store.create_playlist("幽灵歌单").is_err());
+        assert_eq!(corrupt_store.document(), &expected_doc);
+        assert!(!corrupt_store.is_dirty());
+
+        assert!(corrupt_store.update_playlist("pl_seed", &PlaylistPatch { name: Some("改名".to_string()), ..PlaylistPatch::default() }).is_err());
+        assert_eq!(corrupt_store.document(), &expected_doc);
+        assert!(!corrupt_store.is_dirty());
+
+        assert!(corrupt_store.delete_playlist("pl_seed").is_err());
+        assert_eq!(corrupt_store.document(), &expected_doc);
+        assert!(!corrupt_store.is_dirty());
+
+        assert!(corrupt_store.try_clean_all_track_names().is_err());
+        assert_eq!(corrupt_store.document(), &expected_doc);
+        assert!(!corrupt_store.is_dirty());
+
+        // 2. 磁盘保存 I/O 失败（library_file 指向已有目录，replace_file_atomic 必然报错）：同样严格回滚。
+        let dir_as_file = tmp.path().join("unwritable_dir_as_file");
+        fs::create_dir_all(&dir_as_file).unwrap();
+        let mut io_fail_store = LibraryStore::new(dir_as_file, expected_doc.clone());
+        assert!(!io_fail_store.is_dirty());
+        assert!(io_fail_store.import_tracks(&[item], None, None).is_err());
+        assert_eq!(io_fail_store.document(), &expected_doc);
+        assert!(!io_fail_store.is_dirty());
+        assert!(io_fail_store.delete_track("tr_seed", &cache).is_err());
+        assert_eq!(io_fail_store.document(), &expected_doc);
+        assert!(!io_fail_store.is_dirty());
+        assert!(io_fail_store.try_clean_all_track_names().is_err());
+        assert_eq!(io_fail_store.document(), &expected_doc);
+        assert!(!io_fail_store.is_dirty());
+    }
+
+    #[test]
+    fn bw019_export_and_import_sanitized_library_supports_replace_merge_dead_local_and_orphans() {
+        let (_tmp, paths, cache, mut store) = new_store("library-bw019-backup");
+        store.set_strip_plaintext_credentials(true);
+
+        // 准备两个受管本地文件：一个存活，一个将成为孤儿。
+        let alive_local = paths.local_audio_dir.join("alive.mp3");
+        let orphan_local = paths.local_audio_dir.join("orphan.mp3");
+        write_bytes(&alive_local, 64);
+        write_bytes(&orphan_local, 64);
+
+        // 当前设备设置登录信息与已有曲目。
+        store.document_mut().settings.user = Some(serde_json::json!({"mid": 999, "uname": "当前设备"}));
+        store.document_mut().settings.dede_user_id = "999".to_string();
+        store.document_mut().settings.sessdata = "secret-must-strip".to_string();
+        store.document_mut().tracks.push(sample_track("tr_existing"));
+        store.save().unwrap();
+
+        let exported = store.export_sanitized_library().unwrap();
+        assert!(!exported.contains("secret-must-strip"));
+        assert!(!exported.contains("当前设备"));
+
+        // 构造含死本地曲目、合法本地曲目、显式空 priorityUps: [] 与残留凭据的外部备份。
+        let backup = serde_json::json!({
+            "version": 1,
+            "tracks": [
+                {
+                    "id": "tr_bili_imp",
+                    "source": "bilibili",
+                    "bvid": "BV1IMP000001",
+                    "cid": 2001,
+                    "page": 1,
+                    "title": "导入B站歌",
+                    "artist": "歌手"
+                },
+                {
+                    "id": "tr_local_alive",
+                    "source": "local",
+                    "title": "存活本地歌",
+                    "artist": "本地",
+                    "local_path": alive_local.to_string_lossy()
+                },
+                {
+                    "id": "tr_local_dead",
+                    "source": "local",
+                    "title": "死本地歌",
+                    "artist": "本地",
+                    "local_path": paths.local_audio_dir.join("missing.mp3").to_string_lossy()
+                }
+            ],
+            "playlists": [
+                {
+                    "id": "pl_imp",
+                    "name": "导入歌单",
+                    "trackIds": ["tr_bili_imp", "tr_local_alive", "tr_local_dead"],
+                    "createdAt": 100
+                }
+            ],
+            "settings": {
+                "sessdata": "leaked-cookie",
+                "biliJct": "leaked-jct",
+                "priorityUps": []
+            }
+        })
+        .to_string();
+
+        // 1. Replace 模式：过滤死本地曲目、保留显式空 priorityUps: []、保留本机 user/uid、清理孤儿 orphan.mp3。
+        let rep = store
+            .import_sanitized_library(&backup, LibraryImportMode::Replace, &cache)
+            .unwrap();
+        assert_eq!(rep.mode, "replace");
+        assert_eq!(rep.imported_tracks, 2);
+        assert_eq!(rep.skipped_dead_local_tracks, 1);
+        assert_eq!(rep.cleaned_orphan_local_files, 1);
+        assert!(alive_local.exists(), "被引用的本地音频必须保留");
+        assert!(!orphan_local.exists(), "孤儿本地音频应安全清理");
+        assert!(store.settings().priority_ups.is_empty(), "显式空 priorityUps 必须尊重 CD-12");
+        assert_eq!(store.settings().dede_user_id, "999");
+        assert!(store.settings().user.is_some());
+        assert!(store.settings().sessdata.is_empty());
+        assert_eq!(
+            store.get_playlist("pl_imp").unwrap().track_ids,
+            vec!["tr_bili_imp".to_string(), "tr_local_alive".to_string()]
+        );
+
+        // 2. Merge 模式：新增曲目合并入库，不删既有曲目。
+        let delta = serde_json::json!({
+            "version": 1,
+            "tracks": [
+                {
+                    "id": "tr_bili_imp",
+                    "source": "bilibili",
+                    "bvid": "BV1IMP000001",
+                    "cid": 2001,
+                    "page": 1,
+                    "title": "重复B站歌",
+                    "artist": "歌手"
+                },
+                {
+                    "id": "tr_bili_new2",
+                    "source": "bilibili",
+                    "bvid": "BV1IMP000002",
+                    "cid": 2002,
+                    "page": 1,
+                    "title": "新增合并歌",
+                    "artist": "歌手2"
+                }
+            ],
+            "playlists": [
+                {
+                    "id": "pl_imp",
+                    "name": "导入歌单",
+                    "trackIds": ["tr_bili_new2"],
+                    "createdAt": 101
+                }
+            ],
+            "settings": { "priorityUps": [] }
+        })
+        .to_string();
+        let merge_rep = store
+            .import_sanitized_library(&delta, LibraryImportMode::Merge, &cache)
+            .unwrap();
+        assert_eq!(merge_rep.mode, "merge");
+        assert_eq!(merge_rep.imported_tracks, 1);
+        assert_eq!(store.tracks().len(), 3);
+        assert!(store
+            .get_playlist("pl_imp")
+            .unwrap()
+            .track_ids
+            .contains(&"tr_bili_new2".to_string()));
+    }
+
+    #[test]
+    fn bw021_bw054_chapter_dedup_d05_page_update_patch_validation_and_playlist_check() {
+        let (_tmp, _paths, _cache, mut store) = new_store("library-bw021-bw054");
+
+        // BW-054: 无效 playlist_id 必须报 NotFound。
+        let item = TrackImportItem {
+            bvid: "BV1VAL0000001".to_string(),
+            cid: 500,
+            page: 1,
+            title: "校验曲目".to_string(),
+            ..TrackImportItem::default()
+        };
+        assert!(matches!(
+            store.import_tracks(std::slice::from_ref(&item), Some("pl_nonexistent"), None),
+            Err(CoreError::NotFound(_))
+        ));
+
+        let imported = store.import_tracks(&[item], None, None).unwrap();
+        let tid = imported.added[0].id.clone();
+
+        // BW-021: D-05 单曲补挂 collectionId 时同步更新 page。
+        let col_item = TrackImportItem {
+            bvid: "BV1VAL0000001".to_string(),
+            cid: 500,
+            page: 7,
+            collection_id: Some("bili_season_77".to_string()),
+            collection_title: Some("合集77".to_string()),
+            ..TrackImportItem::default()
+        };
+        let upgraded = store.import_tracks(&[col_item], None, None).unwrap();
+        assert_eq!(upgraded.added[0].page, 7);
+
+        // BW-054: patch_track 拒绝负值与无效裁剪区间。
+        assert!(store.patch_track(&tid, serde_json::json!({"trimStart": -1.0})).is_err());
+        assert!(store.patch_track(&tid, serde_json::json!({"trimStart": 10.0, "trimEnd": 10.2})).is_err());
+        assert!(store.patch_track(&tid, serde_json::json!({"duration": -5})).is_err());
+        assert!(store.patch_track(&tid, serde_json::json!({"playCount": -1})).is_err());
+        assert!(store.patch_track(&tid, serde_json::json!({"trimStart": 10.0, "trimEnd": 0.0})).is_ok());
+
+        // BW-021: 重复拆分同一曲目不得生成重复章节曲目。
+        let timeline = ChapterTimeline {
+            cid: 500,
+            total_duration: 240,
+            chapters: vec![
+                Chapter { start: 0.0, end: 120.0, title: "第一章".to_string() },
+                Chapter { start: 120.0, end: 120.0, title: "第二章".to_string() },
+            ],
+        };
+        let first_split = store.split_track_into_chapters(&tid, &timeline).unwrap();
+        assert_eq!(first_split.tracks[1].duration, 120);
+        let count_after_first = store.tracks().len();
+        let second_split = store.split_track_into_chapters(&tid, &timeline).unwrap();
+        assert_eq!(store.tracks().len(), count_after_first, "重复拆章不得新增重复曲目");
+        assert_eq!(second_split.tracks[0].id, first_split.tracks[0].id);
     }
 }

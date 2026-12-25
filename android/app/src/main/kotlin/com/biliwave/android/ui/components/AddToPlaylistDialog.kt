@@ -33,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -150,20 +151,54 @@ fun AddToPlaylistDialog(
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Sheet header
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = "加入歌单",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = palette.textPrimary,
-                )
-                Text(
-                    text = trackTitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            // Sheet header with optional select-all action for multi-playlist selection (BW-104)
+            val selectablePlaylistIds = remember(playlists, existingTrackId) {
+                playlists
+                    .filterNot { isTrackAlreadyInPlaylist(it, existingTrackId) }
+                    .map { it.id }
+            }
+            val allPlaylistsSelected = selectablePlaylistIds.isNotEmpty() &&
+                selectablePlaylistIds.all { it in selectedIdSet }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = "加入歌单",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.textPrimary,
+                    )
+                    Text(
+                        text = trackTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (selectablePlaylistIds.size >= 2) {
+                    TextButton(
+                        onClick = {
+                            haptics.microTick()
+                            selectedIdList = if (allPlaylistsSelected) {
+                                emptyList()
+                            } else {
+                                selectablePlaylistIds
+                            }
+                        },
+                        modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+                    ) {
+                        Text(
+                            text = if (allPlaylistsSelected) "取消全选" else "全选 (${selectablePlaylistIds.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
 
             // Top quick-create row / inline form

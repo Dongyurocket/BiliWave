@@ -34,12 +34,18 @@ pub(crate) fn python_percent_encode(input: &str, safe_slash: bool, space_as_plus
     out
 }
 
-/// 对齐 Python `urllib.parse.quote(s)`（默认 `safe='/'`，空格编码为 `%20`）。
+/// RFC 3986 查询参数编码：保留 `A-Za-z0-9-_.~`，空格编码为 `%20`（用于 B 站 WBI 签名与请求 URL）。
+pub(crate) fn rfc3986_query_encode(input: &str) -> String {
+    python_percent_encode(input, false, false)
+}
+
+/// 兼容 `urllib.parse.quote(s)`（默认 `safe='/'`，空格编码为 `%20`）。
 pub(crate) fn python_quote(input: &str) -> String {
     python_percent_encode(input, true, false)
 }
 
-/// 对齐 Python `urllib.parse.quote_plus(s)`（空格编码为 `+`）。
+/// 兼容 `urllib.parse.quote_plus(s)`（空格编码为 `+`）。
+#[cfg(test)]
 pub(crate) fn python_quote_plus(input: &str) -> String {
     python_percent_encode(input, false, true)
 }
@@ -95,9 +101,7 @@ pub(crate) fn python_round_int(value: f64) -> i64 {
     let diff = value - floor;
     let result = if diff > 0.5 {
         floor + 1.0
-    } else if diff < 0.5 {
-        floor
-    } else if (floor as i64) % 2 == 0 {
+    } else if diff < 0.5 || (floor as i64) % 2 == 0 {
         floor
     } else {
         floor + 1.0
@@ -116,9 +120,7 @@ pub(crate) fn python_round_to(value: f64, digits: i32) -> f64 {
     let diff = scaled - floor;
     let rounded = if diff > 0.5 {
         floor + 1.0
-    } else if diff < 0.5 {
-        floor
-    } else if (floor as i64) % 2 == 0 {
+    } else if diff < 0.5 || (floor as i64) % 2 == 0 {
         floor
     } else {
         floor + 1.0
@@ -370,6 +372,7 @@ mod tests {
     #[test]
     fn percent_encoding_matches_python_rules() {
         assert_eq!(python_percent_encode("hello world", false, true), "hello+world");
+        assert_eq!(rfc3986_query_encode("hello world/a~b-c_d.e"), "hello%20world%2Fa~b-c_d.e");
         assert_eq!(python_quote("a/b c"), "a/b%20c");
         assert_eq!(python_quote_plus("a/b c"), "a%2Fb+c");
         assert_eq!(python_quote("测试"), "%E6%B5%8B%E8%AF%95");

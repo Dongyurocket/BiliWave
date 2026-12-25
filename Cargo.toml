@@ -10,12 +10,11 @@ exclude = [
 ]
 
 [workspace.package]
-version = "3.2.1"
+version = "3.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["BiliWave Contributors", "Dongyurocket"]
 repository = "https://github.com/Dongyurocket/BiliWave"
-homepage = "https://github.com/Dongyurocket/BiliWave"
 
 [profile.release]
 opt-level = "z"

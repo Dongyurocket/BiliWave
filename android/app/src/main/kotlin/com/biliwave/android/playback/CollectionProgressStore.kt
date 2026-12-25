@@ -1,6 +1,7 @@
 package com.biliwave.android.playback
 
 import android.content.Context
+import androidx.core.content.edit
 import com.biliwave.android.core.CollectionProgress
 import com.biliwave.android.core.LibraryCollectionItem
 import com.biliwave.android.core.TrackItem
@@ -31,11 +32,11 @@ class SharedPreferencesProgressBackend(
     override fun getString(key: String): String? = prefs.getString(key, null)
 
     override fun putString(key: String, value: String) {
-        prefs.edit().putString(key, value).apply()
+        prefs.edit { putString(key, value) }
     }
 
     override fun remove(key: String) {
-        prefs.edit().remove(key).apply()
+        prefs.edit { remove(key) }
     }
 
     companion object {
@@ -100,10 +101,14 @@ class CollectionProgressStore(
     fun ensureLoaded() {
         if (loaded) return
         synchronized(lock) {
-            if (loaded) return
-            _progressMap.value = loadPersisted()
-            loaded = true
+            ensureLoadedLocked()
         }
+    }
+
+    private fun ensureLoadedLocked() {
+        if (loaded) return
+        _progressMap.value = loadPersisted()
+        loaded = true
     }
 
     /** Returns the persisted [CollectionProgress] for [collectionKey], or `null` if none exists. */
@@ -166,6 +171,8 @@ class CollectionProgressStore(
         }
 
         synchronized(lock) {
+            // BW-011: ensure persisted entries are hydrated before any write overwrites the store.
+            ensureLoadedLocked()
             if (!force) {
                 val stamp = lastPersistedMeta[cleanKey]
                 if (stamp != null &&
@@ -233,6 +240,8 @@ class CollectionProgressStore(
         }
 
         synchronized(lock) {
+            // BW-011: hydrate deferred store before writing so prior entries are never wiped.
+            ensureLoadedLocked()
             putAndPersistLocked(cleanKey, entry, nowMs)
         }
     }
@@ -267,6 +276,7 @@ class CollectionProgressStore(
         val cleanKey = collectionKey.trim()
         if (cleanKey.isEmpty()) return
         synchronized(lock) {
+            ensureLoadedLocked()
             lastPersistedMeta.remove(cleanKey)
             val current = _progressMap.value
             if (cleanKey !in current) return
@@ -278,6 +288,7 @@ class CollectionProgressStore(
     /** Removes all stored progress entries whose keys are no longer in [validKeys]. */
     fun pruneRemovedCollections(validKeys: Set<String>) {
         synchronized(lock) {
+            ensureLoadedLocked()
             val current = _progressMap.value
             val next = current.filterKeys { it in validKeys }
             if (next.size == current.size) return

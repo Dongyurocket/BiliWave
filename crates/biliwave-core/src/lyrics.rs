@@ -1,7 +1,6 @@
 //! 双语歌词系统：LRC/SRT/纯文本解析、候选评分、磁盘缓存与多源检索。
 //!
-//! 纯函数与基线 `server.py:1477-1945` 保持一致；`LyricsService` 支持自定义
-//! B 站/网易云/LRCLIB 基础地址，可完全离线测试。
+//! `LyricsService` 支持自定义 B 站/网易云/LRCLIB 基础地址，可完全离线测试。
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -18,12 +17,11 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::bilibili::{
-    api_url, build_default_http_client, build_request_headers, string_params, BiliHeaders,
-    BILI_USER_AGENT,
+    api_url, build_default_http_client, string_params, BiliHeaders, BuvidCache, BILI_USER_AGENT,
 };
 use crate::cache::is_safe_cache_key;
 use crate::error::CoreError;
-use crate::library::{smart_clean_meta, Settings, Track};
+use crate::library::{default_priority_ups, smart_clean_meta, PriorityUp, Settings, Track};
 use crate::paths::AppPaths;
 use crate::util::{
     collapse_whitespace, json_get, json_to_f64, json_to_i64, json_truthy, python_quote,
@@ -31,8 +29,10 @@ use crate::util::{
 };
 use crate::wbi::{derive_mixin_key, sign_wbi_params, WbiKeyCache};
 
-/// 网易云/LRCLIB 候选检索单次调用默认总时间预算（10 秒，消除 288s 最坏阻塞）。
+/// 网易云/LRCLIB 候选检索单次调用默认总时间预算（10 秒）。
 pub const DEFAULT_LYRIC_SEARCH_BUDGET: Duration = Duration::from_secs(10);
+/// B 站 CC/AI 字幕拉取单次调用默认总时间预算（9 秒，`BW-022`）。
+pub const DEFAULT_BILI_SUBTITLE_BUDGET: Duration = Duration::from_secs(9);
 /// 歌词候选拉取最大并发度。
 const MAX_LYRIC_SEARCH_CONCURRENCY: usize = 4;
 
@@ -60,6 +60,9 @@ pub struct LyricPayload {
     /// 时间偏移（秒）。
     #[serde(default)]
     pub offset: f64,
+    /// 是否为用户自定义粘贴或手动选词保存的歌词（`BW-016`）。
+    #[serde(rename = "isCustom", default)]
+    pub is_custom: bool,
 }
 
 impl LyricPayload {
@@ -155,6 +158,11 @@ fn re_lrc_timestamp() -> &'static Regex {
     })
 }
 
+fn re_lrc_offset_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\[offset\s*:\s*([+-]?\d+)\]").expect("LRC offset 正则合法"))
+}
+
 fn re_srt_timestamp() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -187,6 +195,16 @@ fn parse_fractional_seconds(raw: Option<&str>) -> f64 {
 
 fn parse_lrc_map(text: &str) -> Vec<(f64, String)> {
     let timestamp_re = re_lrc_timestamp();
+    let offset_re = re_lrc_offset_tag();
+    let mut offset_sec = 0.0f64;
+    for line in text.lines() {
+        if let Some(caps) = offset_re.captures(line) {
+            if let Some(ms) = caps.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
+                offset_sec = ms as f64 / 1000.0;
+            }
+        }
+    }
+
     let mut out: Vec<(f64, String)> = Vec::new();
     for line in text.lines() {
         let mut matched = false;
@@ -202,7 +220,9 @@ fn parse_lrc_map(text: &str) -> Vec<(f64, String)> {
                 .and_then(|m| m.as_str().parse::<i64>().ok())
                 .unwrap_or(0);
             let frac = parse_fractional_seconds(captures.get(3).map(|m| m.as_str()));
-            let time = python_round_to(mm as f64 * 60.0 + ss as f64 + frac, 3);
+            // 按标准 LRC `[offset:ms]` 语义：正值提前显示（时间戳减去 offset），负值延后显示。
+            let adjusted = (mm as f64 * 60.0 + ss as f64 + frac - offset_sec).max(0.0);
+            let time = python_round_to(adjusted, 3);
             times.push(time);
         }
         if !matched {
@@ -220,43 +240,117 @@ fn parse_lrc_map(text: &str) -> Vec<(f64, String)> {
     out
 }
 
-/// 解析 LRC 原文与译文，按时间排序并通过二分查找匹配 0.45 秒容差内的最近译文（O(N log M)）。
+/// 解析 LRC 原文与译文（支持 `[offset:ms]`、无译文串时合并同时间戳双语粘贴行、且每条译文仅匹配最近一条原文不复用，`BW-022`）。
 pub fn parse_lrc_lines(lrc_text: &str, trans_text: &str) -> Vec<LyricLine> {
     let main_lines = parse_lrc_map(lrc_text);
     let trans_lines = parse_lrc_map(trans_text);
-    let mut result = Vec::with_capacity(main_lines.len());
-    for (time, text) in main_lines {
-        let mut trans = String::new();
-        if !trans_lines.is_empty() {
-            let idx = trans_lines.partition_point(|(ts, _)| *ts < time);
-            let left = if idx > 0 {
-                let mut first_same = idx - 1;
-                let left_ts = trans_lines[first_same].0;
-                while first_same > 0 && trans_lines[first_same - 1].0 == left_ts {
-                    first_same -= 1;
-                }
-                Some(&trans_lines[first_same])
-            } else {
-                None
-            };
-            let right = trans_lines.get(idx);
-            let best = match (left, right) {
-                (Some(l), Some(r)) => {
-                    if (l.0 - time).abs() <= (r.0 - time).abs() {
-                        l
-                    } else {
-                        r
+
+    // 当未提供独立译文文本时，合并同时间戳的连续双语粘贴行，避免丢原文或拆成两行。
+    if trans_lines.is_empty() {
+        let mut merged: Vec<LyricLine> = Vec::with_capacity(main_lines.len());
+        for (time, text) in main_lines {
+            if let Some(last) = merged.last_mut() {
+                if (last.time - time).abs() < 0.001 {
+                    if text == last.text {
+                        continue;
                     }
+                    if last.trans.is_empty() {
+                        last.trans = text;
+                    } else if last.trans != text {
+                        last.trans.push_str(" / ");
+                        last.trans.push_str(&text);
+                    }
+                    continue;
                 }
-                (Some(l), None) => l,
-                (None, Some(r)) => r,
-                (None, None) => unreachable!("trans_lines 非空"),
-            };
-            if (best.0 - time).abs() < 0.45 {
-                trans = best.1.clone();
+            }
+            merged.push(LyricLine {
+                time,
+                text,
+                trans: String::new(),
+            });
+        }
+        return merged;
+    }
+
+    let mut used_trans = vec![false; trans_lines.len()];
+    let mut result = Vec::with_capacity(main_lines.len());
+    for (main_idx, (time, text)) in main_lines.iter().enumerate() {
+        let time = *time;
+        let idx = trans_lines.partition_point(|(ts, _)| *ts < time);
+
+        // 向左查找最近的未使用译文（同时间戳时优先最早条目）。
+        let mut left_candidate: Option<usize> = None;
+        let mut l = idx;
+        while l > 0 {
+            l -= 1;
+            if (time - trans_lines[l].0).abs() >= 0.45 {
+                break;
+            }
+            if !used_trans[l] {
+                let target_ts = trans_lines[l].0;
+                let mut earliest = l;
+                while earliest > 0 && trans_lines[earliest - 1].0 == target_ts {
+                    earliest -= 1;
+                }
+                while earliest <= l && used_trans[earliest] {
+                    earliest += 1;
+                }
+                if earliest <= l {
+                    left_candidate = Some(earliest);
+                }
+                break;
             }
         }
-        result.push(LyricLine { time, text, trans });
+
+        // 向右查找最近的未使用译文。
+        let mut right_candidate: Option<usize> = None;
+        let mut r = idx;
+        while r < trans_lines.len() {
+            if (trans_lines[r].0 - time).abs() >= 0.45 {
+                break;
+            }
+            if !used_trans[r] {
+                right_candidate = Some(r);
+                break;
+            }
+            r += 1;
+        }
+
+        let best_idx = match (left_candidate, right_candidate) {
+            (Some(li), Some(ri)) => {
+                if (trans_lines[li].0 - time).abs() <= (trans_lines[ri].0 - time).abs() {
+                    Some(li)
+                } else {
+                    Some(ri)
+                }
+            }
+            (Some(li), None) => Some(li),
+            (None, Some(ri)) => Some(ri),
+            (None, None) => None,
+        };
+
+        let mut trans = String::new();
+        if let Some(chosen) = best_idx {
+            let chosen_ts = trans_lines[chosen].0;
+            let cur_dist = (chosen_ts - time).abs();
+            // 若下一条原文严格更接近该译文，则让给下一条原文，避免抢占与重复复用。
+            let next_is_closer = main_lines
+                .get(main_idx + 1)
+                .is_some_and(|(next_time, _)| {
+                    let next_dist = (chosen_ts - *next_time).abs();
+                    next_dist < 0.45 && next_dist + 1e-6 < cur_dist
+                });
+            if !next_is_closer {
+                used_trans[chosen] = true;
+                trans = trans_lines[chosen].1.clone();
+            }
+        }
+
+        result.push(LyricLine {
+            time,
+            text: text.clone(),
+            trans,
+        });
     }
     result
 }
@@ -417,21 +511,25 @@ fn trim_candidate_chars(input: &str) -> &str {
     input.trim_matches(|ch: char| " -–—|｜·:：".contains(ch))
 }
 
-/// 从杂乱 B 站标题提取最多 6 个去重歌词检索关键词。
+/// 从杂乱 B 站标题提取最多 6 个去重歌词检索关键词（使用默认优先 UP 过滤集）。
 pub fn extract_lyric_queries(raw_title: &str, raw_artist: &str) -> Vec<String> {
+    extract_lyric_queries_with_priority_ups(raw_title, raw_artist, &default_priority_ups())
+}
+
+/// 从杂乱 B 站标题提取最多 6 个去重歌词检索关键词，动态剥离 `priority_ups` 中的 UP 名（`BW-094`）。
+pub fn extract_lyric_queries_with_priority_ups(
+    raw_title: &str,
+    raw_artist: &str,
+    priority_ups: &[PriorityUp],
+) -> Vec<String> {
     let (song, singer) = smart_clean_meta(raw_title, raw_artist);
-    let noisy_artists = [
-        "vv音乐局",
-        "jlrs-jayfm",
-        "本地音乐",
-        "b站音乐人",
-        "b站up主",
-        "苏维埃冰棺中的伊利亚",
-        "恶役大纱布",
-        "切剣",
-        "一个无聊的念",
-    ];
-    let clean_singer = if noisy_artists.contains(&singer.to_lowercase().as_str()) {
+    let singer_lower = singer.to_lowercase();
+    let generic_placeholders = ["本地音乐", "b站音乐人", "b站up主"];
+    let is_priority_up_name = priority_ups.iter().any(|up| {
+        let name = up.name.trim();
+        !name.is_empty() && name.to_lowercase() == singer_lower
+    });
+    let clean_singer = if generic_placeholders.contains(&singer_lower.as_str()) || is_priority_up_name {
         String::new()
     } else {
         singer.clone()
@@ -631,10 +729,12 @@ impl LyricCache {
         self.read_payload(&path)
     }
 
-    /// 读取自定义歌词缓存（非法 `track_id` 直接返回 `None`）。
+    /// 读取自定义歌词缓存（非法 `track_id` 直接返回 `None`；读取结果恒标 `is_custom = true`）。
     pub fn read_custom(&self, track_id: &str) -> Option<LyricPayload> {
         let path = self.try_custom_file(track_id).ok()?;
-        self.read_payload(&path)
+        let mut payload = self.read_payload(&path)?;
+        payload.is_custom = true;
+        Some(payload)
     }
 
     /// 按基线优先级读取缓存：自定义文件优先且不限行数；常规文件需至少 4 行。
@@ -729,6 +829,7 @@ pub struct LyricsService {
     http: reqwest::Client,
     endpoints: LyricsEndpoints,
     wbi_cache: Arc<WbiKeyCache>,
+    buvid_cache: Arc<BuvidCache>,
     cache: LyricCache,
 }
 
@@ -737,6 +838,7 @@ impl std::fmt::Debug for LyricsService {
         f.debug_struct("LyricsService")
             .field("endpoints", &self.endpoints)
             .field("wbi_cache", &self.wbi_cache)
+            .field("buvid_cache", &self.buvid_cache)
             .field("cache_dir", &self.cache.dir())
             .finish()
     }
@@ -769,12 +871,41 @@ impl LyricsService {
         http: reqwest::Client,
         wbi_cache: Arc<WbiKeyCache>,
     ) -> Self {
+        Self::from_shared_with_buvid(
+            cache_lyric_dir,
+            endpoints,
+            http,
+            wbi_cache,
+            Arc::new(BuvidCache::new()),
+        )
+    }
+
+    /// 使用共享的 `reqwest::Client`、`Arc<WbiKeyCache>` 与 `Arc<BuvidCache>` 构造歌词服务（`BW-015`）。
+    pub fn from_shared_with_buvid(
+        cache_lyric_dir: impl Into<PathBuf>,
+        endpoints: LyricsEndpoints,
+        http: reqwest::Client,
+        wbi_cache: Arc<WbiKeyCache>,
+        buvid_cache: Arc<BuvidCache>,
+    ) -> Self {
         Self {
             http,
             endpoints,
             wbi_cache,
+            buvid_cache,
             cache: LyricCache::new(cache_lyric_dir),
         }
+    }
+
+    /// 替换共享的 `Arc<BuvidCache>`（链式构造辅助）。
+    pub fn with_buvid_cache(mut self, buvid_cache: Arc<BuvidCache>) -> Self {
+        self.buvid_cache = buvid_cache;
+        self
+    }
+
+    /// 获取共享的 `Arc<BuvidCache>` 句柄。
+    pub fn shared_buvid_cache(&self) -> Arc<BuvidCache> {
+        Arc::clone(&self.buvid_cache)
     }
 
     /// 歌词磁盘缓存引用。
@@ -817,6 +948,13 @@ impl LyricsService {
             .send()
             .await
             .map_err(|err| CoreError::upstream(format!("歌词请求失败：{err}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(CoreError::upstream(format!(
+                "歌词上游返回异常状态 (HTTP {})",
+                status.as_u16()
+            )));
+        }
         response
             .json::<Value>()
             .await
@@ -836,9 +974,15 @@ impl LyricsService {
         self.send_json(request).await
     }
 
+    async fn bili_request_headers(&self, settings: &Settings) -> BiliHeaders {
+        self.buvid_cache
+            .request_headers(&self.http, &self.endpoints.bilibili_api, settings)
+            .await
+    }
+
     async fn get_wbi_mixin_key(&self, settings: &Settings) -> Result<String, CoreError> {
         let url = api_url(&self.endpoints.bilibili_api, "/x/web-interface/nav");
-        let headers = build_request_headers(settings);
+        let headers = self.bili_request_headers(settings).await;
         self.wbi_cache
             .get_or_refresh(|| async {
                 let payload = self.get_json_with_timeout(&url, &headers, None).await?;
@@ -853,17 +997,36 @@ impl LyricsService {
             .await
     }
 
-    /// B 站 CC/AI 字幕候选。
+    /// B 站 CC/AI 字幕候选（有限并发 ≤4 + 9s 总预算，`BW-022`）。
     pub async fn fetch_bili_subtitle_candidates(
         &self,
         track: &Track,
         settings: &Settings,
     ) -> Vec<LyricCandidate> {
-        if track.source != "bilibili" || track.bvid.is_empty() || track.cid == 0 {
+        self.fetch_bili_subtitle_candidates_with_budget(
+            track,
+            settings,
+            DEFAULT_BILI_SUBTITLE_BUDGET,
+        )
+        .await
+    }
+
+    /// B 站 CC/AI 字幕候选（可指定总时间预算，便于测试超时约束）。
+    pub async fn fetch_bili_subtitle_candidates_with_budget(
+        &self,
+        track: &Track,
+        settings: &Settings,
+        budget: Duration,
+    ) -> Vec<LyricCandidate> {
+        if budget.is_zero() || track.source != "bilibili" || track.bvid.is_empty() || track.cid == 0
+        {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let headers = build_request_headers(settings);
+        let deadline = Instant::now() + budget;
+        let headers = match tokio::time::timeout_at(deadline, self.bili_request_headers(settings)).await {
+            Ok(h) => h,
+            Err(_) => return Vec::new(),
+        };
         let params = string_params(&[
             ("bvid", track.bvid.clone()),
             ("cid", track.cid.to_string()),
@@ -871,16 +1034,32 @@ impl LyricsService {
         let had_cached_wbi = self.wbi_cache.has_valid_key();
         let mut retried = false;
         let payload = loop {
-            let Ok(mixin_key) = self.get_wbi_mixin_key(settings).await else {
-                return out;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Vec::new();
+            };
+            if remaining.is_zero() {
+                return Vec::new();
+            }
+            let Ok(Ok(mixin_key)) =
+                tokio::time::timeout(remaining, self.get_wbi_mixin_key(settings)).await
+            else {
+                return Vec::new();
             };
             let query = sign_wbi_params(&params, &mixin_key);
             let url = format!(
                 "{}?{query}",
                 api_url(&self.endpoints.bilibili_api, "/x/player/wbi/v2")
             );
-            let Ok(resp) = self.get_json_with_timeout(&url, &headers, None).await else {
-                return out;
+            let Some(req_remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Vec::new();
+            };
+            let Ok(Ok(resp)) = tokio::time::timeout(
+                req_remaining,
+                self.get_json_with_timeout(&url, &headers, Some(req_remaining)),
+            )
+            .await
+            else {
+                return Vec::new();
             };
             let code = resp.get("code").map(|v| json_to_i64(Some(v)));
             if !retried
@@ -897,7 +1076,14 @@ impl LyricsService {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for subtitle in subtitles {
+        if subtitles.is_empty() || Instant::now() >= deadline {
+            return Vec::new();
+        }
+
+        let sem = Arc::new(Semaphore::new(MAX_LYRIC_SEARCH_CONCURRENCY));
+        let mut join_set = JoinSet::new();
+        let track_title = track.title.clone();
+        for (idx, subtitle) in subtitles.into_iter().enumerate() {
             let mut subtitle_url = subtitle
                 .get("subtitle_url")
                 .and_then(Value::as_str)
@@ -909,90 +1095,119 @@ impl LyricsService {
             if subtitle_url.is_empty() {
                 continue;
             }
-            let base_headers = BiliHeaders::default_headers();
-            let Ok(subtitle_json) = self
-                .get_json_with_timeout(&subtitle_url, &base_headers, None)
+            let service = self.clone();
+            let sem = Arc::clone(&sem);
+            let title = track_title.clone();
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                let req_timeout = remaining.min(Duration::from_secs(6));
+                let base_headers = BiliHeaders::default_headers();
+                let subtitle_json = tokio::time::timeout(
+                    req_timeout,
+                    service.get_json_with_timeout(&subtitle_url, &base_headers, Some(req_timeout)),
+                )
                 .await
-            else {
-                continue;
-            };
-            let mut lines = Vec::new();
-            for row in subtitle_json
-                .get("body")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-            {
-                let content = row
-                    .get("content")
+                .ok()?
+                .ok()?;
+                let mut lines = Vec::new();
+                for row in subtitle_json
+                    .get("body")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    let content = row
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !content.is_empty() {
+                        lines.push(LyricLine {
+                            time: python_round_to(json_to_f64(row.get("from")), 3),
+                            text: content.to_string(),
+                            trans: String::new(),
+                        });
+                    }
+                }
+                if lines.is_empty() {
+                    return None;
+                }
+                let lan = subtitle
+                    .get("lan")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .trim();
-                if !content.is_empty() {
-                    lines.push(LyricLine {
-                        time: python_round_to(json_to_f64(row.get("from")), 3),
-                        text: content.to_string(),
-                        trans: String::new(),
+                    .to_string();
+                let ai_type = json_to_i64(subtitle.get("ai_type"));
+                let is_ai = ai_type == 1 || lan.starts_with("ai-");
+                let lan_doc = subtitle
+                    .get("lan_doc")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if lan.is_empty() {
+                            "CC".to_string()
+                        } else {
+                            lan.clone()
+                        }
                     });
-                }
-            }
-            if lines.is_empty() {
-                continue;
-            }
-            let lan = subtitle
-                .get("lan")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let ai_type = json_to_i64(subtitle.get("ai_type"));
-            let is_ai = ai_type == 1 || lan.starts_with("ai-");
-            let lan_doc = subtitle
-                .get("lan_doc")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if lan.is_empty() {
-                        "CC".to_string()
-                    } else {
-                        lan.clone()
-                    }
-                });
-            let line_count = lines.len();
-            let score = if is_ai {
-                0.2
-            } else if line_count >= 8 {
-                0.95
-            } else {
-                0.15
-            };
-            let provider = if is_ai { "bili_ai" } else { "bili_cc" };
-            let artist = if is_ai {
-                format!("B站AI识别字幕 ({lan_doc})")
-            } else {
-                format!("B站内嵌字幕 ({lan_doc})")
-            };
-            let source = if is_ai {
-                format!("B站 AI 字幕 ({lan_doc})")
-            } else {
-                format!("B站字幕 ({lan_doc})")
-            };
-            out.push(LyricCandidate {
-                id: format!("bili:{lan}"),
-                provider: provider.to_string(),
-                is_ai: Some(is_ai),
-                title: track.title.clone(),
-                artist,
-                duration: None,
-                line_count,
-                has_trans: false,
-                score,
-                source,
-                lines,
-                preview: None,
+                let line_count = lines.len();
+                let score = if is_ai {
+                    0.2
+                } else if line_count >= 8 {
+                    0.95
+                } else {
+                    0.15
+                };
+                let provider = if is_ai { "bili_ai" } else { "bili_cc" };
+                let artist = if is_ai {
+                    format!("B站AI识别字幕 ({lan_doc})")
+                } else {
+                    format!("B站内嵌字幕 ({lan_doc})")
+                };
+                let source = if is_ai {
+                    format!("B站 AI 字幕 ({lan_doc})")
+                } else {
+                    format!("B站字幕 ({lan_doc})")
+                };
+                Some((
+                    idx,
+                    LyricCandidate {
+                        id: format!("bili:{lan}"),
+                        provider: provider.to_string(),
+                        is_ai: Some(is_ai),
+                        title,
+                        artist,
+                        duration: None,
+                        line_count,
+                        has_trans: false,
+                        score,
+                        source,
+                        lines,
+                        preview: None,
+                    },
+                ))
             });
         }
-        out
+
+        let mut indexed: Vec<(usize, LyricCandidate)> = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+                Ok(Some(Ok(Some(pair)))) => indexed.push(pair),
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    join_set.abort_all();
+                    break;
+                }
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, cand)| cand).collect()
     }
 
     fn netease_headers(&self) -> BiliHeaders {
@@ -1382,20 +1597,51 @@ impl LyricsService {
                 if !manual && score < 0.42 {
                     continue;
                 }
+                let duration = python_round_int(json_to_f64(item.get("duration")));
                 let synced = item
                     .get("syncedLyrics")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let parsed = if synced.is_empty() {
+                let mut used_plain = false;
+                let mut parsed = if synced.is_empty() {
                     Vec::new()
                 } else {
                     parse_lrc_lines(synced, "")
                 };
+                // BW-094: syncedLyrics 缺失或不足时回退至 plainLyrics（按时长均匀排布）。
+                if parsed.len() < 4 {
+                    if let Some(plain) = item
+                        .get("plainLyrics")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let (plain_lines, _) = parse_custom_lyrics_input(plain, duration as f64);
+                        if plain_lines.len() >= 4 {
+                            parsed = plain_lines;
+                            used_plain = true;
+                        }
+                    }
+                }
                 if parsed.len() < 4 {
                     continue;
                 }
-                let duration = python_round_int(json_to_f64(item.get("duration")));
                 let line_count = parsed.len();
+                let effective_score = if used_plain {
+                    python_round_to(score * 0.85, 3)
+                } else {
+                    score
+                };
+                let base_source = if artist.is_empty() {
+                    format!("LRCLIB · {name}")
+                } else {
+                    format!("LRCLIB · {name} · {artist}")
+                };
+                let source = if used_plain {
+                    format!("{base_source} (纯文本)")
+                } else {
+                    base_source
+                };
                 candidates.push(LyricCandidate {
                     id: format!("lrclib:{record_id}"),
                     provider: "lrclib".to_string(),
@@ -1409,12 +1655,8 @@ impl LyricsService {
                     duration: Some(duration),
                     line_count,
                     has_trans: false,
-                    score,
-                    source: if artist.is_empty() {
-                        format!("LRCLIB · {name}")
-                    } else {
-                        format!("LRCLIB · {name} · {artist}")
-                    },
+                    score: effective_score,
+                    source,
                     lines: parsed,
                     preview: None,
                 });
@@ -1456,7 +1698,11 @@ impl LyricsService {
         let queries: Vec<String> = if !custom_q.is_empty() {
             vec![custom_q.to_string()]
         } else {
-            extract_lyric_queries(&track.title, &track.artist)
+            extract_lyric_queries_with_priority_ups(
+                &track.title,
+                &track.artist,
+                &settings.priority_ups,
+            )
         };
         let mut lines: Vec<LyricLine> = Vec::new();
         let mut source_label = String::new();
@@ -1533,6 +1779,7 @@ impl LyricsService {
             lines,
             source: source_label,
             offset: track.lyric_offset.unwrap_or(0.0),
+            is_custom: false,
         };
         // 试听曲目与自定义关键词查询不写入磁盘缓存，避免产生孤儿 `preview_*.json` 或污染主缓存（CD-14）。
         if !payload.lines.is_empty() && custom_q.is_empty() && !is_preview {
@@ -1552,7 +1799,11 @@ impl LyricsService {
         let queries: Vec<String> = if !q.is_empty() {
             vec![q.to_string()]
         } else {
-            extract_lyric_queries(&track.title, &track.artist)
+            extract_lyric_queries_with_priority_ups(
+                &track.title,
+                &track.artist,
+                &settings.priority_ups,
+            )
         };
         let netease_fut =
             self.search_netease_candidates(&queries, &track.title, &track.artist, true, 6);
@@ -1626,6 +1877,8 @@ impl LyricsService {
             lines,
             source: source_label,
             offset: track.lyric_offset.unwrap_or(0.0),
+            // 凡用户通过粘贴文本或手动选词保存的歌词，均标记 `is_custom = true`（`BW-016`）。
+            is_custom: true,
         };
         self.cache.write(&track.id, &payload)?;
         if is_custom {
@@ -1820,17 +2073,19 @@ mod tests {
             lines: lines.clone(),
             source: "test".to_string(),
             offset: 0.5,
+            is_custom: false,
         };
         assert!(cache.read_cached("tr_a").is_none());
         cache.write("tr_a", &payload).unwrap();
         assert_eq!(cache.read_normal("tr_a"), Some(payload.clone()));
         assert_eq!(cache.read_cached("tr_a"), Some(payload.clone()));
 
-        // 少于 4 行的常规缓存不会被读取，但自定义缓存可以。
+        // 少于 4 行的常规缓存不会被读取，但自定义缓存可以（且强制 is_custom = true）。
         let short = LyricPayload {
             lines: lines[..2].to_vec(),
             source: "short".to_string(),
             offset: 0.0,
+            is_custom: true,
         };
         cache.write("tr_short", &short).unwrap();
         assert!(cache.read_cached("tr_short").is_none());
@@ -2178,6 +2433,7 @@ mod tests {
                 .collect(),
             source: "atomic-v1".to_string(),
             offset: 0.0,
+            is_custom: false,
         };
 
         for bad in ["../escape", "..\\escape", "sub/id", "sub\\id", "tr\0x", "", ".", ".."] {
@@ -2330,9 +2586,11 @@ mod tests {
         assert_eq!(srt_lines[1].text, "第二句");
 
         // 3. cached_offset 尊重显式 Some(0.0)，不再被旧缓存非零偏移覆盖。
-        let mut t = Track::default();
-        t.id = "tr_zero_offset".to_string();
-        t.lyric_offset = Some(0.0);
+        let mut t = Track {
+            id: "tr_zero_offset".to_string(),
+            lyric_offset: Some(0.0),
+            ..Track::default()
+        };
         assert_eq!(cached_offset(&t, 1.5), 0.0);
         t.lyric_offset = None;
         assert_eq!(cached_offset(&t, 1.5), 1.5);
@@ -2367,10 +2625,12 @@ mod tests {
         .unwrap();
         let settings = Settings::default();
 
-        let mut preview_track = Track::default();
-        preview_track.id = "preview_BV1xx411c7mD_123".to_string();
-        preview_track.title = "晴天".to_string();
-        preview_track.artist = "周杰伦".to_string();
+        let preview_track = Track {
+            id: "preview_BV1xx411c7mD_123".to_string(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            ..Track::default()
+        };
         let prev_res = service
             .resolve_lyrics(&preview_track, &settings, None, false)
             .await
@@ -2378,15 +2638,109 @@ mod tests {
         assert_eq!(prev_res.lines.len(), 5);
         assert!(!lyric_dir.join("preview_BV1xx411c7mD_123.json").exists());
 
-        let mut normal_track = Track::default();
-        normal_track.id = "tr_custom_q".to_string();
-        normal_track.title = "晴天".to_string();
-        normal_track.artist = "周杰伦".to_string();
+        let normal_track = Track {
+            id: "tr_custom_q".to_string(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            ..Track::default()
+        };
         let custom_res = service
             .resolve_lyrics(&normal_track, &settings, Some("晴天 周杰伦"), false)
             .await
             .unwrap();
         assert_eq!(custom_res.lines.len(), 5);
         assert!(!lyric_dir.join("tr_custom_q.json").exists());
+    }
+
+    #[tokio::test]
+    async fn bw016_bw022_bw094_offset_bilingual_merge_no_trans_reuse_http_status_and_plain_lrclib() {
+        // 1. BW-022: LRC [offset:ms] 标签生效（+500ms 提前 0.5s）。
+        let with_offset = "[offset:500]\n[00:02.00]第一句\n[00:05.00]第二句";
+        let offset_lines = parse_lrc_lines(with_offset, "");
+        assert_eq!(offset_lines[0].time, 1.5);
+        assert_eq!(offset_lines[1].time, 4.5);
+
+        // 2. BW-022: 同时间戳双语粘贴行合并为 text + trans，绝不丢原文。
+        let bilingual_paste = "[00:10.00]Hello World\n[00:10.00]你好世界\n[00:20.00]Next";
+        let merged = parse_lrc_lines(bilingual_paste, "");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].text, "Hello World");
+        assert_eq!(merged[0].trans, "你好世界");
+        assert_eq!(merged[1].text, "Next");
+        assert_eq!(merged[1].trans, "");
+
+        // 3. BW-022: 译文匹配不跨相邻行重复复用，且优先给更近的原文行。
+        let main = "[00:01.00]Line A\n[00:01.30]Line B";
+        let trans = "[00:01.25]译文B";
+        let matched = parse_lrc_lines(main, trans);
+        assert_eq!(matched[0].trans, "", "不应抢占更贴近下一行的译文");
+        assert_eq!(matched[1].trans, "译文B");
+
+        // 4. BW-094: extract_lyric_queries_with_priority_ups 动态过滤自定义 priority_ups，无硬编码个人 UP 名。
+        let custom_ups = vec![PriorityUp {
+            mid: 1,
+            name: "我的搬运台".to_string(),
+            tag: "测试".to_string(),
+        }];
+        let q_custom = extract_lyric_queries_with_priority_ups("晴天", "我的搬运台", &custom_ups);
+        assert_eq!(q_custom, vec!["晴天".to_string()]);
+        let q_unlisted = extract_lyric_queries_with_priority_ups("晴天", "普通歌手A", &custom_ups);
+        assert!(q_unlisted.contains(&"晴天 普通歌手A".to_string()));
+
+        // 5. BW-016 + BW-022 + BW-094: HTTP 非 2xx 拒绝解析；LRCLIB 回退 plainLyrics；save_track_lyrics 置 is_custom = true。
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/ne/api/search/get/web" => MockResponse::text(500, r#"{"result":{"songs":[]}}"#),
+            "/lrc/api/search" => MockResponse::json(json!([{
+                "id": 777,
+                "trackName": "晴天",
+                "artistName": "周杰伦",
+                "duration": 200,
+                "syncedLyrics": "",
+                "plainLyrics": "故事的小黄花\n从出生那年就飘着\n童年的荡秋千\n随记忆一直晃到现在"
+            }])),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let tmp = TempDir::new("lyrics-bw022-bw094");
+        let service = LyricsService::with_endpoints(
+            tmp.path().join("lyrics"),
+            LyricsEndpoints::new(
+                server.base_url("/bili"),
+                server.base_url("/ne"),
+                server.base_url("/lrc"),
+            ),
+        )
+        .unwrap();
+        let track = sample_track("BV1PLAIN0001", 0, "晴天", "周杰伦");
+        let resolved = service
+            .resolve_lyrics(&track, &Settings::default(), None, false)
+            .await
+            .unwrap();
+        assert!(!resolved.is_custom);
+        assert!(resolved.source.contains("纯文本"));
+        assert_eq!(resolved.lines.len(), 4);
+
+        let saved = service
+            .save_track_lyrics(
+                &track,
+                &json!({
+                    "lines": [
+                        {"time": 1.0, "text": "手动选词1", "trans": ""},
+                        {"time": 2.0, "text": "手动选词2", "trans": ""},
+                        {"time": 3.0, "text": "手动选词3", "trans": ""},
+                        {"time": 4.0, "text": "手动选词4", "trans": ""}
+                    ],
+                    "source": "网易云 · 晴天",
+                    "custom": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(saved.is_custom, "手动选词保存后 is_custom 必须为 true");
+        let reloaded = service
+            .resolve_lyrics(&track, &Settings::default(), None, false)
+            .await
+            .unwrap();
+        assert!(reloaded.is_custom, "从缓存读回的手动选词必须保留 is_custom = true");
     }
 }

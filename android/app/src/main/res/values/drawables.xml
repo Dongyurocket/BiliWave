@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:ignore="UnusedResources">
+    <!-- Override Media3 DefaultMediaNotificationProvider small icon with monochrome BiliWave mark (BW-107). -->
+    <item name="media3_notification_small_icon" type="drawable" tools:override="true">@drawable/ic_stat_biliwave</item>
+</resources>

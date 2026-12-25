@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -148,6 +149,7 @@ import com.biliwave.android.ui.components.BiliWaveTrackRow
 import com.biliwave.android.ui.components.DrawerMetaBadge
 import com.biliwave.android.ui.components.DrawerQuickActionTile
 import com.biliwave.android.ui.components.DrawerSheetActionRow
+import com.biliwave.android.ui.components.LocalSwipeRowCoordinator
 import com.biliwave.android.ui.components.PlayingEqualizerOverlay
 import com.biliwave.android.ui.components.SwipeAction
 import com.biliwave.android.ui.components.formatMs
@@ -159,6 +161,7 @@ import com.biliwave.android.ui.theme.BiliWaveTextStyles
 import com.biliwave.android.ui.theme.BiliWaveTheme
 import com.biliwave.android.ui.theme.LocalReducedMotion
 import com.biliwave.android.ui.theme.rememberBiliWaveHaptics
+import kotlinx.coroutines.delay
 
 internal data class PlaylistUiStateSnapshot(
     val expandedPlaylistId: String?,
@@ -257,6 +260,66 @@ internal fun formatPlaylistTotalDuration(totalSec: Long): String {
     }
 }
 
+internal fun computePlaylistReorderStepPx(
+    neighborHeightPx: Float,
+    itemSpacingPx: Float,
+): Float = neighborHeightPx.coerceAtLeast(32f) + itemSpacingPx.coerceAtLeast(0f)
+
+/**
+ * Immutable callback container for [PlaylistsScreen] (`BW-050`), cutting composable parameter
+ * slots and JIT compilation allocation spikes.
+ */
+@Immutable
+data class PlaylistsScreenActions(
+    val onSwipeActive: (String, Boolean) -> Unit = { _, _ -> },
+    val onCreatePlaylist: (String) -> Unit,
+    val onRenamePlaylist: (playlistId: String, newName: String) -> Unit,
+    val onSetPlaylistDefaultPlayMode: (playlistId: String, mode: PlayMode?) -> Unit,
+    val onPlayPlaylist: (PlaylistItem) -> Unit,
+    val onShufflePlaylist: (PlaylistItem) -> Unit,
+    val onAppendPlaylistToQueue: (PlaylistItem) -> Unit,
+    val onDeletePlaylist: (PlaylistItem) -> Unit,
+    val onRemoveTrackFromPlaylist: (playlistId: String, trackId: String) -> Unit,
+    val onPlayTrackInPlaylist: (PlaylistItem, TrackItem) -> Unit,
+    val onPlayNextTrack: (TrackItem) -> Unit,
+    val onAppendTrackToQueue: (TrackItem) -> Unit,
+    val onAppendTracksToQueue: (List<TrackItem>) -> Unit = {},
+    val onFavoriteTracks: (List<TrackItem>) -> Unit = {},
+    val onRemoveTracksFromPlaylist: (String, List<String>) -> Unit = { _, _ -> },
+    val onSelectionModeChanged: (Boolean) -> Unit = {},
+    val onToggleFavorite: (TrackItem) -> Unit = {},
+    val onAddTrackToPlaylist: (playlistId: String, trackId: String) -> Unit = { _, _ -> },
+    val onCreatePlaylistAndAddTrack: (name: String, trackId: String) -> Unit = { _, _ -> },
+    val onAddTracksToPlaylist: ((playlistId: String, trackIds: List<String>) -> Unit)? = null,
+    val onReorderPlaylistTrack: ((playlistId: String, fromIndex: Int, toIndex: Int) -> Unit)? = null,
+)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun PlaylistsScreen(
+    state: BiliWaveUiState,
+    activeQueueSourceId: String?,
+    currentTrackId: String?,
+    actions: PlaylistsScreenActions,
+    listState: LazyListState = rememberLazyListState(),
+    gridState: LazyGridState = rememberLazyGridState(),
+    isAudioPlaying: Boolean = true,
+    selectedPlaylistId: String? = null,
+    onSelectPlaylist: ((String?) -> Unit)? = null,
+) {
+    PlaylistsScreenContent(
+        state = state,
+        activeQueueSourceId = activeQueueSourceId,
+        currentTrackId = currentTrackId,
+        actions = actions,
+        listState = listState,
+        gridState = gridState,
+        isAudioPlaying = isAudioPlaying,
+        selectedPlaylistId = selectedPlaylistId,
+        onSelectPlaylist = onSelectPlaylist,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun PlaylistsScreen(
@@ -264,6 +327,7 @@ fun PlaylistsScreen(
     activeQueueSourceId: String?,
     currentTrackId: String?,
     listState: LazyListState = rememberLazyListState(),
+    gridState: LazyGridState = rememberLazyGridState(),
     onSwipeActive: (String, Boolean) -> Unit = { _, _ -> },
     onCreatePlaylist: (String) -> Unit,
     onRenamePlaylist: (playlistId: String, newName: String) -> Unit,
@@ -289,10 +353,79 @@ fun PlaylistsScreen(
     selectedPlaylistId: String? = null,
     onSelectPlaylist: ((String?) -> Unit)? = null,
 ) {
+    val actions = PlaylistsScreenActions(
+        onSwipeActive = onSwipeActive,
+        onCreatePlaylist = onCreatePlaylist,
+        onRenamePlaylist = onRenamePlaylist,
+        onSetPlaylistDefaultPlayMode = onSetPlaylistDefaultPlayMode,
+        onPlayPlaylist = onPlayPlaylist,
+        onShufflePlaylist = onShufflePlaylist,
+        onAppendPlaylistToQueue = onAppendPlaylistToQueue,
+        onDeletePlaylist = onDeletePlaylist,
+        onRemoveTrackFromPlaylist = onRemoveTrackFromPlaylist,
+        onPlayTrackInPlaylist = onPlayTrackInPlaylist,
+        onPlayNextTrack = onPlayNextTrack,
+        onAppendTrackToQueue = onAppendTrackToQueue,
+        onAppendTracksToQueue = onAppendTracksToQueue,
+        onFavoriteTracks = onFavoriteTracks,
+        onRemoveTracksFromPlaylist = onRemoveTracksFromPlaylist,
+        onSelectionModeChanged = onSelectionModeChanged,
+        onToggleFavorite = onToggleFavorite,
+        onAddTrackToPlaylist = onAddTrackToPlaylist,
+        onCreatePlaylistAndAddTrack = onCreatePlaylistAndAddTrack,
+        onAddTracksToPlaylist = onAddTracksToPlaylist,
+        onReorderPlaylistTrack = onReorderPlaylistTrack,
+    )
+    PlaylistsScreenContent(
+        state = state,
+        activeQueueSourceId = activeQueueSourceId,
+        currentTrackId = currentTrackId,
+        actions = actions,
+        listState = listState,
+        gridState = gridState,
+        isAudioPlaying = isAudioPlaying,
+        selectedPlaylistId = selectedPlaylistId,
+        onSelectPlaylist = onSelectPlaylist,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun PlaylistsScreenContent(
+    state: BiliWaveUiState,
+    activeQueueSourceId: String?,
+    currentTrackId: String?,
+    actions: PlaylistsScreenActions,
+    listState: LazyListState,
+    gridState: LazyGridState,
+    isAudioPlaying: Boolean,
+    selectedPlaylistId: String?,
+    onSelectPlaylist: ((String?) -> Unit)?,
+) {
     val palette = BiliWaveTheme.colors
     val reducedMotion = LocalReducedMotion.current
     val haptics = rememberBiliWaveHaptics()
-    val gridState = rememberLazyGridState()
+    val onSwipeActive = actions.onSwipeActive
+    val onCreatePlaylist = actions.onCreatePlaylist
+    val onRenamePlaylist = actions.onRenamePlaylist
+    val onSetPlaylistDefaultPlayMode = actions.onSetPlaylistDefaultPlayMode
+    val onPlayPlaylist = actions.onPlayPlaylist
+    val onShufflePlaylist = actions.onShufflePlaylist
+    val onAppendPlaylistToQueue = actions.onAppendPlaylistToQueue
+    val onDeletePlaylist = actions.onDeletePlaylist
+    val onRemoveTrackFromPlaylist = actions.onRemoveTrackFromPlaylist
+    val onPlayTrackInPlaylist = actions.onPlayTrackInPlaylist
+    val onPlayNextTrack = actions.onPlayNextTrack
+    val onAppendTrackToQueue = actions.onAppendTrackToQueue
+    val onAppendTracksToQueue = actions.onAppendTracksToQueue
+    val onFavoriteTracks = actions.onFavoriteTracks
+    val onRemoveTracksFromPlaylist = actions.onRemoveTracksFromPlaylist
+    val onSelectionModeChanged = actions.onSelectionModeChanged
+    val onToggleFavorite = actions.onToggleFavorite
+    val onAddTrackToPlaylist = actions.onAddTrackToPlaylist
+    val onCreatePlaylistAndAddTrack = actions.onCreatePlaylistAndAddTrack
+    val onAddTracksToPlaylist = actions.onAddTracksToPlaylist
+    val onReorderPlaylistTrack = actions.onReorderPlaylistTrack
 
     // Precompute O(1) maps once per tracks/playlists change to eliminate O(N) work during recomposition.
     val trackById = remember(state.tracks) { state.tracks.associateBy { it.id } }
@@ -622,6 +755,7 @@ fun PlaylistsScreen(
                         label = "播放全部",
                         icon = Icons.Rounded.PlayArrow,
                         tint = palette.brandPrimary,
+                        enabled = drawerTracks.isNotEmpty(),
                         modifier = Modifier.weight(1f),
                     ) {
                         onPlayPlaylist(target)
@@ -631,6 +765,7 @@ fun PlaylistsScreen(
                         label = "随机播放",
                         icon = Icons.Rounded.Shuffle,
                         tint = palette.textPrimary,
+                        enabled = drawerTracks.isNotEmpty(),
                         modifier = Modifier.weight(1f),
                     ) {
                         onShufflePlaylist(target)
@@ -1138,14 +1273,17 @@ private fun PlaylistOverviewGrid(
             title = "歌单",
             countText = playlists.size.takeIf { it > 0 }?.toString(),
         ) {
-            PlaylistCompactActionPill(
-                label = "新建歌单",
-                icon = Icons.Rounded.Add,
-                containerColor = palette.brandSoftContainer,
-                contentColor = palette.onBrandSoft,
-                borderColor = palette.brandPrimary.copy(alpha = 0.22f),
-                onClick = onCreateClick,
-            )
+            // BW-107: avoid duplicate 「新建歌单」 CTA when empty-state card already displays it.
+            if (playlists.isNotEmpty()) {
+                PlaylistCompactActionPill(
+                    label = "新建歌单",
+                    icon = Icons.Rounded.Add,
+                    containerColor = palette.brandSoftContainer,
+                    contentColor = palette.onBrandSoft,
+                    borderColor = palette.brandPrimary.copy(alpha = 0.22f),
+                    onClick = onCreateClick,
+                )
+            }
         }
 
         if (playlists.isEmpty()) {
@@ -1431,6 +1569,14 @@ private fun PlaylistDetailView(
     val reducedMotion = LocalReducedMotion.current
     val haptics = rememberBiliWaveHaptics()
     val density = LocalDensity.current
+    val swipeCoordinator = LocalSwipeRowCoordinator.current
+
+    // BW-080: collapse open swipe rows when PlaylistDetailView scrolls.
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) {
+            swipeCoordinator.resetAll()
+        }
+    }
 
     val playlistTracks = meta.tracks
     val isPlayingPlaylist = activeQueueSourceId == playlist.id && currentTrackId != null
@@ -1471,6 +1617,73 @@ private fun PlaylistDetailView(
     val latestOrder by rememberUpdatedState(localOrder)
     val latestOnReorder by rememberUpdatedState(onReorderTrack)
     val defaultRowHeightPx = with(density) { 64.dp.toPx() }
+    val reorderItemSpacingPx = with(density) { 4.dp.toPx() }
+
+    fun advancePlaylistDrag(deltaY: Float) {
+        if (draggingTrackId == null || deltaY == 0f) return
+        dragOffsetY += deltaY
+        var idx = dragCurrentIndex
+        var working = latestOrder
+        while (idx in 0 until working.lastIndex) {
+            val neighbor = working[idx + 1]
+            val stepH = computePlaylistReorderStepPx(
+                neighborHeightPx = rowHeightsPx[neighbor.id]?.toFloat() ?: defaultRowHeightPx,
+                itemSpacingPx = reorderItemSpacingPx,
+            )
+            if (dragOffsetY > stepH * 0.55f) {
+                working = moveListItem(working, idx, idx + 1)
+                idx += 1
+                dragOffsetY -= stepH
+                localOrder = working
+                dragCurrentIndex = idx
+                haptics.microTick()
+            } else {
+                break
+            }
+        }
+        while (idx > 0 && idx < working.size) {
+            val neighbor = working[idx - 1]
+            val stepH = computePlaylistReorderStepPx(
+                neighborHeightPx = rowHeightsPx[neighbor.id]?.toFloat() ?: defaultRowHeightPx,
+                itemSpacingPx = reorderItemSpacingPx,
+            )
+            if (dragOffsetY < -stepH * 0.55f) {
+                working = moveListItem(working, idx, idx - 1)
+                idx -= 1
+                dragOffsetY += stepH
+                localOrder = working
+                dragCurrentIndex = idx
+                haptics.microTick()
+            } else {
+                break
+            }
+        }
+    }
+
+    // BW-045: edge auto-scrolling during playlist drag-to-reorder with 4.dp spacing compensation.
+    LaunchedEffect(draggingTrackId) {
+        if (draggingTrackId == null) return@LaunchedEffect
+        while (draggingTrackId != null) {
+            val info = listState.layoutInfo
+            val activeItem = info.visibleItemsInfo.firstOrNull { it.index == dragCurrentIndex }
+            if (activeItem != null) {
+                val itemCenter = activeItem.offset + activeItem.size * 0.5f + dragOffsetY
+                val edgeBand = 120f
+                val scrollDelta = when {
+                    itemCenter < info.viewportStartOffset + edgeBand -> -14f
+                    itemCenter > info.viewportEndOffset - edgeBand -> 14f
+                    else -> 0f
+                }
+                if (scrollDelta != 0f) {
+                    val consumed = listState.scrollBy(scrollDelta)
+                    if (consumed != 0f) {
+                        advancePlaylistDrag(consumed)
+                    }
+                }
+            }
+            delay(16L)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1971,39 +2184,7 @@ private fun PlaylistDetailView(
                                                             if (draggingTrackId != track.id) {
                                                                 return@detectVerticalDragGestures
                                                             }
-                                                            dragOffsetY += dragAmount
-                                                            var idx = dragCurrentIndex
-                                                            var working = latestOrder
-                                                            while (idx in 0 until working.lastIndex) {
-                                                                val neighbor = working[idx + 1]
-                                                                val neighborH = (rowHeightsPx[neighbor.id]?.toFloat()
-                                                                    ?: defaultRowHeightPx).coerceAtLeast(32f)
-                                                                if (dragOffsetY > neighborH * 0.55f) {
-                                                                    working = moveListItem(working, idx, idx + 1)
-                                                                    idx += 1
-                                                                    dragOffsetY -= neighborH
-                                                                    localOrder = working
-                                                                    dragCurrentIndex = idx
-                                                                    haptics.microTick()
-                                                                } else {
-                                                                    break
-                                                                }
-                                                            }
-                                                            while (idx > 0 && idx < working.size) {
-                                                                val neighbor = working[idx - 1]
-                                                                val neighborH = (rowHeightsPx[neighbor.id]?.toFloat()
-                                                                    ?: defaultRowHeightPx).coerceAtLeast(32f)
-                                                                if (dragOffsetY < -neighborH * 0.55f) {
-                                                                    working = moveListItem(working, idx, idx - 1)
-                                                                    idx -= 1
-                                                                    dragOffsetY += neighborH
-                                                                    localOrder = working
-                                                                    dragCurrentIndex = idx
-                                                                    haptics.microTick()
-                                                                } else {
-                                                                    break
-                                                                }
-                                                            }
+                                                            advancePlaylistDrag(dragAmount)
                                                         },
                                                         onDragEnd = {
                                                             val from = dragOriginIndex
@@ -2211,6 +2392,61 @@ private fun AddLibraryTracksToPlaylistSheet(
                     onValueChange = { searchQuery = it },
                     placeholder = "搜索曲库标题或歌手…",
                 )
+
+                val selectableFilteredIds = remember(filteredTracks, existingTrackIdSet) {
+                    filteredTracks
+                        .filterNot { it.id in existingTrackIdSet }
+                        .map { it.id }
+                }
+                val allFilteredSelected = selectableFilteredIds.isNotEmpty() &&
+                    selectableFilteredIds.all { it in selectedTrackIdSet }
+                if (selectableFilteredIds.isNotEmpty() || selectedTrackIdList.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (selectableFilteredIds.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    haptics.microTick()
+                                    selectedTrackIdList = if (allFilteredSelected) {
+                                        val removeSet = selectableFilteredIds.toHashSet()
+                                        selectedTrackIdList.filterNot { it in removeSet }
+                                    } else {
+                                        (selectedTrackIdList + selectableFilteredIds).distinct()
+                                    }
+                                },
+                                modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+                            ) {
+                                val label = when {
+                                    allFilteredSelected -> "取消全选"
+                                    searchQuery.isNotBlank() -> "全选搜索结果 (${selectableFilteredIds.size})"
+                                    else -> "全选可选 (${selectableFilteredIds.size})"
+                                }
+                                Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                            }
+                        }
+                        if (selectedTrackIdList.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    haptics.microTick()
+                                    selectedTrackIdList = emptyList()
+                                },
+                                modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+                            ) {
+                                Text("清空", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                            }
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        if (selectedTrackIdList.isNotEmpty()) {
+                            Text(
+                                text = "已选 ${selectedTrackIdList.size} 首",
+                                style = BiliWaveTextStyles.numericLabel,
+                                color = palette.textSecondary,
+                            )
+                        }
+                    }
+                }
 
                 if (filteredTracks.isEmpty()) {
                     BiliWaveEmptyState(

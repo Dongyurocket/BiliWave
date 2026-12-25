@@ -4,20 +4,20 @@
 //! `BiliWaveFfiCore` (injected from Android Keystore) and are NEVER persisted in plaintext
 //! to `library.json` or exported backups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use biliwave_core::{
-    build_default_http_client, build_request_headers, clear_login_settings, default_priority_ups,
-    extract_batch_video_inputs, extract_bili_cookie_fields, parse_library_json,
+    apply_cid_backfill, build_default_http_client, clear_login_settings,
+    extract_batch_video_inputs, extract_bili_cookie_fields, group_library_tracks,
     parse_priority_up_mid, resolve_managed_local_path, BiliClient, BiliEndpoints, BiliUserProfile,
-    CacheManager, CoreError, FavFolder, FavItemsPage, LibraryStore, LyricsEndpoints,
-    LyricsService, Playlist, PriorityUp, ResolveResult, Settings, Track, TrackImportItem,
-    UpdateClient, UpdateEndpoints, UpdateTarget, WbiKeyCache, DEFAULT_ORPHAN_PART_MAX_AGE,
-    DEFAULT_PRIORITY_UP_TAG,
+    BuvidCache, CacheManager, CoreError, FavFolder, LibraryImportMode, LibrarySortOrder,
+    LibraryStore, LyricsEndpoints, LyricsService, Playlist, PriorityUp, ResolveResult, Settings,
+    Track, TrackImportItem, UpdateClient, UpdateEndpoints, UpdateTarget, WbiKeyCache,
+    CORRUPT_LIBRARY_READONLY_MSG, DEFAULT_ORPHAN_PART_MAX_AGE, DEFAULT_PRIORITY_UP_TAG,
 };
 use serde_json::{json, Map, Value};
 use tokio::runtime::Runtime;
@@ -25,27 +25,94 @@ use url::Url;
 
 uniffi::setup_scaffolding!();
 
-/// Error type exported over UniFFI to Kotlin.
+/// Structured error type exported over UniFFI to Kotlin (`BW-017`).
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
+    #[error("{detail}")]
+    InvalidArgument { detail: String },
+    #[error("{detail}")]
+    NotFound { detail: String },
+    #[error("{detail}")]
+    Unauthorized { detail: String },
+    #[error("{detail}")]
+    RateLimited { detail: String },
+    #[error("{detail}")]
+    Network { detail: String },
+    #[error("{detail}")]
+    Upstream { detail: String },
+    #[error("{detail}")]
+    Io { detail: String },
+    #[error("{detail}")]
+    Parse { detail: String },
+    #[error("{detail}")]
+    CorruptLibrary { detail: String },
     #[error("{detail}")]
     Core { detail: String },
 }
 
+fn classify_upstream_error(message: String) -> FfiError {
+    let lower = message.to_lowercase();
+    if lower.contains("-352")
+        || lower.contains("-412")
+        || lower.contains("-799")
+        || lower.contains("http 412")
+        || lower.contains("http 429")
+        || lower.contains("v_voucher")
+        || message.contains("风控")
+        || message.contains("限流")
+        || message.contains("过于频繁")
+    {
+        return FfiError::RateLimited { detail: message };
+    }
+    if lower.contains("[network timeout")
+        || lower.contains("[network connect")
+        || lower.contains("[network error")
+        || message.contains("请求超时")
+        || message.contains("网络连接失败")
+    {
+        return FfiError::Network { detail: message };
+    }
+    FfiError::Upstream { detail: message }
+}
+
 impl From<CoreError> for FfiError {
     fn from(err: CoreError) -> Self {
-        Self::Core {
-            detail: err.to_string(),
+        match err {
+            CoreError::InvalidArgument(detail) => {
+                if detail == CORRUPT_LIBRARY_READONLY_MSG
+                    || (detail.contains("曲库文件损坏") && detail.contains("只读保护"))
+                {
+                    Self::CorruptLibrary { detail }
+                } else {
+                    Self::InvalidArgument { detail }
+                }
+            }
+            CoreError::NotFound(detail) => Self::NotFound { detail },
+            CoreError::Unauthorized(detail) => Self::Unauthorized { detail },
+            CoreError::Parse(detail) => Self::Parse { detail },
+            CoreError::Io { .. } => Self::Io {
+                detail: err.to_string(),
+            },
+            CoreError::Upstream(detail) => classify_upstream_error(detail),
+            CoreError::Credential(detail) => Self::Core { detail },
+            CoreError::MissingPlatformDir(_) => Self::Core {
+                detail: err.to_string(),
+            },
         }
     }
 }
 
 impl From<serde_json::Error> for FfiError {
     fn from(err: serde_json::Error) -> Self {
-        Self::Core {
+        Self::Parse {
             detail: format!("JSON 序列化/解析失败：{err}"),
         }
     }
+}
+
+/// Acquires a mutex guard without permanently failing if a prior holder panicked (`BW-017`).
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Sensitive Bilibili credentials held strictly in-memory (persisted only in Android Keystore).
@@ -82,7 +149,6 @@ pub struct BiliWaveFfiCore {
     bili: BiliClient,
     lyrics: LyricsService,
     updater: UpdateClient,
-    library_file: PathBuf,
     local_audio_dir: PathBuf,
 }
 
@@ -107,26 +173,61 @@ impl BiliWaveFfiCore {
         dede_user_id: String,
     ) -> Result<String, FfiError> {
         {
-            let mut creds = self.lock_creds()?;
+            let mut creds = self.lock_creds();
             creds.sessdata = sessdata.trim().to_string();
             creds.bili_jct = bili_jct.trim().to_string();
             creds.dede_user_id = dede_user_id.trim().to_string();
         }
         self.bili.clear_auth_caches();
-        let store = self.lock_store()?;
-        let settings = self.effective_settings_locked(&store)?;
+        let store = self.lock_store();
+        let settings = self.effective_settings_locked(&store);
         to_json_string(&settings.view())
     }
 
-    /// Loads enriched tracks, playlists, redacted settings view, and cache stats as JSON.
+    /// Loads enriched tracks, playlists, redacted settings view, cache stats, and corrupt-library status as JSON.
     pub fn load_library_json(&self) -> Result<String, FfiError> {
-        let store = self.lock_store()?;
+        let store = self.lock_store();
         self.snapshot_json_locked(&store)
+    }
+
+    /// User-confirmed unlock after corrupt `library.json` fallback: preserves `.corrupt.*` backup,
+    /// clears read-only degraded lock, persists atomically, and returns updated library snapshot JSON (`BW-002`).
+    pub fn acknowledge_corrupt_reset_json(&self) -> Result<String, FfiError> {
+        let store = self.lock_store();
+        store.acknowledge_corrupt_reset()?;
+        self.snapshot_json_locked(&store)
+    }
+
+    /// Groups library tracks using shared core `collection_grouper` (`BW-053`).
+    pub fn group_library_tracks_json(
+        &self,
+        sort_order: String,
+        search_query: String,
+        collections_only: bool,
+        reversed_keys_json: String,
+    ) -> Result<String, FfiError> {
+        let order = match sort_order.trim().to_ascii_lowercase().as_str() {
+            "play_count_desc" | "played" => LibrarySortOrder::PlayCountDesc,
+            "title_asc" | "title" => LibrarySortOrder::TitleAsc,
+            "duration_desc" | "duration" => LibrarySortOrder::DurationDesc,
+            _ => LibrarySortOrder::AddedDesc,
+        };
+        let reversed: HashSet<String> = if reversed_keys_json.trim().is_empty() {
+            HashSet::new()
+        } else {
+            serde_json::from_str::<Vec<String>>(&reversed_keys_json)?
+                .into_iter()
+                .collect()
+        };
+        let store = self.lock_store();
+        let all = store.tracks();
+        let entries = group_library_tracks(all, all, order, &search_query, collections_only, &reversed);
+        to_json_string(&entries)
     }
 
     /// Resolves a Bilibili URL, `b23.tv` short link, or BV/av identifier into candidates JSON.
     pub fn resolve_bilibili_url_json(&self, input: String) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let result = self.runtime.block_on(async {
             let parsed = self.bili.extract_bvid_and_page(&input).await;
             if parsed.bvid.is_none() && parsed.aid.is_none() {
@@ -146,6 +247,7 @@ impl BiliWaveFfiCore {
     /// 2) Batch multi-line / multi-token links (`extract_batch_video_inputs` len >= 2 -> `resolve_batch_inputs`,
     ///    falling back to `resolve_view` when only 1 non-collection video succeeded so `requestedPage` & `season` are preserved);
     /// 3) Single / multi-part video (`extract_bvid_and_page` -> `resolve_view`, including `ugc_season` probe & `requestedPage`).
+    ///
     /// Returns full serialized `ResolveResult` JSON with `"requestedPage"` (`null` or page number).
     pub fn resolve_bilibili_input_v2_json(&self, input: String) -> Result<String, FfiError> {
         let raw = input.trim();
@@ -155,7 +257,7 @@ impl BiliWaveFfiCore {
             )
             .into());
         }
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let value = self.runtime.block_on(async {
             // 1. Collection / favorite / series link
             if let Some(col_ref) = self.bili.extract_collection_ref(raw).await {
@@ -210,193 +312,40 @@ impl BiliWaveFfiCore {
     }
 
     /// Imports tracks (JSON array of `TrackImportItem`), optionally attaching to a playlist.
+    ///
+    /// Preserves legacy array return shape `[EnrichedTrack, ...]`; use [`Self::import_tracks_v2_json`]
+    /// to also receive the created or target `playlist` object (`BW-056`).
     pub fn import_tracks_json(
         &self,
         items_json: String,
         playlist_id: Option<String>,
         new_playlist_name: Option<String>,
     ) -> Result<String, FfiError> {
-        let raw_items: Vec<Value> = serde_json::from_str(&items_json)?;
-        let effective = self.effective_settings()?;
-        let mut parsed_items = Vec::with_capacity(raw_items.len());
-        let mut local_paths: Vec<Option<String>> = Vec::with_capacity(raw_items.len());
-        for raw in &raw_items {
-            let item = TrackImportItem::from_value(raw)?;
-            let local_path = raw
-                .get("localPath")
-                .or_else(|| raw.get("local_path"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let validated_local_path = match local_path {
-                Some(path) => {
-                    let safe = resolve_managed_local_path(&path, &self.local_audio_dir)
-                        .ok_or_else(|| FfiError::Core {
-                            detail: "本地音频路径不在受管目录内，已拒绝导入".to_string(),
-                        })?;
-                    Some(safe.to_string_lossy().to_string())
-                }
-                None => None,
-            };
-            parsed_items.push(item);
-            local_paths.push(validated_local_path);
-        }
-
-        // Align with `biliwave-server/src/handlers/library.rs`:
-        // Concurrently backfill missing `cid` for Bilibili tracks with `Semaphore(4)` + `JoinSet`
-        // while preserving input order and cross-BV collection metadata (`collection_id`, `collection_title`,
-        // `album`, and `page`).
-        let needs_cid = parsed_items
-            .iter()
-            .any(|item| item.source == "bilibili" && !item.bvid.is_empty() && item.cid <= 0);
-        let import_items: Vec<TrackImportItem> = if !needs_cid {
-            parsed_items
-        } else {
-            let bili = self.bili.clone();
-            let eff = effective.clone();
-            self.runtime.block_on(async move {
-                let sem = Arc::new(tokio::sync::Semaphore::new(4));
-                let mut tasks = tokio::task::JoinSet::new();
-                let count = parsed_items.len();
-                for (idx, mut item) in parsed_items.into_iter().enumerate() {
-                    if item.source == "bilibili" && !item.bvid.is_empty() && item.cid <= 0 {
-                        let bili = bili.clone();
-                        let eff = eff.clone();
-                        let sem_clone = Arc::clone(&sem);
-                        tasks.spawn(async move {
-                            let _permit = sem_clone.acquire_owned().await;
-                            if let Ok(view) = bili.resolve_view(Some(&item.bvid), None, &eff).await {
-                                let is_collection_item = item.collection_id.is_some();
-                                let chosen = if is_collection_item {
-                                    // Cross-BV collection item: `item.page` is the collection index,
-                                    // not the source video's part number.
-                                    view.items.into_iter().next()
-                                } else if item.page > 0 {
-                                    view.items
-                                        .iter()
-                                        .find(|candidate| candidate.page == item.page)
-                                        .or_else(|| view.items.first())
-                                        .cloned()
-                                } else {
-                                    view.items.into_iter().next()
-                                };
-                                if let Some(resolved) = chosen {
-                                    item.source = resolved.source;
-                                    item.bvid = resolved.bvid;
-                                    item.cid = resolved.cid;
-                                    if is_collection_item {
-                                        if item.page <= 0 {
-                                            item.page = resolved.page;
-                                        }
-                                        if (item.title.trim().is_empty() || item.title == "Untitled")
-                                            && !resolved.title.is_empty()
-                                        {
-                                            item.title = resolved.title;
-                                        }
-                                        if (item.artist.trim().is_empty()
-                                            || item.artist == "Unknown")
-                                            && !resolved.artist.is_empty()
-                                        {
-                                            item.artist = resolved.artist;
-                                        }
-                                        if item.album.trim().is_empty() {
-                                            if let Some(album) = resolved.album {
-                                                item.album = album;
-                                            }
-                                        }
-                                        if item.cover.trim().is_empty() && !resolved.cover.is_empty()
-                                        {
-                                            item.cover = resolved.cover;
-                                        }
-                                        if item.duration <= 0 && resolved.duration > 0 {
-                                            item.duration = resolved.duration;
-                                        }
-                                        if item.source_url.trim().is_empty()
-                                            && !resolved.source_url.is_empty()
-                                        {
-                                            item.source_url = resolved.source_url;
-                                        }
-                                    } else {
-                                        item.page = resolved.page;
-                                        if !resolved.title.is_empty() {
-                                            item.title = resolved.title;
-                                        }
-                                        if !resolved.artist.is_empty() {
-                                            item.artist = resolved.artist;
-                                        }
-                                        if item.album.trim().is_empty() {
-                                            if let Some(album) = resolved.album {
-                                                item.album = album;
-                                            }
-                                        }
-                                        if !resolved.cover.is_empty() {
-                                            item.cover = resolved.cover;
-                                        }
-                                        if resolved.duration > 0 {
-                                            item.duration = resolved.duration;
-                                        }
-                                        if !resolved.source_url.is_empty() {
-                                            item.source_url = resolved.source_url;
-                                        }
-                                    }
-                                }
-                            }
-                            (idx, item)
-                        });
-                    } else {
-                        tasks.spawn(async move { (idx, item) });
-                    }
-                }
-                let mut ordered = Vec::with_capacity(count);
-                while let Some(joined) = tasks.join_next().await {
-                    if let Ok(pair) = joined {
-                        ordered.push(pair);
-                    }
-                }
-                ordered.sort_by_key(|(idx, _)| *idx);
-                ordered.into_iter().map(|(_, item)| item).collect()
-            })
-        };
-
-        let mut store = self.lock_store()?;
-        let mut result = store.import_tracks(
-            &import_items,
-            playlist_id.as_deref(),
-            new_playlist_name.as_deref(),
-        )?;
-
-        // Apply optional local_path for local audio tracks.
-        let mut touched_local = false;
-        for (added, local_path) in result.added.iter_mut().zip(local_paths.into_iter()) {
-            if let Some(path) = local_path {
-                added.local_path = Some(path.clone());
-                if let Some(stored) = store
-                    .document_mut()
-                    .tracks
-                    .iter_mut()
-                    .find(|t| t.id == added.id)
-                {
-                    stored.local_path = Some(path);
-                    touched_local = true;
-                }
-            }
-        }
-        if touched_local {
-            self.save_sanitized_locked(&mut store)?;
-        }
-
-        let enriched: Vec<_> = result
-            .added
-            .iter()
-            .map(|track| store.enrich_track(track, &self.cache))
-            .collect();
+        let (enriched, _playlist) =
+            self.import_tracks_inner(items_json, playlist_id, new_playlist_name)?;
         to_json_string(&enriched)
+    }
+
+    /// Imports tracks in a single atomic transaction and returns `{"added": [...], "playlist": ...}`
+    /// (including the newly created or targeted playlist when imported into a playlist, `BW-056` / `BW-023`).
+    pub fn import_tracks_v2_json(
+        &self,
+        items_json: String,
+        playlist_id: Option<String>,
+        new_playlist_name: Option<String>,
+    ) -> Result<String, FfiError> {
+        let (enriched, playlist) =
+            self.import_tracks_inner(items_json, playlist_id, new_playlist_name)?;
+        to_json_string(&json!({
+            "added": enriched,
+            "playlist": playlist
+        }))
     }
 
     /// Patches a track's editable fields (`title`, `artist`, `album`, `favorite`, `trimStart`, `trimEnd`, `lyricOffset`, `playCount`, `incrementPlayCount`, `collectionId`, `collectionTitle`).
     pub fn patch_track_json(&self, track_id: String, patch_json: String) -> Result<String, FfiError> {
         let mut patch_val: Value = serde_json::from_str(&patch_json)?;
-        let mut store = self.lock_store()?;
+        let mut store = self.lock_store();
         if let Some(obj) = patch_val.as_object_mut() {
             if obj.remove("incrementPlayCount").and_then(|v| v.as_bool()) == Some(true) {
                 let current_count = store
@@ -415,7 +364,7 @@ impl BiliWaveFfiCore {
     /// `cache_key` references via `LibraryStore::delete_track` -> `cleanup_track_files_with_refcheck`),
     /// and returns updated cache stats JSON.
     pub fn delete_track(&self, track_id: String) -> Result<String, FfiError> {
-        let mut store = self.lock_store()?;
+        let mut store = self.lock_store();
         let stats = store.delete_track(&track_id, &self.cache)?;
         let _ = self.lyrics.delete_track_lyrics(&track_id);
         to_json_string(&stats)
@@ -423,26 +372,43 @@ impl BiliWaveFfiCore {
 
     /// Runs `smart_clean_meta` across all library tracks and returns the number of cleaned tracks.
     pub fn clean_track_names(&self) -> Result<u32, FfiError> {
-        let mut store = self.lock_store()?;
+        let mut store = self.lock_store();
         let count = store.try_clean_all_track_names()?;
         Ok(count as u32)
+    }
+
+    /// Runs `smart_clean_meta` across the specified track ID subset (empty JSON array cleans all tracks)
+    /// and returns `{"cleaned": count, "tracks": [EnrichedTrack, ...]}` (`BW-056`).
+    pub fn clean_track_names_by_ids_json(&self, track_ids_json: String) -> Result<String, FfiError> {
+        let ids: Vec<String> = if track_ids_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&track_ids_json)?
+        };
+        let mut store = self.lock_store();
+        let cleaned = store.try_clean_track_names_by_ids((!ids.is_empty()).then_some(&ids))?;
+        let tracks = store.enriched_tracks(&self.cache);
+        to_json_string(&json!({
+            "cleaned": cleaned,
+            "tracks": tracks
+        }))
     }
 
     /// Splits a Bilibili compilation track into chapter tracks + playlist.
     pub fn split_chapters_json(&self, track_id: String) -> Result<String, FfiError> {
         let (track, settings) = {
-            let store = self.lock_store()?;
+            let store = self.lock_store();
             let track = store
                 .get_track(&track_id)
                 .cloned()
                 .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
-            let settings = self.effective_settings_locked(&store)?;
+            let settings = self.effective_settings_locked(&store);
             (track, settings)
         };
         let timeline = self
             .runtime
             .block_on(self.bili.fetch_chapters_for_track(&track, &settings))?;
-        let mut store = self.lock_store()?;
+        let mut store = self.lock_store();
         let split = store.split_track_into_chapters(&track_id, &timeline)?;
         to_json_string(&split)
     }
@@ -481,10 +447,12 @@ impl BiliWaveFfiCore {
             created_at: now,
             extra: BTreeMap::new(),
         };
-        let mut store = self.lock_store()?;
-        store.document_mut().playlists.push(created.clone());
-        self.save_sanitized_locked(&mut store)?;
-        to_json_string(&created)
+        let mut store = self.lock_store();
+        let saved = store.mutate_and_save(|doc| {
+            doc.playlists.push(created.clone());
+            Ok(created)
+        })?;
+        to_json_string(&saved)
     }
 
     /// Updates a playlist's name, ordered track ID list, and/or optional `defaultPlayMode`.
@@ -520,7 +488,7 @@ impl BiliWaveFfiCore {
                     has_patch = true;
                 }
                 _ => {
-                    return Err(FfiError::Core {
+                    return Err(FfiError::InvalidArgument {
                         detail: "track_ids_json 必须是曲目 ID 数组或歌单补丁对象".to_string(),
                     });
                 }
@@ -531,11 +499,8 @@ impl BiliWaveFfiCore {
             has_patch = true;
         }
 
-        let mut store = self.lock_store()?;
+        let mut store = self.lock_store();
         let updated = if has_patch {
-            // Ensure credentials remain stripped from on-disk library.json before atomic save.
-            store.document_mut().settings.sessdata.clear();
-            store.document_mut().settings.bili_jct.clear();
             store.patch_playlist(&playlist_id, Value::Object(patch_map))?
         } else {
             store
@@ -548,12 +513,12 @@ impl BiliWaveFfiCore {
 
     /// Deletes a playlist idempotently.
     pub fn delete_playlist(&self, playlist_id: String) -> Result<(), FfiError> {
-        let mut store = self.lock_store()?;
+        let mut store = self.lock_store();
         store.delete_playlist(&playlist_id)?;
         Ok(())
     }
 
-    /// Patches non-sensitive settings and returns updated `SettingsView` JSON.
+    /// Patches non-sensitive settings in a single atomic write and returns updated `SettingsView` JSON (`BW-023`).
     pub fn patch_settings_json(&self, patch_json: String) -> Result<String, FfiError> {
         let mut val: Value = serde_json::from_str(&patch_json)?;
         if let Some(obj) = val.as_object_mut() {
@@ -561,11 +526,16 @@ impl BiliWaveFfiCore {
             obj.remove("sessdata");
             obj.remove("biliJct");
         }
-        let mut store = self.lock_store()?;
-        store.patch_settings(&val, &self.cache)?;
-        self.save_sanitized_locked(&mut store)?;
-        let effective = self.effective_settings_locked(&store)?;
-        to_json_string(&effective.view())
+        let (view, max_cache_mb) = {
+            let mut store = self.lock_store();
+            let (_updated, max_cache_mb) = store.patch_settings_document(&val)?;
+            let effective = self.effective_settings_locked(&store);
+            (effective.view(), max_cache_mb)
+        };
+        if let Some(mc) = max_cache_mb {
+            self.cache.enforce_cache_limit(mc);
+        }
+        to_json_string(&view)
     }
 
     /// Returns current cache stats JSON (`{ cachedCount, cachedBytes }`).
@@ -574,7 +544,7 @@ impl BiliWaveFfiCore {
         to_json_string(&stats)
     }
 
-    /// Clears audio cache directory and returns updated cache stats JSON.
+    /// Clears audio cache directory (preserving active `.part` files) and returns updated cache stats JSON.
     pub fn clear_cache_json(&self) -> Result<String, FfiError> {
         let stats = self.cache.clear_audio_cache();
         to_json_string(&stats)
@@ -588,22 +558,22 @@ impl BiliWaveFfiCore {
         self.resolve_audio_stream_fresh_json(track_id, false)
     }
 
-    /// Resolves playable audio stream with explicit `force_refresh` control (`C-P1-5`):
+    /// Resolves playable audio stream with explicit `force_refresh` control (`C-P1-5`, `BW-004`, `BW-013`, `BW-015`, `BW-018`, `BW-056`):
     /// - Local/cached `file://` URLs are percent-encoded via `Url::from_file_path` (handles spaces/`#`/`%`);
-    /// - Disk cache hit checks `preferred_qn` / `enable_hi_res` consistency and refreshes LRU `mtime`;
-    /// - When `force_refresh` is `true`, bypasses disk cache and in-memory stream URL cache.
+    /// - Exposes enriched metadata (`qualities`, `activeQn`, `hasFlac`, `bitrate`, `codecs`, `isPreview`, `timelengthMs`, accurate `expiresAtEpochSec`);
+    /// - Request headers carry shared SPI `buvid3`/`buvid4` fingerprints.
     pub fn resolve_audio_stream_fresh_json(
         &self,
         track_id: String,
         force_refresh: bool,
     ) -> Result<String, FfiError> {
         let (track, settings) = {
-            let store = self.lock_store()?;
+            let store = self.lock_store();
             let track = store
                 .get_track(&track_id)
                 .cloned()
                 .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
-            let settings = self.effective_settings_locked(&store)?;
+            let settings = self.effective_settings_locked(&store);
             (track, settings)
         };
 
@@ -614,15 +584,23 @@ impl BiliWaveFfiCore {
                 return to_json_string(&json!({
                     "trackId": track.id,
                     "url": uri,
+                    "backupUrls": [],
                     "mimeType": guess_mime_from_path(&safe_path),
                     "qualityLabel": track.quality.clone().unwrap_or_else(|| "本地音频".to_string()),
                     "isLocalFile": true,
                     "headers": {},
-                    "expiresAtEpochSec": 0
+                    "expiresAtEpochSec": 0,
+                    "qualities": [],
+                    "activeQn": 0,
+                    "hasFlac": false,
+                    "bitrate": 0,
+                    "codecs": "",
+                    "isPreview": false,
+                    "timelengthMs": Value::Null
                 }));
             }
             if Path::new(local_path).exists() {
-                return Err(FfiError::Core {
+                return Err(FfiError::InvalidArgument {
                     detail: "本地音频路径越界，已拒绝读取".to_string(),
                 });
             }
@@ -640,18 +618,26 @@ impl BiliWaveFfiCore {
                 return to_json_string(&json!({
                     "trackId": track.id,
                     "url": uri,
+                    "backupUrls": [],
                     "mimeType": guess_mime_from_path(&cached_path),
                     "qualityLabel": track.quality.clone().unwrap_or_else(|| "已缓存".to_string()),
                     "isLocalFile": true,
                     "headers": {},
-                    "expiresAtEpochSec": 0
+                    "expiresAtEpochSec": 0,
+                    "qualities": [],
+                    "activeQn": 0,
+                    "hasFlac": false,
+                    "bitrate": 0,
+                    "codecs": "",
+                    "isPreview": false,
+                    "timelengthMs": Value::Null
                 }));
             }
         }
 
-        // 3. Direct Bilibili DASH audio stream with authenticated headers
+        // 3. Direct Bilibili DASH audio stream with authenticated + SPI buvid headers
         if track.bvid.is_empty() {
-            return Err(FfiError::Core {
+            return Err(FfiError::InvalidArgument {
                 detail: "该曲目缺少 BV 号且无本地文件".to_string(),
             });
         }
@@ -682,52 +668,46 @@ impl BiliWaveFfiCore {
             Ok(info) => info,
             Err(err) => {
                 if cid_healed {
-                    if let Ok(mut store) = self.lock_store() {
-                        if let Some(stored) = store
-                            .document_mut()
-                            .tracks
-                            .iter_mut()
-                            .find(|stored| stored.id == track.id)
-                        {
+                    let mut store = self.lock_store();
+                    let tid = track.id.clone();
+                    let _ = store.mutate_and_save(|doc| {
+                        if let Some(stored) = doc.tracks.iter_mut().find(|stored| stored.id == tid) {
                             stored.cid = cid;
-                            let _ = self.save_sanitized_locked(&mut store);
                         }
-                    }
+                        Ok(())
+                    });
                 }
                 return Err(err.into());
             }
         };
 
-        let quality_changed =
-            !info.quality.is_empty() && track.quality.as_deref() != Some(info.quality.as_str());
+        let quality_changed = !info.is_preview
+            && !info.quality.is_empty()
+            && track.quality.as_deref() != Some(info.quality.as_str());
         if cid_healed || quality_changed {
-            let mut store = self.lock_store()?;
-            if let Some(stored) = store
-                .document_mut()
-                .tracks
-                .iter_mut()
-                .find(|stored| stored.id == track.id)
-            {
-                if cid_healed {
-                    stored.cid = cid;
+            let mut store = self.lock_store();
+            let tid = track.id.clone();
+            let next_quality = info.quality.clone();
+            let _ = store.mutate_and_save(|doc| {
+                if let Some(stored) = doc.tracks.iter_mut().find(|stored| stored.id == tid) {
+                    if cid_healed {
+                        stored.cid = cid;
+                    }
+                    if quality_changed {
+                        stored.quality = Some(next_quality);
+                    }
                 }
-                if quality_changed {
-                    stored.quality = Some(info.quality.clone());
-                }
-                let _ = self.save_sanitized_locked(&mut store);
-            }
+                Ok(())
+            });
         }
 
-        let bili_headers = build_request_headers(&settings);
+        let bili_headers = self
+            .runtime
+            .block_on(self.bili.request_headers_for(&settings));
         let mut header_map = Map::new();
         for (k, v) in bili_headers.header_pairs() {
             header_map.insert(k.to_string(), Value::String(v.to_string()));
         }
-
-        let expires = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64 + 2400)
-            .unwrap_or(0);
 
         to_json_string(&json!({
             "trackId": track.id,
@@ -737,11 +717,18 @@ impl BiliWaveFfiCore {
             "qualityLabel": info.quality,
             "isLocalFile": false,
             "headers": Value::Object(header_map),
-            "expiresAtEpochSec": expires
+            "expiresAtEpochSec": info.expires_at_epoch_sec,
+            "qualities": info.qualities,
+            "activeQn": info.active_qn,
+            "hasFlac": info.has_flac,
+            "bitrate": info.bitrate,
+            "codecs": info.codecs,
+            "isPreview": info.is_preview,
+            "timelengthMs": info.timelength_ms
         }))
     }
 
-    /// 解析发现页临时试听音频流（不读写 `LibraryStore`，不落盘音频缓存）。
+    /// 解析发现页临时试听音频流（只读参考用户音质偏好，不写入 `LibraryStore`，不落盘音频缓存，`BW-018`）。
     ///
     /// 直接复用 B 站 DASH 解析链路，返回与 [`Self::resolve_audio_stream_fresh_json`]
     /// 相同字段形状的 `ResolvedStream` JSON，`trackId` 固定为 `preview_{bvid}_{resolved_cid}`。
@@ -755,7 +742,7 @@ impl BiliWaveFfiCore {
         if bvid.is_empty() {
             return Err(CoreError::InvalidArgument("缺少 BV 号".to_string()).into());
         }
-        let settings = self.preview_settings()?;
+        let settings = self.preview_settings();
         let resolved_cid = self
             .runtime
             .block_on(self.bili.ensure_cid(&bvid, cid, 1, &settings))?;
@@ -770,15 +757,13 @@ impl BiliWaveFfiCore {
                 force_refresh,
             ))?;
 
-        let bili_headers = build_request_headers(&settings);
+        let bili_headers = self
+            .runtime
+            .block_on(self.bili.request_headers_for(&settings));
         let mut header_map = Map::new();
         for (k, v) in bili_headers.header_pairs() {
             header_map.insert(k.to_string(), Value::String(v.to_string()));
         }
-        let expires = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64 + 2400)
-            .unwrap_or(0);
 
         to_json_string(&json!({
             "trackId": format!("preview_{bvid}_{resolved_cid}"),
@@ -788,19 +773,26 @@ impl BiliWaveFfiCore {
             "qualityLabel": info.quality,
             "isLocalFile": false,
             "headers": Value::Object(header_map),
-            "expiresAtEpochSec": expires
+            "expiresAtEpochSec": info.expires_at_epoch_sec,
+            "qualities": info.qualities,
+            "activeQn": info.active_qn,
+            "hasFlac": info.has_flac,
+            "bitrate": info.bitrate,
+            "codecs": info.codecs,
+            "isPreview": info.is_preview,
+            "timelengthMs": info.timelength_ms
         }))
     }
 
-    /// Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB).
+    /// Resolves lyrics for a track (cache → Bilibili subtitles → NetEase → LRCLIB), exposing `isCustom` (`BW-016`).
     pub fn get_lyrics_json(&self, track_id: String, refresh: bool) -> Result<String, FfiError> {
         let (track, settings) = {
-            let store = self.lock_store()?;
+            let store = self.lock_store();
             let track = store
                 .get_track(&track_id)
                 .cloned()
                 .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
-            let settings = self.effective_settings_locked(&store)?;
+            let settings = self.effective_settings_locked(&store);
             (track, settings)
         };
         let payload = self
@@ -815,6 +807,7 @@ impl BiliWaveFfiCore {
             "trackId": track.id,
             "source": payload.source,
             "offsetSec": payload.offset,
+            "isCustom": payload.is_custom,
             "lines": lines
         }))
     }
@@ -831,7 +824,7 @@ impl BiliWaveFfiCore {
         if bvid.is_empty() {
             return Err(CoreError::InvalidArgument("缺少 BV 号".to_string()).into());
         }
-        let settings = self.preview_settings()?;
+        let settings = self.preview_settings();
         let resolved_cid = if cid > 0 {
             cid
         } else {
@@ -864,6 +857,7 @@ impl BiliWaveFfiCore {
             "trackId": track.id,
             "source": payload.source,
             "offsetSec": payload.offset,
+            "isCustom": false,
             "lines": lines
         }))
     }
@@ -871,12 +865,12 @@ impl BiliWaveFfiCore {
     /// Searches multi-source lyrics candidates for a track.
     pub fn search_lyrics_json(&self, track_id: String, query: String) -> Result<String, FfiError> {
         let (track, settings) = {
-            let store = self.lock_store()?;
+            let store = self.lock_store();
             let track = store
                 .get_track(&track_id)
                 .cloned()
                 .ok_or_else(|| CoreError::not_found("曲目不存在"))?;
-            let settings = self.effective_settings_locked(&store)?;
+            let settings = self.effective_settings_locked(&store);
             (track, settings)
         };
         let q = query.trim();
@@ -900,7 +894,7 @@ impl BiliWaveFfiCore {
         offset_sec: f64,
     ) -> Result<String, FfiError> {
         let mut preview_track = {
-            let store = self.lock_store()?;
+            let store = self.lock_store();
             store
                 .get_track(&track_id)
                 .cloned()
@@ -914,7 +908,7 @@ impl BiliWaveFfiCore {
             .block_on(self.lyrics.save_track_lyrics(&preview_track, &body))?;
 
         {
-            let mut store = self.lock_store()?;
+            let mut store = self.lock_store();
             store.patch_track(&track_id, json!({ "lyricOffset": offset_sec }))?;
         }
 
@@ -927,6 +921,7 @@ impl BiliWaveFfiCore {
             "trackId": preview_track.id,
             "source": payload.source,
             "offsetSec": offset_sec,
+            "isCustom": payload.is_custom,
             "lines": lines
         }))
     }
@@ -969,13 +964,13 @@ impl BiliWaveFfiCore {
             .map(str::to_string);
         if poll.is_success() {
             {
-                let mut creds = self.lock_creds()?;
+                let mut creds = self.lock_creds();
                 creds.sessdata = poll.sessdata.clone().unwrap_or_default();
                 creds.bili_jct = poll.bili_jct.clone().unwrap_or_default();
                 creds.dede_user_id = final_uid.clone().unwrap_or_default();
             }
             self.bili.clear_auth_caches();
-            let effective = self.effective_settings()?;
+            let effective = self.effective_settings();
             let profile = self
                 .runtime
                 .block_on(self.bili.fetch_user_profile(&effective))
@@ -984,17 +979,23 @@ impl BiliWaveFfiCore {
             if final_uid.is_none() {
                 final_uid = profile.as_ref().and_then(profile_mid_string);
                 if let Some(uid) = &final_uid {
-                    let mut creds = self.lock_creds()?;
+                    let mut creds = self.lock_creds();
                     creds.dede_user_id = uid.clone();
                 }
             }
             if let Some(profile) = profile {
                 user_val = Some(profile.to_value());
             }
-            let mut store = self.lock_store()?;
-            store.document_mut().settings.dede_user_id = final_uid.clone().unwrap_or_default();
-            store.document_mut().settings.user = user_val.clone();
-            self.save_sanitized_locked(&mut store)?;
+            let mut store = self.lock_store();
+            let next_uid = final_uid.clone().unwrap_or_default();
+            let next_user = user_val.clone();
+            store.mutate_and_save(|doc| {
+                doc.settings.sessdata.clear();
+                doc.settings.bili_jct.clear();
+                doc.settings.dede_user_id = next_uid;
+                doc.settings.user = next_user;
+                Ok(())
+            })?;
         }
         to_json_string(&json!({
             "status": mapped_status,
@@ -1037,17 +1038,23 @@ impl BiliWaveFfiCore {
                 .to_string();
             let final_sess = login.sessdata.trim().to_string();
             {
-                let mut creds = self.lock_creds()?;
+                let mut creds = self.lock_creds();
                 creds.sessdata = final_sess.clone();
                 creds.bili_jct = final_jct.clone();
                 creds.dede_user_id = final_uid.clone();
             }
             self.bili.clear_auth_caches();
-            let mut store = self.lock_store()?;
-            store.document_mut().settings.user = Some(login.profile.to_value());
-            store.document_mut().settings.dede_user_id = final_uid.clone();
-            self.save_sanitized_locked(&mut store)?;
-            let effective = self.effective_settings_locked(&store)?;
+            let mut store = self.lock_store();
+            let user_val = login.profile.to_value();
+            let uid_for_save = final_uid.clone();
+            store.mutate_and_save(|doc| {
+                doc.settings.sessdata.clear();
+                doc.settings.bili_jct.clear();
+                doc.settings.user = Some(user_val);
+                doc.settings.dede_user_id = uid_for_save;
+                Ok(())
+            })?;
+            let effective = self.effective_settings_locked(&store);
             let mut value = serde_json::to_value(effective.view())?;
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("sessdata".to_string(), Value::String(final_sess));
@@ -1077,17 +1084,22 @@ impl BiliWaveFfiCore {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         {
-            let mut creds = self.lock_creds()?;
+            let mut creds = self.lock_creds();
             creds.sessdata = sessdata.clone();
             creds.bili_jct = bili_jct.clone();
             creds.dede_user_id = dede_user_id.clone();
         }
         self.bili.clear_auth_caches();
-        let mut store = self.lock_store()?;
-        store.document_mut().settings.dede_user_id = dede_user_id.clone();
-        store.document_mut().settings.user = None;
-        self.save_sanitized_locked(&mut store)?;
-        let effective = self.effective_settings_locked(&store)?;
+        let mut store = self.lock_store();
+        let uid_for_save = dede_user_id.clone();
+        store.mutate_and_save(|doc| {
+            doc.settings.sessdata.clear();
+            doc.settings.bili_jct.clear();
+            doc.settings.dede_user_id = uid_for_save;
+            doc.settings.user = None;
+            Ok(())
+        })?;
+        let effective = self.effective_settings_locked(&store);
         let mut value = serde_json::to_value(effective.view())?;
         if let Some(obj) = value.as_object_mut() {
             obj.insert("sessdata".to_string(), Value::String(sessdata));
@@ -1098,17 +1110,23 @@ impl BiliWaveFfiCore {
     }
 
     /// Refreshes and returns current Bilibili auth status (`{ loggedIn, hasCookie, user }`),
-    /// persisting updated profile metadata or clearing expired cached `settings.user`.
+    /// persisting updated profile metadata and clearing expired in-memory `sessdata`/`bili_jct` (`BW-014`).
     pub fn refresh_auth_status_json(&self, refresh: bool) -> Result<String, FfiError> {
-        let mut effective = self.effective_settings()?;
-        let has_cookie = !effective.sessdata.trim().is_empty();
-        if !has_cookie {
+        let mut effective = self.effective_settings();
+        let had_cookie = !effective.sessdata.trim().is_empty();
+        if !had_cookie {
             effective.user = None;
         }
         let status_value = self
             .runtime
             .block_on(self.bili.auth_status(refresh, &mut effective));
-        let new_user = if has_cookie {
+        let cookie_expired = had_cookie && effective.sessdata.trim().is_empty();
+        if cookie_expired {
+            let mut creds = self.lock_creds();
+            creds.sessdata.clear();
+            creds.bili_jct.clear();
+        }
+        let new_user = if had_cookie && !cookie_expired {
             effective.user.clone()
         } else {
             None
@@ -1122,24 +1140,27 @@ impl BiliWaveFfiCore {
                 _ => None,
             });
         {
-            let mut store = self.lock_store()?;
-            let mut changed = false;
-            if store.document().settings.user != new_user {
-                store.document_mut().settings.user = new_user;
-                changed = true;
-            }
-            if let Some(uid) = new_uid {
-                if store.document().settings.dede_user_id != uid {
-                    store.document_mut().settings.dede_user_id = uid.clone();
-                    changed = true;
-                }
-                let mut creds = self.lock_creds()?;
+            let mut store = self.lock_store();
+            let user_changed = store.document().settings.user != new_user;
+            let uid_changed = new_uid
+                .as_deref()
+                .is_some_and(|uid| store.document().settings.dede_user_id != uid);
+            if let Some(uid) = new_uid.as_ref() {
+                let mut creds = self.lock_creds();
                 if creds.dede_user_id.trim().is_empty() {
-                    creds.dede_user_id = uid;
+                    creds.dede_user_id = uid.clone();
                 }
             }
-            if changed {
-                self.save_sanitized_locked(&mut store)?;
+            if user_changed || uid_changed {
+                let next_user = new_user;
+                let next_uid = new_uid;
+                store.mutate_and_save(|doc| {
+                    doc.settings.user = next_user;
+                    if let Some(uid) = next_uid {
+                        doc.settings.dede_user_id = uid;
+                    }
+                    Ok(())
+                })?;
             }
         }
         to_json_string(&status_value)
@@ -1148,19 +1169,21 @@ impl BiliWaveFfiCore {
     /// Clears in-memory credentials, stream URL cache, WBI cache, and user profile metadata.
     pub fn logout_json(&self) -> Result<String, FfiError> {
         {
-            let mut creds = self.lock_creds()?;
+            let mut creds = self.lock_creds();
             *creds = RuntimeCredentials::default();
         }
         self.bili.clear_auth_caches();
-        let mut store = self.lock_store()?;
-        clear_login_settings(&mut store.document_mut().settings);
-        self.save_sanitized_locked(&mut store)?;
+        let mut store = self.lock_store();
+        store.mutate_and_save(|doc| {
+            clear_login_settings(&mut doc.settings);
+            Ok(())
+        })?;
         to_json_string(&store.settings_view())
     }
 
     /// Fetches discover/recommend feed from Bilibili.
     pub fn get_discover_feed_json(&self, mode: String, page: i64) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let mode_str = if mode.trim().is_empty() {
             "recommend"
         } else {
@@ -1180,7 +1203,7 @@ impl BiliWaveFfiCore {
         up_mid: String,
         order: String,
     ) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let mode_trimmed = mode.trim();
         let mode_str = if mode_trimmed.is_empty() {
             "ups"
@@ -1210,7 +1233,7 @@ impl BiliWaveFfiCore {
 
     /// Searches Bilibili music videos via WBI search.
     pub fn search_bilibili_json(&self, keyword: String, page: i64) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let res = self
             .runtime
             .block_on(self.bili.search_music(&keyword, page, "totalrank", &settings))?;
@@ -1224,7 +1247,7 @@ impl BiliWaveFfiCore {
         page: i64,
         order: String,
     ) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let trimmed = order.trim();
         let order_str = if trimmed.is_empty() {
             "totalrank"
@@ -1249,10 +1272,10 @@ impl BiliWaveFfiCore {
             .into());
         };
         let (current_ups, settings) = {
-            let store = self.lock_store()?;
+            let store = self.lock_store();
             (
                 store.settings().priority_ups.clone(),
-                self.effective_settings_locked(&store)?,
+                self.effective_settings_locked(&store),
             )
         };
         if current_ups.iter().any(|up| up.mid == mid) {
@@ -1265,7 +1288,7 @@ impl BiliWaveFfiCore {
         let name = self
             .runtime
             .block_on(self.bili.fetch_up_card_name(mid, &settings));
-        let mut store = self.lock_store()?;
+        let mut store = self.lock_store();
         if store.settings().priority_ups.iter().any(|up| up.mid == mid) {
             let ups = store.settings().priority_ups.clone();
             return to_json_string(&json!({
@@ -1274,13 +1297,14 @@ impl BiliWaveFfiCore {
                 "message": "该 UP 已在聚合列表中"
             }));
         }
-        store.document_mut().settings.priority_ups.push(PriorityUp {
-            mid,
-            name,
-            tag: DEFAULT_PRIORITY_UP_TAG.to_string(),
-        });
-        let ups = store.settings().priority_ups.clone();
-        self.save_sanitized_locked(&mut store)?;
+        let ups = store.mutate_and_save(|doc| {
+            doc.settings.priority_ups.push(PriorityUp {
+                mid,
+                name,
+                tag: DEFAULT_PRIORITY_UP_TAG.to_string(),
+            });
+            Ok(doc.settings.priority_ups.clone())
+        })?;
         to_json_string(&json!({
             "priorityUps": ups,
             "added": true,
@@ -1290,20 +1314,17 @@ impl BiliWaveFfiCore {
 
     /// 从优先聚合列表移除指定 UP 主并脱敏原子保存曲库。
     pub fn delete_priority_up_json(&self, mid: i64) -> Result<String, FfiError> {
-        let mut store = self.lock_store()?;
-        store
-            .document_mut()
-            .settings
-            .priority_ups
-            .retain(|up| up.mid != mid);
-        let ups = store.settings().priority_ups.clone();
-        self.save_sanitized_locked(&mut store)?;
+        let mut store = self.lock_store();
+        let ups = store.mutate_and_save(|doc| {
+            doc.settings.priority_ups.retain(|up| up.mid != mid);
+            Ok(doc.settings.priority_ups.clone())
+        })?;
         to_json_string(&json!({ "priorityUps": ups }))
     }
 
     /// Lists authenticated user's Bilibili favorite folders.
     pub fn get_favorite_folders_json(&self) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let folders = self
             .runtime
             .block_on(self.bili.fetch_fav_folders(&settings))?;
@@ -1316,7 +1337,7 @@ impl BiliWaveFfiCore {
         &self,
         include_collected: bool,
     ) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         if !include_collected {
             let folders = self
                 .runtime
@@ -1356,7 +1377,7 @@ impl BiliWaveFfiCore {
 
     /// Lists items inside a Bilibili favorite folder.
     pub fn get_favorite_items_json(&self, folder_id: i64, page: i64) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let media_id = folder_id.to_string();
         let res = self
             .runtime
@@ -1370,7 +1391,7 @@ impl BiliWaveFfiCore {
         media_id: String,
         page: u32,
     ) -> Result<String, FfiError> {
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let trimmed_id = media_id.trim();
         let res = self.runtime.block_on(self.bili.fetch_fav_items(
             trimmed_id,
@@ -1381,7 +1402,7 @@ impl BiliWaveFfiCore {
     }
 
     /// Lists items inside a created favorite folder, collected folder, or subscribed season
-    /// (`{"items": [...], "hasMore": bool}`), supporting both single-page pagination and `fetch_all`.
+    /// (`{"items": [...], "hasMore": bool, "truncated"?: bool}`), supporting both single-page pagination and `fetch_all`.
     pub fn get_collection_items_v2_json(
         &self,
         media_id: String,
@@ -1402,65 +1423,58 @@ impl BiliWaveFfiCore {
         };
         let upper_mid = upper_mid.filter(|v| *v > 0);
         let page_i64 = i64::from(page.max(1));
-        let settings = self.effective_settings()?;
+        let settings = self.effective_settings();
         let outcome = self.runtime.block_on(async {
             if fetch_all {
                 self.bili
-                    .fetch_all_collection_items(trimmed_id, kind_str, upper_mid, &settings)
+                    .fetch_all_collection_items_page(trimmed_id, kind_str, upper_mid, &settings)
                     .await
-                    .map(|items| FavItemsPage {
-                        items,
-                        has_more: false,
-                    })
             } else if kind_str.eq_ignore_ascii_case("season") {
                 self.bili
                     .fetch_season_items(trimmed_id, upper_mid, page_i64, &settings)
                     .await
+                    .map(biliwave_core::CollectionItemsPage::from)
             } else {
                 self.bili
                     .fetch_fav_items(trimmed_id, page_i64, &settings)
                     .await
+                    .map(biliwave_core::CollectionItemsPage::from)
             }
         })?;
         to_json_string(&outcome)
     }
 
-    /// Exports sanitized `library.json` v1 string with ZERO credentials (`sessdata`/`biliJct`/`dedeUserId`/`user`).
+    /// Exports sanitized `library.json` v1 string with ZERO credentials (`BW-019`).
     pub fn export_sanitized_library_json(&self) -> Result<String, FfiError> {
-        let store = self.lock_store()?;
-        let mut doc = store.document().clone();
-        doc.version = 1;
-        clear_login_settings(&mut doc.settings);
-        let mut value = serde_json::to_value(&doc)?;
-        strip_sensitive_json_keys(&mut value);
-        Ok(serde_json::to_string_pretty(&value)?)
+        let store = self.lock_store();
+        Ok(store.export_sanitized_library()?)
     }
 
-    /// Imports sanitized `library.json` v1 string (stripping any legacy cookies) and persists atomically.
+    /// Imports sanitized `library.json` v1 string in `replace` mode via core `LibraryStore::import_sanitized_library` (`BW-002`, `BW-019`).
     pub fn import_sanitized_library_json(&self, raw_json: String) -> Result<String, FfiError> {
-        let mut doc = parse_library_json(&raw_json)?;
-        if doc.version != 1 {
-            return Err(FfiError::Core {
-                detail: format!("不支持的 library.json 版本：{}（仅支持 v1）", doc.version),
-            });
-        }
-        clear_login_settings(&mut doc.settings);
-        // Strip external `local_path` from imported backups to prevent arbitrary file access/deletion.
-        for track in &mut doc.tracks {
-            track.local_path = None;
-        }
-        if doc.settings.priority_ups.is_empty() {
-            doc.settings.priority_ups = default_priority_ups();
-        }
-
-        let mut store = self.lock_store()?;
-        let current_user = store.settings().user.clone();
-        let current_uid = store.settings().dede_user_id.clone();
-        doc.settings.user = current_user;
-        doc.settings.dede_user_id = current_uid;
-        *store = LibraryStore::new(self.library_file.clone(), doc);
-        self.save_sanitized_locked(&mut store)?;
+        let mut store = self.lock_store();
+        store.set_strip_plaintext_credentials(true);
+        let _report =
+            store.import_sanitized_library(&raw_json, LibraryImportMode::Replace, &self.cache)?;
         self.snapshot_json_locked(&store)
+    }
+
+    /// Imports sanitized `library.json` v1 string with explicit `mode` (`"replace"` or `"merge"`),
+    /// returning library snapshot enriched with `"report"` (`BW-019`).
+    pub fn import_sanitized_library_v2_json(
+        &self,
+        raw_json: String,
+        mode: String,
+    ) -> Result<String, FfiError> {
+        let parsed_mode = LibraryImportMode::parse(&mode)?;
+        let mut store = self.lock_store();
+        store.set_strip_plaintext_credentials(true);
+        let report = store.import_sanitized_library(&raw_json, parsed_mode, &self.cache)?;
+        let mut snap_val = self.snapshot_value_locked(&store);
+        if let Value::Object(map) = &mut snap_val {
+            map.insert("report".to_string(), serde_json::to_value(report)?);
+        }
+        to_json_string(&snap_val)
     }
 
     /// Checks GitHub Releases for a newer BiliWave version matching `target`
@@ -1504,7 +1518,7 @@ impl BiliWaveFfiCore {
         let data_path = PathBuf::from(data_dir.trim());
         let cache_path = PathBuf::from(cache_dir.trim());
         if data_path.as_os_str().is_empty() || cache_path.as_os_str().is_empty() {
-            return Err(FfiError::Core {
+            return Err(FfiError::InvalidArgument {
                 detail: "data_dir 与 cache_dir 不能为空".to_string(),
             });
         }
@@ -1518,41 +1532,45 @@ impl BiliWaveFfiCore {
             cache_path.join("covers"),
             cache_path.join("lyrics"),
         ] {
-            fs::create_dir_all(&dir).map_err(|err| FfiError::Core {
+            fs::create_dir_all(&dir).map_err(|err| FfiError::Io {
                 detail: format!("创建目录失败 ({}): {err}", dir.display()),
             })?;
         }
 
         let library_file = data_path.join("library.json");
-        let mut store = LibraryStore::load_or_init(library_file.clone())?;
-        // Ensure on-disk library.json never retains plaintext cookies on Android.
-        let mut had_plaintext_cookie = false;
-        if !store.settings().sessdata.is_empty() || !store.settings().bili_jct.is_empty() {
-            had_plaintext_cookie = true;
-            store.document_mut().settings.sessdata.clear();
-            store.document_mut().settings.bili_jct.clear();
-        }
-        if had_plaintext_cookie {
-            store.save()?;
+        let mut store = LibraryStore::load_or_init(library_file)?;
+        // BW-002: 始终启用核心层明文凭据剥离，杜绝 SESSDATA/biliJct 落盘到 library.json。
+        store.set_strip_plaintext_credentials(true);
+        let had_plaintext_cookie =
+            !store.settings().sessdata.is_empty() || !store.settings().bili_jct.is_empty();
+        if had_plaintext_cookie && !store.is_degraded_from_corrupt() {
+            store.mutate_and_save(|doc| {
+                doc.settings.sessdata.clear();
+                doc.settings.bili_jct.clear();
+                Ok(())
+            })?;
         }
 
         let cache = CacheManager::from_cache_dir(&cache_path)
             .with_local_audio_dir(local_audio_dir.clone());
         let _ = cache.cleanup_orphan_parts(DEFAULT_ORPHAN_PART_MAX_AGE);
 
-        // Share a single rustls HTTP pool and `WbiKeyCache` between `BiliClient` and `LyricsService`.
+        // Share a single rustls HTTP pool, `WbiKeyCache`, and SPI `BuvidCache` between `BiliClient` and `LyricsService` (`BW-015`).
         let shared_http = build_default_http_client()?;
         let shared_wbi = Arc::new(WbiKeyCache::new());
-        let bili = BiliClient::from_shared(
+        let shared_buvid = Arc::new(BuvidCache::new());
+        let bili = BiliClient::from_shared_with_buvid(
             shared_http.clone(),
             endpoints,
             Arc::clone(&shared_wbi),
+            Arc::clone(&shared_buvid),
         );
-        let lyrics = LyricsService::from_shared(
+        let lyrics = LyricsService::from_shared_with_buvid(
             cache.lyric_dir(),
             lyrics_endpoints,
             shared_http.clone(),
             shared_wbi,
+            shared_buvid,
         );
         let updater = UpdateClient::from_shared(shared_http, update_endpoints);
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1571,59 +1589,161 @@ impl BiliWaveFfiCore {
             bili,
             lyrics,
             updater,
-            library_file,
             local_audio_dir,
         }))
     }
 
-    fn lock_store(&self) -> Result<MutexGuard<'_, LibraryStore>, FfiError> {
-        self.store.lock().map_err(|_| FfiError::Core {
-            detail: "曲库锁不可用".to_string(),
-        })
+    fn import_tracks_inner(
+        &self,
+        items_json: String,
+        playlist_id: Option<String>,
+        new_playlist_name: Option<String>,
+    ) -> Result<(Vec<biliwave_core::EnrichedTrack>, Option<Playlist>), FfiError> {
+        let raw_items: Vec<Value> = serde_json::from_str(&items_json)?;
+        let effective = self.effective_settings();
+        let mut parsed_items = Vec::with_capacity(raw_items.len());
+        let mut local_paths: Vec<Option<String>> = Vec::with_capacity(raw_items.len());
+        for raw in &raw_items {
+            let item = TrackImportItem::from_value(raw)?;
+            let local_path = raw
+                .get("localPath")
+                .or_else(|| raw.get("local_path"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let validated_local_path = match local_path {
+                Some(path) => {
+                    let safe = resolve_managed_local_path(&path, &self.local_audio_dir)
+                        .ok_or_else(|| FfiError::InvalidArgument {
+                            detail: "本地音频路径不在受管目录内，已拒绝导入".to_string(),
+                        })?;
+                    Some(safe.to_string_lossy().to_string())
+                }
+                None => None,
+            };
+            parsed_items.push(item);
+            local_paths.push(validated_local_path);
+        }
+
+        // Concurrently backfill missing `cid` via core `apply_cid_backfill` (`BW-053`).
+        let needs_cid = parsed_items
+            .iter()
+            .any(|item| item.source == "bilibili" && !item.bvid.is_empty() && item.cid <= 0);
+        let import_items: Vec<TrackImportItem> = if !needs_cid {
+            parsed_items
+        } else {
+            let bili = self.bili.clone();
+            let eff = effective.clone();
+            self.runtime.block_on(async move {
+                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                let mut tasks = tokio::task::JoinSet::new();
+                let count = parsed_items.len();
+                for (idx, mut item) in parsed_items.into_iter().enumerate() {
+                    if item.source == "bilibili" && !item.bvid.is_empty() && item.cid <= 0 {
+                        let bili = bili.clone();
+                        let eff = eff.clone();
+                        let sem_clone = Arc::clone(&sem);
+                        tasks.spawn(async move {
+                            let _permit = sem_clone.acquire_owned().await;
+                            if let Ok(view) = bili.resolve_view(Some(&item.bvid), None, &eff).await {
+                                apply_cid_backfill(&mut item, &view.items);
+                            }
+                            (idx, item)
+                        });
+                    } else {
+                        tasks.spawn(async move { (idx, item) });
+                    }
+                }
+                let mut ordered = Vec::with_capacity(count);
+                while let Some(joined) = tasks.join_next().await {
+                    if let Ok(pair) = joined {
+                        ordered.push(pair);
+                    }
+                }
+                ordered.sort_by_key(|(idx, _)| *idx);
+                ordered.into_iter().map(|(_, item)| item).collect()
+            })
+        };
+
+        let mut store = self.lock_store();
+        let result = store.import_tracks_with_local_paths(
+            &import_items,
+            playlist_id.as_deref(),
+            new_playlist_name.as_deref(),
+            &local_paths,
+        )?;
+        let playlist = result.playlist.or_else(|| {
+            playlist_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|pid| store.get_playlist(pid).cloned())
+        });
+        let enriched: Vec<_> = result
+            .added
+            .iter()
+            .map(|track| store.enrich_track(track, &self.cache))
+            .collect();
+        Ok((enriched, playlist))
     }
 
-    fn lock_creds(&self) -> Result<MutexGuard<'_, RuntimeCredentials>, FfiError> {
-        self.creds.lock().map_err(|_| FfiError::Core {
-            detail: "凭据锁不可用".to_string(),
-        })
+    fn lock_store(&self) -> MutexGuard<'_, LibraryStore> {
+        lock_unpoison(&self.store)
     }
 
-    fn effective_settings(&self) -> Result<Settings, FfiError> {
-        let store = self.lock_store()?;
+    fn lock_creds(&self) -> MutexGuard<'_, RuntimeCredentials> {
+        lock_unpoison(&self.creds)
+    }
+
+    fn effective_settings(&self) -> Settings {
+        let store = self.lock_store();
         self.effective_settings_locked(&store)
     }
 
-    /// 试听通道专用设置：仅合并内存凭据与默认偏好，不读取也不写入 `LibraryStore`。
-    fn preview_settings(&self) -> Result<Settings, FfiError> {
-        let creds = self.lock_creds()?;
-        Ok(creds.apply_to_settings(&Settings::default()))
+    /// 试听通道专用设置：只读拷贝用户 `preferred_qn`/`enable_hi_res`/`buvid3` 并叠加内存凭据，不写入 `LibraryStore`（`BW-018`）。
+    fn preview_settings(&self) -> Settings {
+        let (preferred_qn, enable_hi_res, buvid3) = {
+            let store = self.lock_store();
+            let s = store.settings();
+            (s.preferred_qn, s.enable_hi_res, s.buvid3.clone())
+        };
+        let base = Settings {
+            preferred_qn,
+            enable_hi_res,
+            buvid3,
+            ..Settings::default()
+        };
+        let creds = self.lock_creds();
+        creds.apply_to_settings(&base)
     }
 
-    fn effective_settings_locked(&self, store: &LibraryStore) -> Result<Settings, FfiError> {
-        let creds = self.lock_creds()?;
-        Ok(creds.apply_to_settings(store.settings()))
+    fn effective_settings_locked(&self, store: &LibraryStore) -> Settings {
+        let creds = self.lock_creds();
+        creds.apply_to_settings(store.settings())
     }
 
-    fn save_sanitized_locked(&self, store: &mut LibraryStore) -> Result<(), FfiError> {
-        store.document_mut().settings.sessdata.clear();
-        store.document_mut().settings.bili_jct.clear();
-        store.save()?;
-        Ok(())
-    }
-
-    fn snapshot_json_locked(&self, store: &LibraryStore) -> Result<String, FfiError> {
-        let creds = self.lock_creds()?;
+    fn snapshot_value_locked(&self, store: &LibraryStore) -> Value {
+        let creds = self.lock_creds();
         let effective = creds.apply_to_settings(store.settings());
         let mut view = effective.view();
         view.has_cookie = creds.has_cookie();
         let tracks = store.enriched_tracks(&self.cache);
         let cache_stats = self.cache.compute_cache_stats();
-        to_json_string(&json!({
+        let corrupt_backup = store
+            .corrupt_backup_path()
+            .map(|p| p.to_string_lossy().to_string());
+        json!({
             "tracks": tracks,
             "playlists": store.playlists(),
             "settings": view,
-            "cacheStats": cache_stats
-        }))
+            "cacheStats": cache_stats,
+            "degradedFromCorrupt": store.is_degraded_from_corrupt(),
+            "corruptBackupPath": corrupt_backup
+        })
+    }
+
+    fn snapshot_json_locked(&self, store: &LibraryStore) -> Result<String, FfiError> {
+        to_json_string(&self.snapshot_value_locked(store))
     }
 }
 
@@ -1676,14 +1796,15 @@ fn path_to_file_url(path: &Path) -> Result<String, FfiError> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        fs::canonicalize(path).or_else(|_| std::env::current_dir().map(|cwd| cwd.join(path)))
-            .map_err(|err| FfiError::Core {
+        fs::canonicalize(path)
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(path)))
+            .map_err(|err| FfiError::Io {
                 detail: format!("解析本地音频绝对路径失败：{err}"),
             })?
     };
     Url::from_file_path(&abs)
         .map(|u| u.to_string())
-        .map_err(|_| FfiError::Core {
+        .map_err(|_| FfiError::InvalidArgument {
             detail: format!("无法将本地路径转换为 file:// URL：{}", abs.display()),
         })
 }
@@ -1744,31 +1865,6 @@ fn build_lyrics_save_body(raw_input: &str) -> Value {
         }
     }
     json!({ "rawText": raw_input })
-}
-
-fn strip_sensitive_json_keys(value: &mut Value) {
-    const SENSITIVE: [&str; 8] = [
-        "sessdata",
-        "SESSDATA",
-        "biliJct",
-        "bili_jct",
-        "SessionToken",
-        "sessionToken",
-        "cookie",
-        "Cookie",
-    ];
-    if let Value::Object(map) = value {
-        for key in SENSITIVE {
-            map.remove(key);
-        }
-        for child in map.values_mut() {
-            strip_sensitive_json_keys(child);
-        }
-    } else if let Value::Array(items) = value {
-        for item in items {
-            strip_sensitive_json_keys(item);
-        }
-    }
 }
 
 fn guess_mime_from_path(path: &Path) -> &'static str {
@@ -2392,7 +2488,7 @@ mod tests {
         );
         assert!(bad_import.is_err());
 
-        // Sanitized backup import strips local_path from tracks.
+        // BW-019: Sanitized backup import filters dead / out-of-bounds local tracks completely.
         let backup = json!({
             "version": 1,
             "tracks": [{
@@ -2406,8 +2502,13 @@ mod tests {
             "settings": {}
         })
         .to_string();
-        core.import_sanitized_library_json(backup).unwrap();
-        core.delete_track("tr_backup_local".to_string()).unwrap();
+        let snap: Value =
+            serde_json::from_str(&core.import_sanitized_library_json(backup).unwrap()).unwrap();
+        assert!(snap["tracks"].as_array().unwrap().is_empty());
+        assert!(matches!(
+            core.delete_track("tr_backup_local".to_string()),
+            Err(FfiError::NotFound { .. })
+        ));
         assert!(outside_file.exists(), "outside file must never be deleted");
 
         // Pre-existing tampered library.json with out-of-bounds local_path cannot be read or deleted.
@@ -3686,7 +3787,7 @@ mod tests {
         let disk: Value =
             serde_json::from_str(&fs::read_to_string(&library_path).unwrap()).unwrap();
         assert_eq!(disk["settings"]["priorityUps"].as_array().unwrap().len(), 3);
-        assert!(ups[3]["mid"] == Value::from(987654321));
+        assert!(ups[3]["mid"] == 987654321);
 
         let unchanged: Value = serde_json::from_str(
             &core.delete_priority_up_json(111).unwrap(),
@@ -3871,7 +3972,7 @@ mod tests {
             Value::String("FFI测试用户".to_string())
         );
 
-        // 4. refresh_auth_status_json(true) 遇过期 -101 清空持久化 settings.user 且仅发 1 次 /nav。
+        // 4. refresh_auth_status_json(true) 遇过期 -101 清空失效 sessdata/bili_jct 与持久化 settings.user 且仅发 1 次 /nav（BW-014）。
         let nav_before = mock
             .requests()
             .iter()
@@ -3887,7 +3988,7 @@ mod tests {
             .count();
         assert_eq!(nav_after - nav_before, 1);
         assert_eq!(expired["loggedIn"], Value::Bool(false));
-        assert_eq!(expired["hasCookie"], Value::Bool(true));
+        assert_eq!(expired["hasCookie"], Value::Bool(false));
         assert_eq!(expired["user"], Value::Null);
         let disk_after_expire: Value =
             serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
@@ -3896,7 +3997,13 @@ mod tests {
 
         // 5. 切号离线保存裸 SESSDATA：清除旧 bili_jct / dedeUserId 与旧 user。
         nav_mode.store(0, Ordering::SeqCst);
-        let _ = core.refresh_auth_status_json(true).unwrap();
+        let _ = core
+            .login_with_cookie_json(
+                "SESSDATA=placeholder-relogin; bili_jct=placeholder-jct-relogin; DedeUserID=556677"
+                    .to_string(),
+                true,
+            )
+            .unwrap();
         let offline_switch: Value = serde_json::from_str(
             &core
                 .login_with_cookie_json("placeholder-offline-only".to_string(), false)
@@ -4643,5 +4750,215 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(dirs.data.join("library.json")).unwrap())
                 .unwrap();
         assert_eq!(disk["tracks"][0]["cid"], Value::from(111001));
+    }
+
+    #[test]
+    fn bw002_bw017_corrupt_library_degraded_state_unlock_and_structured_ffi_errors() {
+        let dirs = TestDirs::new("bw002-corrupt");
+        fs::write(dirs.data.join("library.json"), "{corrupt-json").unwrap();
+
+        let core = BiliWaveFfiCore::new(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        // 1. load_library_json exposes degradedFromCorrupt & corruptBackupPath
+        let snap: Value = serde_json::from_str(&core.load_library_json().unwrap()).unwrap();
+        assert_eq!(snap["degradedFromCorrupt"], Value::Bool(true));
+        let backup_path = snap["corruptBackupPath"]
+            .as_str()
+            .expect("must expose corruptBackupPath");
+        assert!(Path::new(backup_path).is_file());
+
+        // 2. Write mutators reject with structured FfiError::CorruptLibrary
+        let err = core.create_playlist_json("被拦歌单".to_string(), "[]".to_string()).unwrap_err();
+        assert!(matches!(err, FfiError::CorruptLibrary { .. }), "got {err:?}");
+
+        // 3. acknowledge_corrupt_reset_json unlocks writes and preserves .corrupt.* backup
+        let unlocked: Value =
+            serde_json::from_str(&core.acknowledge_corrupt_reset_json().unwrap()).unwrap();
+        assert_eq!(unlocked["degradedFromCorrupt"], Value::Bool(false));
+        assert!(Path::new(backup_path).is_file());
+
+        // 4. Subsequent mutations succeed & structured NotFound / InvalidArgument work cleanly
+        assert!(core.create_playlist_json("恢复后歌单".to_string(), "[]".to_string()).is_ok());
+        assert!(matches!(
+            core.delete_track("tr_missing".to_string()),
+            Err(FfiError::NotFound { .. })
+        ));
+        assert!(matches!(
+            core.create_playlist_json("   ".to_string(), "[]".to_string()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            FfiError::from(CoreError::unauthorized("请登录")),
+            FfiError::Unauthorized { .. }
+        ));
+        assert!(matches!(
+            FfiError::from(CoreError::upstream("风控 (code=-352)")),
+            FfiError::RateLimited { .. }
+        ));
+        assert!(matches!(
+            FfiError::from(CoreError::upstream("请求失败 [network timeout]")),
+            FfiError::Network { .. }
+        ));
+    }
+
+    #[test]
+    fn bw016_bw018_bw019_bw056_stream_enrichment_preview_prefs_lyrics_is_custom_and_v2_apis() {
+        let future_deadline = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 5400;
+        let mock = MiniMockServer::start(move |req| match req.path.as_str() {
+            "/x/frontend/finger/spi" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {"b_3": "SPI_BUVID3_TEST", "b_4": "SPI_BUVID4_TEST"}
+                })
+                .to_string(),
+            ),
+            "/x/web-interface/nav" => (
+                200,
+                json!({
+                    "code": 0,
+                    "data": {
+                        "isLogin": true,
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            "/x/player/wbi/playurl" => {
+                let bvid = req.query_param("bvid").unwrap_or("");
+                let is_preview = if bvid == "BV1PREVST0001" { 1 } else { 0 };
+                (
+                    200,
+                    json!({
+                        "code": 0,
+                        "data": {
+                            "is_preview": is_preview,
+                            "timelength": 180000,
+                            "quality": 64,
+                            "accept_quality": [80, 64, 32],
+                            "dash": {
+                                "audio": [
+                                    {"id": 30280, "bandwidth": 192000, "codecs": "mp4a.40.2", "baseUrl": format!("https://cdn.invalid/192.m4s?deadline={future_deadline}")},
+                                    {"id": 30232, "bandwidth": 132000, "codecs": "mp4a.40.2", "baseUrl": format!("https://cdn.invalid/132.m4s?deadline={future_deadline}")},
+                                    {"id": 30216, "bandwidth": 64000, "codecs": "mp4a.40.2", "baseUrl": format!("https://cdn.invalid/64.m4s?deadline={future_deadline}")}
+                                ],
+                                "flac": {"audio": {"id": 30251, "bandwidth": 900000, "codecs": "fLaC", "baseUrl": format!("https://cdn.invalid/flac.m4s?deadline={future_deadline}")}}
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (404, "not found".to_string()),
+        });
+
+        let dirs = TestDirs::new("bw056-rich");
+        let endpoints = BiliEndpoints::new(mock.base_url.clone(), mock.base_url.clone());
+        let core = BiliWaveFfiCore::new_with_endpoints(
+            dirs.data.to_string_lossy().to_string(),
+            dirs.cache.to_string_lossy().to_string(),
+            endpoints,
+        )
+        .unwrap();
+
+        // BW-018: 设置 preferredQn = 64 与 enableHiRes = false 后，试听也尊重用户偏好（选 132k 而非 FLAC）且返回真实 deadline=。
+        core.patch_settings_json(json!({"preferredQn": 64, "enableHiRes": false}).to_string())
+            .unwrap();
+        let preview_stream: Value = serde_json::from_str(
+            &core
+                .resolve_preview_audio_stream_json("BV1PREVST0001".to_string(), 1001, false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preview_stream["bitrate"], 132);
+        assert_eq!(preview_stream["codecs"], "mp4a.40.2");
+        assert_eq!(preview_stream["isPreview"], true);
+        assert_eq!(preview_stream["expiresAtEpochSec"], future_deadline);
+        assert_eq!(preview_stream["hasFlac"], true);
+        assert_eq!(preview_stream["activeQn"], 64);
+        assert_eq!(preview_stream["qualities"].as_array().unwrap().len(), 3);
+        let cookie_hdr = preview_stream["headers"]["Cookie"].as_str().unwrap_or("");
+        assert!(cookie_hdr.contains("buvid3=SPI_BUVID3_TEST"), "SPI buvid3 must propagate: {cookie_hdr}");
+        assert!(cookie_hdr.contains("buvid4=SPI_BUVID4_TEST"), "SPI buvid4 must propagate: {cookie_hdr}");
+
+        // BW-056: import_tracks_v2_json returns playlist when imported into new or existing playlist
+        let imp: Value = serde_json::from_str(
+            &core
+                .import_tracks_v2_json(
+                    json!([
+                        {"bvid": "BV1CLEAN00001", "cid": 701, "title": "【Hi-Res】《稻香》- 周杰伦", "artist": "UP"},
+                        {"bvid": "BV1CLEAN00002", "cid": 702, "title": "【无损】《夜曲》- 周杰伦", "artist": "UP"}
+                    ])
+                    .to_string(),
+                    None,
+                    Some("新建导入歌单".to_string()),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(imp["added"].as_array().unwrap().len(), 2);
+        assert_eq!(imp["playlist"]["name"], "新建导入歌单");
+        let first_id = imp["added"][0]["id"].as_str().unwrap().to_string();
+        let second_id = imp["added"][1]["id"].as_str().unwrap().to_string();
+
+        // BW-056: clean_track_names_by_ids_json cleans only the requested subset
+        let cleaned: Value = serde_json::from_str(
+            &core
+                .clean_track_names_by_ids_json(json!([first_id]).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cleaned["cleaned"], 1);
+        let snap: Value = serde_json::from_str(&core.load_library_json().unwrap()).unwrap();
+        let tracks = snap["tracks"].as_array().unwrap();
+        let t1 = tracks.iter().find(|t| t["id"] == first_id).unwrap();
+        let t2 = tracks.iter().find(|t| t["id"] == second_id).unwrap();
+        assert_eq!(t1["title"], "稻香");
+        assert_eq!(t2["title"], "【无损】《夜曲》- 周杰伦");
+
+        // BW-016: save_lyrics_json and get_lyrics_json expose isCustom: true
+        let saved_lrc: Value = serde_json::from_str(
+            &core
+                .save_lyrics_json(
+                    first_id.clone(),
+                    "[00:01.00]还记得你说家是唯一的城堡\n[00:04.00]随着稻香河流继续奔跑".to_string(),
+                    0.5,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_lrc["isCustom"], true);
+        let fetched_lrc: Value =
+            serde_json::from_str(&core.get_lyrics_json(first_id, false).unwrap()).unwrap();
+        assert_eq!(fetched_lrc["isCustom"], true);
+
+        // BW-019: import_sanitized_library_v2_json supports merge mode & respects empty priorityUps: []
+        let merge_payload = json!({
+            "version": 1,
+            "tracks": [{"id": "tr_merge_extra", "source": "bilibili", "bvid": "BV1MRG0000001", "cid": 808, "title": "合并新歌", "artist": "歌手"}],
+            "playlists": [],
+            "settings": {"priorityUps": []}
+        })
+        .to_string();
+        let merged: Value = serde_json::from_str(
+            &core
+                .import_sanitized_library_v2_json(merge_payload, "merge".to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(merged["report"]["mode"], "merge");
+        assert_eq!(merged["report"]["importedTracks"], 1);
+        assert_eq!(merged["tracks"].as_array().unwrap().len(), 3);
     }
 }

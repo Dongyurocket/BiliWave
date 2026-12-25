@@ -32,6 +32,8 @@ pub struct ServerBridgeConfig {
     pub token_header: String,
     pub is_desktop: bool,
     pub mode: BridgeMode,
+    /// 当前宿主平台标识（`windows` / `macos` …），供 WebView 区分 macOS 菜单栏与 Windows 托盘文案（`BW-067`）。
+    pub platform: String,
 }
 
 impl fmt::Debug for ServerBridgeConfig {
@@ -42,8 +44,14 @@ impl fmt::Debug for ServerBridgeConfig {
             .field("token_header", &self.token_header)
             .field("is_desktop", &self.is_desktop)
             .field("mode", &self.mode)
+            .field("platform", &self.platform)
             .finish()
     }
+}
+
+/// 当前宿主平台的标准小写名称（供 `ServerBridgeConfig.platform` 注入）。
+pub fn current_platform_name() -> String {
+    std::env::consts::OS.to_ascii_lowercase()
 }
 
 impl ServerBridgeConfig {
@@ -55,6 +63,7 @@ impl ServerBridgeConfig {
             token_header: SESSION_TOKEN_HEADER.to_string(),
             is_desktop: true,
             mode: BridgeMode::Placeholder,
+            platform: current_platform_name(),
         }
     }
 
@@ -66,6 +75,7 @@ impl ServerBridgeConfig {
             token_header: SESSION_TOKEN_HEADER.to_string(),
             is_desktop: true,
             mode: BridgeMode::EmbeddedServer,
+            platform: current_platform_name(),
         }
     }
 
@@ -154,6 +164,53 @@ impl EmbeddedServerState {
         self.handle.lock().ok().and_then(|mut guard| guard.take())
     }
 
+    /// 仅将内存曲库的脏变更原子刷盘，不关闭内嵌服务（`BW-006`）。
+    ///
+    /// 供 Windows 更新启动器在 `Command::spawn()` 之前调用：`spawn()` 失败（如 UAC 取消）
+    /// 时服务仍然存活，不会把应用实例变成“服务已死但窗口还在”的砖块。
+    pub fn flush_library(&self) -> Result<(), String> {
+        let guard = self
+            .handle
+            .lock()
+            .map_err(|_| "内嵌服务锁不可用".to_string())?;
+        match guard.as_ref() {
+            Some(handle) => handle.flush_library().map_err(|err| err.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// 导出脱敏 `library.json` v1 文本（`BW-019`）。
+    pub fn export_sanitized_library(&self) -> Result<String, String> {
+        let guard = self
+            .handle
+            .lock()
+            .map_err(|_| "内嵌服务锁不可用".to_string())?;
+        match guard.as_ref() {
+            Some(handle) => handle
+                .export_sanitized_library()
+                .map_err(|err| err.to_string()),
+            None => Err("内嵌服务尚未启动".to_string()),
+        }
+    }
+
+    /// 导入脱敏 `library.json` v1 备份并返回报告（`BW-019`）。
+    pub fn import_sanitized_library(
+        &self,
+        raw_json: &str,
+        mode: &str,
+    ) -> Result<biliwave_core::SanitizedImportReport, String> {
+        let guard = self
+            .handle
+            .lock()
+            .map_err(|_| "内嵌服务锁不可用".to_string())?;
+        match guard.as_ref() {
+            Some(handle) => handle
+                .import_sanitized_library(raw_json, mode)
+                .map_err(|err| err.to_string()),
+            None => Err("内嵌服务尚未启动".to_string()),
+        }
+    }
+
     /// Gracefully shuts down the embedded server (flushes `library.json` and cancels
     /// background caching tasks) if still running. Safe to call multiple times.
     pub fn shutdown_sync(&self) {
@@ -209,5 +266,14 @@ mod tests {
         assert!(script.contains("\"token\":\"placeholder_token\""));
         assert!(script.contains("\"isDesktop\":true"));
         assert!(script.contains("\"mode\":\"embeddedServer\""));
+        assert!(script.contains("\"platform\":\""));
+        assert_eq!(cfg.platform, current_platform_name());
+    }
+
+    #[test]
+    fn platform_field_reflects_host_os_for_webview_bridge() {
+        let cfg = ServerBridgeConfig::placeholder();
+        assert_eq!(cfg.platform, std::env::consts::OS.to_ascii_lowercase());
+        assert!(cfg.build_init_script().contains("\"platform\""));
     }
 }

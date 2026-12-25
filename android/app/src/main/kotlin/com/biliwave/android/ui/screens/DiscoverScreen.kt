@@ -3,16 +3,11 @@ package com.biliwave.android.ui.screens
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.ScrollableDefaults
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -73,12 +68,12 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,21 +81,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import com.biliwave.android.core.DiscoverItem
 import com.biliwave.android.core.DiscoverLibraryLookup
 import com.biliwave.android.core.DiscoverRecommendMode
@@ -125,6 +120,7 @@ import com.biliwave.android.ui.components.BiliWaveCircleIconButton
 import com.biliwave.android.ui.components.BiliWaveEmptyState
 import com.biliwave.android.ui.components.BiliWaveFeaturedMediaCard
 import com.biliwave.android.ui.components.BiliWaveFilterChip
+import com.biliwave.android.ui.components.BiliWaveInlineErrorBanner
 import com.biliwave.android.ui.components.BiliWaveMediaRow
 import com.biliwave.android.ui.components.BiliWaveModalSheet
 import com.biliwave.android.ui.components.BiliWaveMultiSelectTopBar
@@ -149,9 +145,6 @@ import com.biliwave.android.ui.theme.BiliWaveSpacing
 import com.biliwave.android.ui.theme.BiliWaveTextStyles
 import com.biliwave.android.ui.theme.BiliWaveTheme
 import com.biliwave.android.ui.theme.rememberBiliWaveHaptics
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
 
@@ -393,6 +386,114 @@ private fun formatLibraryTrackSubtitle(track: TrackItem): String {
     return segments.joinToString(" · ")
 }
 
+internal data class RecommendEmptyStateCopy(
+    val title: String,
+    val subtitle: String,
+)
+
+/**
+ * Mode-specific empty-state copy matching each [DiscoverRecommendMode] (`BW-001` & `BW-107`):
+ * avoids misleading hardcoded 「精选音乐 UP 推荐流」 and awkward single-char trailing wraps.
+ */
+internal fun recommendEmptyStateCopy(mode: DiscoverRecommendMode): RecommendEmptyStateCopy = when (mode) {
+    DiscoverRecommendMode.FOR_YOU -> RecommendEmptyStateCopy(
+        title = "暂无为你推荐内容",
+        subtitle = "下拉刷新或点击「换一批」获取最新音乐推荐",
+    )
+    DiscoverRecommendMode.HIRES -> RecommendEmptyStateCopy(
+        title = "暂无 Hi-Res 无损推荐",
+        subtitle = "下拉刷新或点击「换一批」探索无损音质音乐",
+    )
+    DiscoverRecommendMode.VOCAL -> RecommendEmptyStateCopy(
+        title = "暂无翻唱推荐",
+        subtitle = "下拉刷新或点击「换一批」浏览精选音乐翻唱",
+    )
+    DiscoverRecommendMode.MIX -> RecommendEmptyStateCopy(
+        title = "暂无歌单推荐",
+        subtitle = "下拉刷新或点击「换一批」发现精选循环歌单",
+    )
+    DiscoverRecommendMode.UPS -> RecommendEmptyStateCopy(
+        title = "暂无优先 UP 主更新",
+        subtitle = "下拉刷新，或点击「管理」添加关注的音乐 UP 主",
+    )
+}
+
+/**
+ * Immutable callback container for [DiscoverScreen] (`BW-050`), reducing the screen & feed
+ * composable parameter counts from 50+ down to ~9 to eliminate 13 MB JIT allocation spikes.
+ */
+@Immutable
+data class DiscoverScreenActions(
+    val onSwipeActive: (String, Boolean) -> Unit = { _, _ -> },
+    val onSelectSubTab: (DiscoverSubTab) -> Unit,
+    val onUpdateSearchQuery: (String) -> Unit,
+    val onClearSearchQuery: () -> Unit,
+    val onRunSearch: () -> Unit,
+    val onRefreshSearch: () -> Unit = onRunSearch,
+    val onLoadMoreSearch: () -> Unit,
+    val onSelectSearchSortOrder: (SearchSortOrder) -> Unit,
+    val onSearchHistoryClick: (String) -> Unit,
+    val onRemoveSearchHistory: (String) -> Unit,
+    val onClearSearchHistory: () -> Unit,
+    val onSelectDiscoverMode: (DiscoverRecommendMode) -> Unit,
+    val onSelectUpFilter: (String) -> Unit,
+    val onSelectUpSortOrder: (UpSortOrder) -> Unit,
+    val onAddPriorityUp: (String) -> Unit,
+    val onDeletePriorityUp: (Long) -> Unit,
+    val onClearPriorityUpError: () -> Unit = {},
+    val onRefreshDiscover: () -> Unit,
+    val onNextDiscoverBatch: () -> Unit = onRefreshDiscover,
+    val onLoadMoreDiscover: () -> Unit,
+    val onSelectFavFolder: (Long) -> Unit,
+    val onSelectFavFolderItem: ((FavFolderItem) -> Unit)? = null,
+    val onSelectFavCategory: (FavCategoryFilter) -> Unit = {},
+    val onOpenBatchSubscribed: (() -> Unit)? = null,
+    val onImportCurrentFavFolderAll: () -> Unit = {},
+    val onRefreshFavorites: () -> Unit,
+    val onLoadMoreFavItems: () -> Unit,
+    val onGoToSettingsLogin: () -> Unit,
+    val onPlayDiscoverItem: (DiscoverItem, List<DiscoverItem>, String) -> Unit,
+    val onPlayDiscoverAll: (List<DiscoverItem>, String) -> Unit,
+    val onAddDiscoverItem: (DiscoverItem) -> Unit,
+    val onToggleDiscoverFavorite: (DiscoverItem) -> Unit,
+    val onPlayNextDiscoverItem: (DiscoverItem) -> Unit,
+    val onAppendDiscoverItemToQueue: (DiscoverItem) -> Unit,
+    val onAddDiscoverItemToPlaylist: (DiscoverItem, PlaylistItem) -> Unit,
+    val onCreatePlaylistAndAddDiscoverItem: (DiscoverItem, String) -> Unit,
+    val onResolveDiscoverSelection: (String) -> Unit,
+    val onToggleFavSelectionMode: (Boolean) -> Unit,
+    val onToggleFavItemSelected: (DiscoverItem) -> Unit,
+    val onSelectAllFavItemsOnPage: () -> Unit,
+    val onClearFavSelection: () -> Unit = {},
+    val onImportSelectedFavItems: (Boolean) -> Unit,
+    val onFavBatchBarVisibleChanged: (Boolean) -> Unit = {},
+    val onOpenDirectLogin: (() -> Unit)? = null,
+    val onOpenImportLink: (() -> Unit)? = null,
+    val onPlayLibraryTrack: ((TrackItem) -> Unit)? = null,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DiscoverScreen(
+    state: BiliWaveUiState,
+    actions: DiscoverScreenActions,
+    recommendListState: LazyListState = rememberLazyListState(),
+    favoritesListState: LazyListState = rememberLazyListState(),
+    searchListState: LazyListState = rememberLazyListState(),
+    currentPlayingTrack: TrackItem? = null,
+    isAudioPlaying: Boolean = true,
+) {
+    DiscoverScreenContent(
+        state = state,
+        actions = actions,
+        recommendListState = recommendListState,
+        favoritesListState = favoritesListState,
+        searchListState = searchListState,
+        currentPlayingTrack = currentPlayingTrack,
+        isAudioPlaying = isAudioPlaying,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DiscoverScreen(
@@ -449,6 +550,75 @@ fun DiscoverScreen(
     onOpenBatchSubscribed: (() -> Unit)? = null,
     onImportCurrentFavFolderAll: () -> Unit = {},
 ) {
+    val actions = DiscoverScreenActions(
+        onSwipeActive = onSwipeActive,
+        onSelectSubTab = onSelectSubTab,
+        onUpdateSearchQuery = onUpdateSearchQuery,
+        onClearSearchQuery = onClearSearchQuery,
+        onRunSearch = onRunSearch,
+        onRefreshSearch = onRefreshSearch,
+        onLoadMoreSearch = onLoadMoreSearch,
+        onSelectSearchSortOrder = onSelectSearchSortOrder,
+        onSearchHistoryClick = onSearchHistoryClick,
+        onRemoveSearchHistory = onRemoveSearchHistory,
+        onClearSearchHistory = onClearSearchHistory,
+        onSelectDiscoverMode = onSelectDiscoverMode,
+        onSelectUpFilter = onSelectUpFilter,
+        onSelectUpSortOrder = onSelectUpSortOrder,
+        onAddPriorityUp = onAddPriorityUp,
+        onDeletePriorityUp = onDeletePriorityUp,
+        onRefreshDiscover = onRefreshDiscover,
+        onNextDiscoverBatch = onNextDiscoverBatch,
+        onLoadMoreDiscover = onLoadMoreDiscover,
+        onSelectFavFolder = onSelectFavFolder,
+        onSelectFavFolderItem = onSelectFavFolderItem,
+        onSelectFavCategory = onSelectFavCategory,
+        onOpenBatchSubscribed = onOpenBatchSubscribed,
+        onImportCurrentFavFolderAll = onImportCurrentFavFolderAll,
+        onRefreshFavorites = onRefreshFavorites,
+        onLoadMoreFavItems = onLoadMoreFavItems,
+        onGoToSettingsLogin = onGoToSettingsLogin,
+        onPlayDiscoverItem = onPlayDiscoverItem,
+        onPlayDiscoverAll = onPlayDiscoverAll,
+        onAddDiscoverItem = onAddDiscoverItem,
+        onToggleDiscoverFavorite = onToggleDiscoverFavorite,
+        onPlayNextDiscoverItem = onPlayNextDiscoverItem,
+        onAppendDiscoverItemToQueue = onAppendDiscoverItemToQueue,
+        onAddDiscoverItemToPlaylist = onAddDiscoverItemToPlaylist,
+        onCreatePlaylistAndAddDiscoverItem = onCreatePlaylistAndAddDiscoverItem,
+        onResolveDiscoverSelection = onResolveDiscoverSelection,
+        onToggleFavSelectionMode = onToggleFavSelectionMode,
+        onToggleFavItemSelected = onToggleFavItemSelected,
+        onSelectAllFavItemsOnPage = onSelectAllFavItemsOnPage,
+        onClearFavSelection = onClearFavSelection,
+        onImportSelectedFavItems = onImportSelectedFavItems,
+        onFavBatchBarVisibleChanged = onFavBatchBarVisibleChanged,
+        onOpenDirectLogin = onOpenDirectLogin,
+        onOpenImportLink = onOpenImportLink,
+        onPlayLibraryTrack = onPlayLibraryTrack,
+    )
+    DiscoverScreenContent(
+        state = state,
+        actions = actions,
+        recommendListState = recommendListState,
+        favoritesListState = favoritesListState,
+        searchListState = searchListState,
+        currentPlayingTrack = currentPlayingTrack,
+        isAudioPlaying = isAudioPlaying,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DiscoverScreenContent(
+    state: BiliWaveUiState,
+    actions: DiscoverScreenActions,
+    recommendListState: LazyListState,
+    favoritesListState: LazyListState,
+    searchListState: LazyListState,
+    currentPlayingTrack: TrackItem?,
+    isAudioPlaying: Boolean,
+) {
     val palette = BiliWaveTheme.colors
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -493,14 +663,14 @@ fun DiscoverScreen(
     )
     BackHandler(backAction != DiscoverBackAction.NONE) {
         when (backAction) {
-            DiscoverBackAction.EXIT_FAV_SELECTION -> onToggleFavSelectionMode(false)
-            DiscoverBackAction.CLEAR_SEARCH_QUERY -> onClearSearchQuery()
+            DiscoverBackAction.EXIT_FAV_SELECTION -> actions.onToggleFavSelectionMode(false)
+            DiscoverBackAction.CLEAR_SEARCH_QUERY -> actions.onClearSearchQuery()
             DiscoverBackAction.EXIT_SEARCH_TO_BROWSE -> {
                 keyboard?.hide()
                 focus.clearFocus()
-                onSelectSubTab(lastBrowseSubTab)
+                actions.onSelectSubTab(lastBrowseSubTab)
             }
-            DiscoverBackAction.RETURN_TO_RECOMMEND -> onSelectSubTab(DiscoverSubTab.RECOMMEND)
+            DiscoverBackAction.RETURN_TO_RECOMMEND -> actions.onSelectSubTab(DiscoverSubTab.RECOMMEND)
             DiscoverBackAction.NONE -> Unit
         }
     }
@@ -551,14 +721,14 @@ fun DiscoverScreen(
         DiscoverSubTab.SEARCH -> state.hasMoreSearch
     }
     val onLoadMore: () -> Unit = when (state.discoverSubTab) {
-        DiscoverSubTab.RECOMMEND -> onLoadMoreDiscover
-        DiscoverSubTab.FAVORITES -> onLoadMoreFavItems
-        DiscoverSubTab.SEARCH -> onLoadMoreSearch
+        DiscoverSubTab.RECOMMEND -> actions.onLoadMoreDiscover
+        DiscoverSubTab.FAVORITES -> actions.onLoadMoreFavItems
+        DiscoverSubTab.SEARCH -> actions.onLoadMoreSearch
     }
     val onReloadFirstPage: () -> Unit = when (state.discoverSubTab) {
-        DiscoverSubTab.RECOMMEND -> onRefreshDiscover
-        DiscoverSubTab.FAVORITES -> onRefreshFavorites
-        DiscoverSubTab.SEARCH -> onRefreshSearch
+        DiscoverSubTab.RECOMMEND -> actions.onRefreshDiscover
+        DiscoverSubTab.FAVORITES -> actions.onRefreshFavorites
+        DiscoverSubTab.SEARCH -> actions.onRefreshSearch
     }
     val sourceLabel = BiliWaveViewModel.resolveDiscoverSourceLabel(state)
 
@@ -570,16 +740,21 @@ fun DiscoverScreen(
     val favBatchBarVisible = state.discoverSubTab == DiscoverSubTab.FAVORITES && state.favSelectionMode
 
     LaunchedEffect(favBatchBarVisible) {
-        onFavBatchBarVisibleChanged(favBatchBarVisible)
+        actions.onFavBatchBarVisibleChanged(favBatchBarVisible)
     }
     DisposableEffect(Unit) {
-        onDispose { onFavBatchBarVisibleChanged(false) }
+        onDispose { actions.onFavBatchBarVisibleChanged(false) }
     }
 
     LaunchedEffect(state.discoverMode, state.selectedUpMid, state.upSortOrder) {
         if (recommendListState.layoutInfo.totalItemsCount > 0) recommendListState.scrollToItem(0)
     }
     LaunchedEffect(state.selectedFavFolderKey, state.selectedFavFolderId) {
+        if (favoritesListState.layoutInfo.totalItemsCount > 0) favoritesListState.scrollToItem(0)
+    }
+    // P3: switching Favorites category tabs (全部 / 我追的 / 自建) reuses the same list state;
+    // always restart the category's list from item 0 instead of an inherited scroll offset.
+    LaunchedEffect(state.favCategoryFilter) {
         if (favoritesListState.layoutInfo.totalItemsCount > 0) favoritesListState.scrollToItem(0)
     }
     LaunchedEffect(state.committedSearchQuery, state.searchSortOrder) {
@@ -619,8 +794,8 @@ fun DiscoverScreen(
     }
 
     val handlePlayMatchedLibraryTrack: (TrackItem) -> Unit = { track ->
-        if (onPlayLibraryTrack != null) {
-            onPlayLibraryTrack(track)
+        if (actions.onPlayLibraryTrack != null) {
+            actions.onPlayLibraryTrack.invoke(track)
         } else if (track.bvid.isNotBlank()) {
             val asDiscover = DiscoverItem(
                 bvid = track.bvid,
@@ -631,7 +806,7 @@ fun DiscoverScreen(
                 duration = track.duration,
                 sourceUrl = track.sourceUrl,
             )
-            onPlayDiscoverItem(asDiscover, listOf(asDiscover), "曲库搜索")
+            actions.onPlayDiscoverItem(asDiscover, listOf(asDiscover), "曲库搜索")
         }
     }
 
@@ -640,9 +815,9 @@ fun DiscoverScreen(
         val clipText = readClipboardText(context)
         val detected = clipText?.let { ShareUrlExtractor.extractInputForResolve(it) }
         if (detected != null) {
-            onResolveDiscoverSelection(detected)
+            actions.onResolveDiscoverSelection(detected)
         } else {
-            onOpenImportLink?.invoke()
+            actions.onOpenImportLink?.invoke()
         }
     }
 
@@ -666,12 +841,12 @@ fun DiscoverScreen(
                     onToggleSelectAll = {
                         if (selectableFavItems.isEmpty()) return@BiliWaveMultiSelectTopBar
                         if (allPageSelected) {
-                            onClearFavSelection()
+                            actions.onClearFavSelection()
                         } else {
-                            onSelectAllFavItemsOnPage()
+                            actions.onSelectAllFavItemsOnPage()
                         }
                     },
-                    onDone = { onToggleFavSelectionMode(false) },
+                    onDone = { actions.onToggleFavSelectionMode(false) },
                     selectAllLabel = if (selectableFavItems.isEmpty()) {
                         "本页已全在曲库"
                     } else {
@@ -688,17 +863,17 @@ fun DiscoverScreen(
                     onBack = {
                         keyboard?.hide()
                         focus.clearFocus()
-                        onSelectSubTab(lastBrowseSubTab)
+                        actions.onSelectSubTab(lastBrowseSubTab)
                     },
-                    onUpdateSearchQuery = onUpdateSearchQuery,
-                    onClearSearchQuery = onClearSearchQuery,
-                    onRunSearch = onRunSearch,
+                    onUpdateSearchQuery = actions.onUpdateSearchQuery,
+                    onClearSearchQuery = actions.onClearSearchQuery,
+                    onRunSearch = actions.onRunSearch,
                 )
                 if (detectedSearchUrl != null) {
                     Spacer(modifier = Modifier.height(8.dp))
                     DetectedBiliUrlBanner(
                         detectedUrl = detectedSearchUrl,
-                        onResolve = { onResolveDiscoverSelection(detectedSearchUrl) },
+                        onResolve = { actions.onResolveDiscoverSelection(detectedSearchUrl) },
                     )
                 }
             }
@@ -709,13 +884,13 @@ fun DiscoverScreen(
                     onSelectSubTab = { tab ->
                         if (tab != state.discoverSubTab) {
                             haptics.microTick()
-                            onSelectSubTab(tab)
+                            actions.onSelectSubTab(tab)
                         }
                     },
                     onOpenSearch = {
                         haptics.microTick()
                         lastBrowseSubTab = state.discoverSubTab
-                        onSelectSubTab(DiscoverSubTab.SEARCH)
+                        actions.onSelectSubTab(DiscoverSubTab.SEARCH)
                     },
                     onPasteImport = handleQuickPasteImport,
                 )
@@ -740,15 +915,15 @@ fun DiscoverScreen(
                 onRunOnlineSearch = {
                     keyboard?.hide()
                     focus.clearFocus()
-                    onRunSearch()
+                    actions.onRunSearch()
                 },
                 onSelectTerm = { term ->
                     keyboard?.hide()
                     focus.clearFocus()
-                    onSearchHistoryClick(term)
+                    actions.onSearchHistoryClick(term)
                 },
-                onRemoveHistory = onRemoveSearchHistory,
-                onClearHistory = onClearSearchHistory,
+                onRemoveHistory = actions.onRemoveSearchHistory,
+                onClearHistory = actions.onClearSearchHistory,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
@@ -757,6 +932,7 @@ fun DiscoverScreen(
             val isSearchTab = state.discoverSubTab == DiscoverSubTab.SEARCH
             DiscoverFeedList(
                 state = state,
+                actions = actions,
                 items = items,
                 librarySearchMatches = if (isSearchTab) librarySearchMatches else emptyList(),
                 expandLibrarySearchMatches = if (isSearchTab) expandLibrarySearchMatches else false,
@@ -776,37 +952,16 @@ fun DiscoverScreen(
                 listState = activeListState,
                 currentPlayingTrack = currentPlayingTrack,
                 isAudioPlaying = isAudioPlaying,
-                onSwipeActive = onSwipeActive,
-                onPlayItem = onPlayDiscoverItem,
-                onPlayAll = onPlayDiscoverAll,
-                onAddItem = onAddDiscoverItem,
                 onOpenDrawer = { drawerKey = it.identityKey() },
-                onSelectRecommendMode = onSelectDiscoverMode,
-                onSelectUpFilter = onSelectUpFilter,
-                onSelectUpSortOrder = onSelectUpSortOrder,
-                onOpenUpManager = { showUpManager = true },
-                onSelectFavFolderItem = { folder ->
-                    if (onSelectFavFolderItem != null) {
-                        onSelectFavFolderItem(folder)
-                    } else {
-                        onSelectFavFolder(folder.id)
-                    }
+                onOpenUpManager = {
+                    actions.onClearPriorityUpError()
+                    showUpManager = true
                 },
-                onSelectFavCategory = onSelectFavCategory,
-                onOpenBatchSubscribed = onOpenBatchSubscribed,
-                onImportCurrentFavFolderAll = onImportCurrentFavFolderAll,
-                onToggleFavSelectionMode = onToggleFavSelectionMode,
-                onSelectSearchSortOrder = onSelectSearchSortOrder,
-                onToggleFavItemSelected = onToggleFavItemSelected,
                 onRefresh = onReloadFirstPage,
-                onNextBatch = onNextDiscoverBatch,
                 onLoadMore = onLoadMore,
-                onPlayNext = onPlayNextDiscoverItem,
                 onSwipeEndToStart = { item, inLibrary ->
-                    if (inLibrary) pickerKey = item.identityKey() else onAddDiscoverItem(item)
+                    if (inLibrary) pickerKey = item.identityKey() else actions.onAddDiscoverItem(item)
                 },
-                onOpenDirectLogin = onOpenDirectLogin,
-                onGoToSettingsLogin = onGoToSettingsLogin,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -841,7 +996,7 @@ fun DiscoverScreen(
                         enabled = state.favSelectedKeys.isNotEmpty() &&
                             !state.isLoadingFav &&
                             !state.isImportingFavBatch,
-                        onClick = { onImportSelectedFavItems(autoCreateFavPlaylist) },
+                        onClick = { actions.onImportSelectedFavItems(autoCreateFavPlaylist) },
                     )
                 }
             }
@@ -924,7 +1079,7 @@ fun DiscoverScreen(
                         tint = palette.brandPrimary,
                         modifier = Modifier.weight(1f),
                     ) {
-                        onPlayDiscoverItem(drawer, items, sourceLabel)
+                        actions.onPlayDiscoverItem(drawer, items, sourceLabel)
                         drawerKey = null
                     }
                     DrawerQuickActionTile(
@@ -933,7 +1088,7 @@ fun DiscoverScreen(
                         tint = palette.accentInfo,
                         modifier = Modifier.weight(1f),
                     ) {
-                        onPlayNextDiscoverItem(drawer)
+                        actions.onPlayNextDiscoverItem(drawer)
                         drawerKey = null
                     }
                     DrawerQuickActionTile(
@@ -942,7 +1097,7 @@ fun DiscoverScreen(
                         tint = if (inLibrary) palette.accentSuccess else palette.accentInfo,
                         modifier = Modifier.weight(1f),
                     ) {
-                        onAddDiscoverItem(drawer)
+                        actions.onAddDiscoverItem(drawer)
                         drawerKey = null
                     }
                     DrawerQuickActionTile(
@@ -955,7 +1110,7 @@ fun DiscoverScreen(
                         tint = palette.brandPrimary,
                         modifier = Modifier.weight(1f),
                     ) {
-                        onToggleDiscoverFavorite(drawer)
+                        actions.onToggleDiscoverFavorite(drawer)
                         drawerKey = null
                     }
                 }
@@ -970,7 +1125,7 @@ fun DiscoverScreen(
                     icon = Icons.AutoMirrored.Rounded.QueueMusic,
                     tint = palette.accentInfo,
                 ) {
-                    onAppendDiscoverItemToQueue(drawer)
+                    actions.onAppendDiscoverItemToQueue(drawer)
                     drawerKey = null
                 }
                 DrawerSheetActionRow(
@@ -986,7 +1141,7 @@ fun DiscoverScreen(
                     icon = Icons.Rounded.Search,
                     tint = palette.accentInfo,
                 ) {
-                    onResolveDiscoverSelection(
+                    actions.onResolveDiscoverSelection(
                         drawer.sourceUrl.ifBlank { "https://www.bilibili.com/video/${drawer.bvid}" },
                     )
                     drawerKey = null
@@ -1013,11 +1168,11 @@ fun DiscoverScreen(
             existingTrackId = libraryLookup[item]?.id,
             onDismiss = { pickerKey = null },
             onSelectPlaylist = { playlist ->
-                onAddDiscoverItemToPlaylist(item, playlist)
+                actions.onAddDiscoverItemToPlaylist(item, playlist)
                 pickerKey = null
             },
             onCreateAndAdd = { name ->
-                onCreatePlaylistAndAddDiscoverItem(item, name)
+                actions.onCreatePlaylistAndAddDiscoverItem(item, name)
                 pickerKey = null
             },
         )
@@ -1026,7 +1181,10 @@ fun DiscoverScreen(
     if (showUpManager) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         BiliWaveModalSheet(
-            onDismissRequest = { showUpManager = false },
+            onDismissRequest = {
+                actions.onClearPriorityUpError()
+                showUpManager = false
+            },
             sheetState = sheetState,
         ) {
             Column(
@@ -1051,7 +1209,10 @@ fun DiscoverScreen(
                     OutlinedTextField(
                         enabled = !state.isAddingPriorityUp,
                         value = upInput,
-                        onValueChange = { upInput = it },
+                        onValueChange = {
+                            upInput = it
+                            actions.onClearPriorityUpError()
+                        },
                         label = { Text("粘贴空间链接或数字 UID") },
                         singleLine = true,
                         shape = RoundedCornerShape(BiliWaveRadius.Sm),
@@ -1063,11 +1224,12 @@ fun DiscoverScreen(
                         onClick = {
                             val clean = upInput.trim()
                             if (clean.isNotEmpty()) {
-                                onAddPriorityUp(clean)
+                                actions.onAddPriorityUp(clean)
                             }
                         },
                     )
                 }
+                BiliWaveInlineErrorBanner(message = state.priorityUpError)
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1108,7 +1270,7 @@ fun DiscoverScreen(
                                 icon = Icons.Rounded.Delete,
                                 contentDescription = "移除 UP ${up.name}",
                                 tint = palette.accentError,
-                                onClick = { onDeletePriorityUp(up.mid) },
+                                onClick = { actions.onDeletePriorityUp(up.mid) },
                             )
                         }
                     }
@@ -1250,9 +1412,8 @@ private fun DiscoverSearchTopBar(
             onClear = onClearSearchQuery,
             showSearchActionButton = false,
             searchEnabled = !isSearching,
-            modifier = Modifier
-                .weight(1f)
-                .focusRequester(focusRequester),
+            focusRequester = focusRequester,
+            modifier = Modifier.weight(1f),
         )
     }
 }
@@ -1561,93 +1722,20 @@ private fun RecommendActions(
 }
 
 /**
- * Axis-locked horizontal rail gesture modifier (BiliWave 3.0 §4.3):
- * - Native 1.0x touchSlop horizontal responsiveness (no 1.8x sluggishness).
- * - Predominantly vertical pulls (`|dy| > |dx| * 1.15`) yield immediately to the outer LazyColumn / PullToRefreshBox.
- * - Single coroutine per drag + fling via [MutatePriority.UserInput] and [Channel] (zero per-frame coroutine launches).
- * - Resets any active [BiliWaveSwipeActionRow] on horizontal lock.
+ * Accessible horizontal-rail [NestedScrollConnection] (`BW-051`):
+ * preserves native `userScrollEnabled = true` on [LazyRow] (full TalkBack `horizontalScrollAxisRange`
+ * & `scrollBy` support) while resetting any open [BiliWaveSwipeActionRow] when horizontally scrolled.
  */
 @Composable
-private fun rememberFeaturedRailAxisLockModifier(
-    railState: LazyListState,
-): Modifier {
-    val scope = rememberCoroutineScope()
-    val flingBehavior = ScrollableDefaults.flingBehavior()
+private fun rememberFeaturedRailNestedScrollConnection(): NestedScrollConnection {
     val swipeCoordinator = LocalSwipeRowCoordinator.current
-    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val dragJobHolder = remember(railState) { arrayOfNulls<Job>(1) }
-
-    return Modifier.pointerInput(railState, flingBehavior, isRtl) {
-        awaitEachGesture {
-            val down = awaitFirstDown(requireUnconsumed = false)
-            dragJobHolder[0]?.cancel()
-            val slop = viewConfiguration.touchSlop
-            val velocityTracker = VelocityTracker()
-            velocityTracker.addPosition(down.uptimeMillis, down.position)
-
-            var lockedHorizontal = false
-            var deltaChannel: Channel<Float>? = null
-            var lastX = down.position.x
-
-            try {
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                    if (change.isConsumed) break
-                    velocityTracker.addPosition(change.uptimeMillis, change.position)
-
-                    if (!lockedHorizontal) {
-                        if (!change.pressed) break
-                        val totalDx = change.position.x - down.position.x
-                        val totalDy = change.position.y - down.position.y
-                        when (FeaturedRailAxisLock.decide(totalDx, totalDy, slop)) {
-                            FeaturedRailAxisDecision.YIELD_VERTICAL -> break
-                            FeaturedRailAxisDecision.UNDECIDED -> continue
-                            FeaturedRailAxisDecision.LOCK_HORIZONTAL -> {
-                                lockedHorizontal = true
-                                swipeCoordinator.resetAll()
-                                val channel = Channel<Float>(Channel.UNLIMITED)
-                                deltaChannel = channel
-                                val initialStep = change.position.x - lastX
-                                lastX = change.position.x
-                                change.consume()
-                                val initialScrollDelta = if (isRtl) initialStep else -initialStep
-                                if (initialScrollDelta != 0f) {
-                                    channel.trySend(initialScrollDelta)
-                                }
-                                dragJobHolder[0] = scope.launch {
-                                    try {
-                                        railState.scroll(MutatePriority.UserInput) {
-                                            for (delta in channel) {
-                                                scrollBy(delta)
-                                            }
-                                            val finalFlingVelocity = velocityTracker.calculateVelocity().x
-                                            val scrollVelocity = if (isRtl) finalFlingVelocity else -finalFlingVelocity
-                                            if (abs(scrollVelocity) > 1f) {
-                                                with(flingBehavior) {
-                                                    performFling(scrollVelocity)
-                                                }
-                                            }
-                                        }
-                                    } finally {
-                                        channel.close()
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        val stepX = change.position.x - lastX
-                        lastX = change.position.x
-                        change.consume()
-                        if (stepX != 0f) {
-                            val scrollDelta = if (isRtl) stepX else -stepX
-                            deltaChannel?.trySend(scrollDelta)
-                        }
-                        if (!change.pressed) break
-                    }
+    return remember(swipeCoordinator) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && abs(available.x) > 0.5f) {
+                    swipeCoordinator.resetAll()
                 }
-            } finally {
-                deltaChannel?.close()
+                return Offset.Zero
             }
         }
     }
@@ -1661,6 +1749,7 @@ private fun rememberFeaturedRailAxisLockModifier(
 @Composable
 private fun DiscoverFeedList(
     state: BiliWaveUiState,
+    actions: DiscoverScreenActions,
     items: List<DiscoverItem>,
     librarySearchMatches: List<TrackItem>,
     expandLibrarySearchMatches: Boolean,
@@ -1676,29 +1765,11 @@ private fun DiscoverFeedList(
     listState: LazyListState,
     currentPlayingTrack: TrackItem?,
     isAudioPlaying: Boolean,
-    onSwipeActive: (String, Boolean) -> Unit,
-    onPlayItem: (DiscoverItem, List<DiscoverItem>, String) -> Unit,
-    onPlayAll: (List<DiscoverItem>, String) -> Unit,
-    onAddItem: (DiscoverItem) -> Unit,
     onOpenDrawer: (DiscoverItem) -> Unit,
-    onSelectRecommendMode: (DiscoverRecommendMode) -> Unit,
-    onSelectUpFilter: (String) -> Unit,
-    onSelectUpSortOrder: (UpSortOrder) -> Unit,
     onOpenUpManager: () -> Unit,
-    onSelectFavFolderItem: (FavFolderItem) -> Unit,
-    onSelectFavCategory: (FavCategoryFilter) -> Unit,
-    onOpenBatchSubscribed: (() -> Unit)?,
-    onImportCurrentFavFolderAll: () -> Unit,
-    onToggleFavSelectionMode: (Boolean) -> Unit,
-    onSelectSearchSortOrder: (SearchSortOrder) -> Unit,
-    onToggleFavItemSelected: (DiscoverItem) -> Unit,
     onRefresh: () -> Unit,
-    onNextBatch: () -> Unit,
     onLoadMore: () -> Unit,
-    onPlayNext: (DiscoverItem) -> Unit,
     onSwipeEndToStart: (DiscoverItem, Boolean) -> Unit,
-    onOpenDirectLogin: (() -> Unit)?,
-    onGoToSettingsLogin: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = BiliWaveTheme.colors
@@ -1751,7 +1822,7 @@ private fun DiscoverFeedList(
     PullToRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = if (subTab == DiscoverSubTab.RECOMMEND && items.isNotEmpty() && pageError == null) {
-            onNextBatch
+            actions.onNextDiscoverBatch
         } else {
             onRefresh
         },
@@ -1778,7 +1849,7 @@ private fun DiscoverFeedList(
                             BiliWaveFilterChip(
                                 text = mode.labelZh,
                                 selected = state.discoverMode == mode,
-                                onClick = { onSelectRecommendMode(mode) },
+                                onClick = { actions.onSelectDiscoverMode(mode) },
                             )
                         }
                     }
@@ -1800,7 +1871,7 @@ private fun DiscoverFeedList(
                                         text = "全部(${state.settings.priorityUps.size})",
                                         selected = state.selectedUpMid == "all",
                                         horizontalPadding = 10.dp,
-                                        onClick = { onSelectUpFilter("all") },
+                                        onClick = { actions.onSelectUpFilter("all") },
                                     )
                                 }
                                 items(
@@ -1812,7 +1883,7 @@ private fun DiscoverFeedList(
                                         text = up.name.ifBlank { "UP ${up.mid}" },
                                         selected = state.selectedUpMid == up.mid.toString(),
                                         horizontalPadding = 10.dp,
-                                        onClick = { onSelectUpFilter(up.mid.toString()) },
+                                        onClick = { actions.onSelectUpFilter(up.mid.toString()) },
                                     )
                                 }
                                 item(key = "up_manage", contentType = "up_action_chip") {
@@ -1832,7 +1903,7 @@ private fun DiscoverFeedList(
                                 leadingIcon = Icons.Rounded.SwapVert,
                                 horizontalPadding = 10.dp,
                                 onClick = {
-                                    onSelectUpSortOrder(
+                                    actions.onSelectUpSortOrder(
                                         if (state.upSortOrder == UpSortOrder.CLICK) {
                                             UpSortOrder.PUBDATE
                                         } else {
@@ -1844,10 +1915,17 @@ private fun DiscoverFeedList(
                         }
                     }
                 }
-                if (!showFeaturedRail) {
+                // BW-091: hide the floating 「试听/换一批」 bar when items are empty or in error state.
+                if (!showFeaturedRail && items.isNotEmpty()) {
                     item(key = "recommend_actions", contentType = "recommend_actions") {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            RecommendActions(items, sourceLabel, isRefreshing, onPlayAll, onNextBatch)
+                            RecommendActions(
+                                items = items,
+                                sourceLabel = sourceLabel,
+                                loading = isRefreshing,
+                                onPlayAll = actions.onPlayDiscoverAll,
+                                onNextBatch = actions.onNextDiscoverBatch,
+                            )
                         }
                     }
                 }
@@ -1860,15 +1938,15 @@ private fun DiscoverFeedList(
                     hasSubscribedFolders = showCategoryControl,
                     hasItems = items.isNotEmpty(),
                     selectionMode = state.favSelectionMode,
-                    hasBatchAction = onOpenBatchSubscribed != null,
+                    hasBatchAction = actions.onOpenBatchSubscribed != null,
                 )
                 if (state.favFolders.isNotEmpty()) {
                     item(key = "fav_category_bar", contentType = "fav_category_bar") {
                         FavFolderCategoryBar(
                             state = state,
-                            onSelectCategory = onSelectFavCategory,
+                            onSelectCategory = actions.onSelectFavCategory,
                             onOpenBatchSubscribed = if (batchEntryPlacement == FavBatchEntryPlacement.CATEGORY_HEADER_TRAILING) {
-                                onOpenBatchSubscribed
+                                actions.onOpenBatchSubscribed
                             } else {
                                 null
                             },
@@ -1876,7 +1954,7 @@ private fun DiscoverFeedList(
                     }
                     if (visibleFavFolders.isEmpty()) {
                         item(key = "fav_category_empty", contentType = "fav_category_empty") {
-                            FavCategoryEmptyRow(onShowAll = { onSelectFavCategory(FavCategoryFilter.ALL) })
+                            FavCategoryEmptyRow(onShowAll = { actions.onSelectFavCategory(FavCategoryFilter.ALL) })
                         }
                     } else {
                         item(key = "fav_folder_bar", contentType = "fav_folder_bar") {
@@ -1894,7 +1972,13 @@ private fun DiscoverFeedList(
                                         folder = folder,
                                         selected = isFavFolderSelected(folder, state),
                                         enabled = !state.importingFavCollection,
-                                        onClick = { onSelectFavFolderItem(folder) },
+                                        onClick = {
+                                            if (actions.onSelectFavFolderItem != null) {
+                                                actions.onSelectFavFolderItem.invoke(folder)
+                                            } else {
+                                                actions.onSelectFavFolder(folder.id)
+                                            }
+                                        },
                                     )
                                 }
                             }
@@ -1905,11 +1989,11 @@ private fun DiscoverFeedList(
                     item(key = "fav_action_bar", contentType = "fav_action_bar") {
                         FavContentActionBar(
                             state = state,
-                            onPlayAll = { onPlayAll(items, sourceLabel) },
-                            onImportAll = onImportCurrentFavFolderAll,
-                            onPickSome = { onToggleFavSelectionMode(true) },
+                            onPlayAll = { actions.onPlayDiscoverAll(items, sourceLabel) },
+                            onImportAll = actions.onImportCurrentFavFolderAll,
+                            onPickSome = { actions.onToggleFavSelectionMode(true) },
                             onOpenBatchSubscribed = if (batchEntryPlacement == FavBatchEntryPlacement.CONTENT_ACTION_BAR) {
-                                onOpenBatchSubscribed
+                                actions.onOpenBatchSubscribed
                             } else {
                                 null
                             },
@@ -1917,7 +2001,7 @@ private fun DiscoverFeedList(
                     }
                 } else if (
                     batchEntryPlacement == FavBatchEntryPlacement.EMPTY_FALLBACK_ROW &&
-                    onOpenBatchSubscribed != null
+                    actions.onOpenBatchSubscribed != null
                 ) {
                     item(key = "fav_batch_fallback_bar", contentType = "fav_batch_fallback_bar") {
                         Row(
@@ -1927,7 +2011,7 @@ private fun DiscoverFeedList(
                         ) {
                             FavBatchImportTextButton(
                                 enabled = !state.importingFavCollection,
-                                onClick = onOpenBatchSubscribed,
+                                onClick = actions.onOpenBatchSubscribed,
                             )
                         }
                     }
@@ -1985,7 +2069,7 @@ private fun DiscoverFeedList(
                             BiliWaveFilterChip(
                                 text = order.labelZh,
                                 selected = state.searchSortOrder == order,
-                                onClick = { onSelectSearchSortOrder(order) },
+                                onClick = { actions.onSelectSearchSortOrder(order) },
                             )
                         }
                     }
@@ -1996,7 +2080,7 @@ private fun DiscoverFeedList(
             if (pageError != null && items.isNotEmpty()) {
                 item(key = "inline_page_error_${subTab.name}", contentType = "inline_error") {
                     InlineDiscoverErrorRow(
-                        message = "刷新失败：$pageError",
+                        message = BiliWaveViewModel.formatUserError("刷新失败", pageError),
                         onRetry = onRefresh,
                     )
                 }
@@ -2012,10 +2096,10 @@ private fun DiscoverFeedList(
                             iconTint = palette.accentInfo,
                             title = "登录查看个人收藏夹",
                             subtitle = "登录 B 站账号，试听或整套导入个人收藏夹与我追的合集",
-                            primaryActionLabel = if (onOpenDirectLogin != null) "扫码登录 B 站" else "前往设置登录",
-                            onPrimaryAction = onOpenDirectLogin ?: onGoToSettingsLogin,
-                            secondaryActionLabel = if (onOpenDirectLogin != null) "前往设置" else null,
-                            onSecondaryAction = if (onOpenDirectLogin != null) onGoToSettingsLogin else null,
+                            primaryActionLabel = if (actions.onOpenDirectLogin != null) "扫码登录 B 站" else "前往设置登录",
+                            onPrimaryAction = actions.onOpenDirectLogin ?: actions.onGoToSettingsLogin,
+                            secondaryActionLabel = if (actions.onOpenDirectLogin != null) "前往设置" else null,
+                            onSecondaryAction = if (actions.onOpenDirectLogin != null) actions.onGoToSettingsLogin else null,
                         )
                     }
                 }
@@ -2073,14 +2157,17 @@ private fun DiscoverFeedList(
                                     onPrimaryAction = onRefresh,
                                 )
                             }
-                            DiscoverSubTab.RECOMMEND -> DiscoverEmptyStateItem(
-                                icon = Icons.Rounded.Explore,
-                                iconTint = palette.brandPrimary,
-                                title = "暂无推荐音乐",
-                                subtitle = "下拉页面或点击「换一批」重新拉取精选音乐 UP 推荐流。",
-                                primaryActionLabel = "刷新推荐",
-                                onPrimaryAction = onRefresh,
-                            )
+                            DiscoverSubTab.RECOMMEND -> {
+                                val recEmpty = recommendEmptyStateCopy(state.discoverMode)
+                                DiscoverEmptyStateItem(
+                                    icon = Icons.Rounded.Explore,
+                                    iconTint = palette.brandPrimary,
+                                    title = recEmpty.title,
+                                    subtitle = recEmpty.subtitle,
+                                    primaryActionLabel = "刷新推荐",
+                                    onPrimaryAction = onRefresh,
+                                )
+                            }
                         }
                     }
                 }
@@ -2099,16 +2186,21 @@ private fun DiscoverFeedList(
                                         style = MaterialTheme.typography.titleMedium,
                                         color = palette.textPrimary,
                                     )
-                                    RecommendActions(items, sourceLabel, isRefreshing, onPlayAll, onNextBatch)
+                                    RecommendActions(
+                                        items = items,
+                                        sourceLabel = sourceLabel,
+                                        loading = isRefreshing,
+                                        onPlayAll = actions.onPlayDiscoverAll,
+                                        onNextBatch = actions.onNextDiscoverBatch,
+                                    )
                                 }
-                                val featuredRailAxisLockModifier = rememberFeaturedRailAxisLockModifier(featuredRailState)
+                                val featuredRailConnection = rememberFeaturedRailNestedScrollConnection()
                                 LazyRow(
                                     state = featuredRailState,
-                                    userScrollEnabled = false,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .then(featuredRailAxisLockModifier),
+                                        .nestedScroll(featuredRailConnection),
                                 ) {
                                     items(
                                         items = featuredItems,
@@ -2133,7 +2225,7 @@ private fun DiscoverFeedList(
                                             inLibrary = inLibrary,
                                             isImporting = item.identityKey() in state.importingDiscoverKeys,
                                             onMore = null,
-                                            onAdd = { onAddItem(item) },
+                                            onAdd = { actions.onAddDiscoverItem(item) },
                                             title = item.title,
                                             subtitle = formatDiscoverRowMeta(item).ifBlank { item.artist },
                                             coverUrl = featuredCoverUrl,
@@ -2141,7 +2233,8 @@ private fun DiscoverFeedList(
                                                 ?.let { formatMs(it * 1000L) },
                                             multiPartLabel = extractMultiPartBadge(item),
                                             isPlaying = isDiscoverItemPlaying(item, currentPlayingTrack),
-                                            onClick = { onPlayItem(item, items, sourceLabel) },
+                                            isAudioPlaying = isAudioPlaying,
+                                            onClick = { actions.onPlayDiscoverItem(item, items, sourceLabel) },
                                             onLongClick = { onOpenDrawer(item) },
                                         )
                                     }
@@ -2185,6 +2278,7 @@ private fun DiscoverFeedList(
                                 durationLabel = durationLabel,
                                 inLibrary = inLibrary,
                                 isPlaying = isPlaying,
+                                isAudioPlaying = isAudioPlaying,
                                 isImporting = isImporting,
                                 showSelectedUpBadge = showUpBadge,
                                 selectionMode = true,
@@ -2192,17 +2286,17 @@ private fun DiscoverFeedList(
                                 onPlay = {},
                                 onAdd = {},
                                 onMore = {},
-                                onToggleSelect = { onToggleFavItemSelected(item) },
+                                onToggleSelect = { actions.onToggleFavItemSelected(item) },
                                 onLongClick = null,
                             )
                         } else {
                             val rowKey = "discover_${subTab.name}_${item.bvid}_${item.cid}"
                             BiliWaveSwipeActionRow(
                                 rowKey = rowKey,
-                                onSwipeActive = onSwipeActive,
+                                onSwipeActive = actions.onSwipeActive,
                                 startToEnd = SwipeAction(
                                     "下一首试听", Icons.Rounded.SkipNext, palette.accentInfo,
-                                ) { onPlayNext(item) },
+                                ) { actions.onPlayNextDiscoverItem(item) },
                                 endToStart = SwipeAction(
                                     if (inLibrary) "加入歌单" else "加入曲库",
                                     if (inLibrary) Icons.AutoMirrored.Rounded.PlaylistAdd else Icons.Rounded.Add,
@@ -2216,12 +2310,13 @@ private fun DiscoverFeedList(
                                     durationLabel = durationLabel,
                                     inLibrary = inLibrary,
                                     isPlaying = isPlaying,
+                                    isAudioPlaying = isAudioPlaying,
                                     isImporting = isImporting,
                                     showSelectedUpBadge = showUpBadge,
                                     selectionMode = false,
                                     selected = false,
-                                    onPlay = { onPlayItem(item, items, sourceLabel) },
-                                    onAdd = { onAddItem(item) },
+                                    onPlay = { actions.onPlayDiscoverItem(item, items, sourceLabel) },
+                                    onAdd = { actions.onAddDiscoverItem(item) },
                                     onMore = { onOpenDrawer(item) },
                                     onToggleSelect = {},
                                     onLongClick = { onOpenDrawer(item) },
@@ -2337,7 +2432,7 @@ private fun DiscoverEmptyStateItem(
         onSecondaryAction = onSecondaryAction,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 36.dp),
+            .padding(vertical = 52.dp),
     )
 }
 
@@ -2359,7 +2454,7 @@ private fun readClipboardText(context: Context): String? = runCatching {
 private fun openExternalUrl(context: Context, url: String) {
     if (url.isBlank()) return
     runCatching {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)

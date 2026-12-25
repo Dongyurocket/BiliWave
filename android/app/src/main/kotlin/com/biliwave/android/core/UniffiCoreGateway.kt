@@ -22,12 +22,29 @@ import uniffi.biliwave_ffi.BiliWaveFfiCoreInterface
 import uniffi.biliwave_ffi.FfiException
 
 /**
- * Clean user-facing exception unwrapped from UniFFI [FfiException.Core],
- * stripping the generated `"detail="` prefix so UI error messages remain clean.
+ * Structured error category mapped 1:1 from UniFFI's 10-variant [FfiException] (`BW-017`).
+ */
+enum class CoreErrorKind {
+    INVALID_ARGUMENT,
+    NOT_FOUND,
+    UNAUTHORIZED,
+    RATE_LIMITED,
+    NETWORK,
+    UPSTREAM,
+    IO,
+    PARSE,
+    CORRUPT_LIBRARY,
+    CORE,
+}
+
+/**
+ * Clean user-facing exception unwrapped from all 10 structured UniFFI [FfiException] variants
+ * (`BW-017`), stripping the generated `"detail="` prefix so UI error messages remain clean.
  */
 class BiliWaveCoreException(
     message: String,
     cause: Throwable? = null,
+    val kind: CoreErrorKind = CoreErrorKind.CORE,
 ) : RuntimeException(message, cause)
 
 /**
@@ -93,10 +110,11 @@ class UniffiCoreGateway internal constructor(
             runCatching {
                 Log.e(TAG, "Failed to initialize native biliwave_ffi core: ${err.message}", err)
             }
-            val detail = (err as? FfiException.Core)?.detail
+            val detail = (err as? FfiException)?.let(::extractFfiDetail)
                 ?: err.message?.removePrefix("detail=")
                 ?: "原生音频引擎加载失败"
-            throw BiliWaveCoreException("核心引擎初始化失败：$detail", err)
+            val kind = (err as? FfiException)?.let(::classifyFfiErrorKind) ?: CoreErrorKind.CORE
+            throw BiliWaveCoreException("核心引擎初始化失败：$detail", err, kind)
         }
 
         nativeCore = core
@@ -120,15 +138,16 @@ class UniffiCoreGateway internal constructor(
 
     override suspend fun loadLibrary(): LibrarySnapshot = withNativeOrFallback(
         native = { core ->
-            val dto = json.decodeFromString<FfiLibrarySnapshotDto>(core.loadLibraryJson())
-            LibrarySnapshot(
-                tracks = dto.tracks.withMultiPartTitles(),
-                playlists = dto.playlists,
-                settings = dto.settings,
-                cacheStats = dto.cacheStats,
-            )
+            json.decodeFromString<FfiLibrarySnapshotDto>(core.loadLibraryJson()).toSnapshot()
         },
         fallbackCall = { fallback.loadLibrary() },
+    )
+
+    override suspend fun acknowledgeCorruptReset(): LibrarySnapshot = withNativeOrFallback(
+        native = { core ->
+            json.decodeFromString<FfiLibrarySnapshotDto>(core.acknowledgeCorruptResetJson()).toSnapshot()
+        },
+        fallbackCall = { fallback.acknowledgeCorruptReset() },
     )
 
     override suspend fun resolveBilibiliUrl(input: String): List<ResolvedBiliCandidate> = withNativeOrFallback(
@@ -162,6 +181,19 @@ class UniffiCoreGateway internal constructor(
         fallbackCall = { fallback.importTracks(items, playlistId, newPlaylistName) },
     )
 
+    override suspend fun importTracksV2(
+        items: List<TrackImportInput>,
+        playlistId: String?,
+        newPlaylistName: String?,
+    ): TrackImportOutcome = withNativeOrFallback(
+        native = { core ->
+            val raw = json.encodeToString(items)
+            val resultJson = core.importTracksV2Json(raw, playlistId, newPlaylistName)
+            json.decodeFromString<TrackImportOutcome>(resultJson)
+        },
+        fallbackCall = { fallback.importTracksV2(items, playlistId, newPlaylistName) },
+    )
+
     override suspend fun patchTrack(trackId: String, patch: TrackPatch): TrackItem = withNativeOrFallback(
         native = { core ->
             val updatedJson = core.patchTrackJson(trackId, buildPatchTrackPayloadJson(patch))
@@ -185,6 +217,14 @@ class UniffiCoreGateway internal constructor(
     override suspend fun cleanTrackNames(): Int = withNativeOrFallback(
         native = { core -> core.cleanTrackNames().toInt() },
         fallbackCall = { fallback.cleanTrackNames() },
+    )
+
+    override suspend fun cleanTrackNamesByIds(trackIds: List<String>): CleanTrackNamesOutcome = withNativeOrFallback(
+        native = { core ->
+            val raw = core.cleanTrackNamesByIdsJson(json.encodeToString(trackIds))
+            json.decodeFromString<CleanTrackNamesOutcome>(raw)
+        },
+        fallbackCall = { fallback.cleanTrackNamesByIds(trackIds) },
     )
 
     override suspend fun createPlaylist(name: String, trackIds: List<String>): PlaylistItem = withNativeOrFallback(
@@ -417,16 +457,17 @@ class UniffiCoreGateway internal constructor(
             native = { core ->
                 val resultJson = try {
                     core.loginWithCookieJson(parsed.rawCookieHeader, true)
-                } catch (err: FfiException.Core) {
-                    // Reject invalid / expired cookies (-101 / 未登录 / 无效) instead of silently saving.
-                    if (isAuthRejectionMessage(err.detail)) {
-                        throw BiliWaveCoreException(err.detail, err)
+                } catch (err: FfiException) {
+                    // BW-017: Typed exception routing eliminates string-matching misclassifications
+                    // (e.g. InvalidArgument("参数无效：...") is never treated as Unauthorized, and
+                    // RateLimited / Unauthorized / CorruptLibrary never fall back to offline save).
+                    if (isAuthRejection(err)) {
+                        throw err.toCoreException()
                     }
-                    // Allow offline local save ONLY when the network itself is unreachable (`LD-05`).
-                    if (isNetworkUnreachableMessage(err.detail)) {
+                    if (isNetworkUnreachable(err)) {
                         core.loginWithCookieJson(parsed.rawCookieHeader, false)
                     } else {
-                        throw BiliWaveCoreException(err.detail, err)
+                        throw err.toCoreException()
                     }
                 }
                 val settings = json.decodeFromString<SettingsViewData>(resultJson)
@@ -592,6 +633,7 @@ class UniffiCoreGateway internal constructor(
             FavItemsPage(
                 items = dto.items.map { it.toDiscoverItem() },
                 hasMore = if (fetchAll) false else dto.hasMore,
+                truncated = dto.truncated,
             )
         },
         fallbackCall = { fallback.getCollectionItemsV2(mediaId, kind, upperMid, page, fetchAll) },
@@ -616,17 +658,19 @@ class UniffiCoreGateway internal constructor(
         fallbackCall = { fallback.exportSanitizedLibraryJson() },
     )
 
-    override suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot = withNativeOrFallback(
+    override suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot =
+        importSanitizedLibraryJson(rawJson, LibraryImportMode.REPLACE)
+
+    override suspend fun importSanitizedLibraryJson(
+        rawJson: String,
+        mode: LibraryImportMode,
+    ): LibrarySnapshot = withNativeOrFallback(
         native = { core ->
-            val dto = json.decodeFromString<FfiLibrarySnapshotDto>(core.importSanitizedLibraryJson(rawJson))
-            LibrarySnapshot(
-                tracks = dto.tracks.withMultiPartTitles(),
-                playlists = dto.playlists,
-                settings = dto.settings,
-                cacheStats = dto.cacheStats,
-            )
+            json.decodeFromString<FfiLibrarySnapshotDto>(
+                core.importSanitizedLibraryV2Json(rawJson, mode.wireValue),
+            ).toSnapshot()
         },
-        fallbackCall = { fallback.importSanitizedLibraryJson(rawJson) },
+        fallbackCall = { fallback.importSanitizedLibraryJson(rawJson, mode) },
     )
 
     override suspend fun checkUpdate(
@@ -652,15 +696,15 @@ class UniffiCoreGateway internal constructor(
     internal inline fun <T> runUnwrapped(block: () -> T): T =
         try {
             block()
-        } catch (e: FfiException.Core) {
-            throw BiliWaveCoreException(e.detail, e)
+        } catch (e: FfiException) {
+            throw e.toCoreException()
         }
 
     internal suspend inline fun <T> runUnwrappedSuspend(crossinline block: suspend () -> T): T =
         try {
             block()
-        } catch (e: FfiException.Core) {
-            throw BiliWaveCoreException(e.detail, e)
+        } catch (e: FfiException) {
+            throw e.toCoreException()
         }
 
     @Serializable
@@ -669,7 +713,20 @@ class UniffiCoreGateway internal constructor(
         val playlists: List<PlaylistItem> = emptyList(),
         val settings: SettingsViewData = SettingsViewData(),
         val cacheStats: CacheStatsData = CacheStatsData(),
-    )
+        val degradedFromCorrupt: Boolean = false,
+        val corruptBackupPath: String? = null,
+        val report: SanitizedImportReport? = null,
+    ) {
+        fun toSnapshot(): LibrarySnapshot = LibrarySnapshot(
+            tracks = tracks.withMultiPartTitles(),
+            playlists = playlists,
+            settings = settings,
+            cacheStats = cacheStats,
+            degradedFromCorrupt = degradedFromCorrupt,
+            corruptBackupPath = corruptBackupPath?.trim()?.takeIf { it.isNotEmpty() },
+            importReport = report,
+        )
+    }
 
     @Serializable
     private data class FfiBiliVideoDto(
@@ -730,6 +787,7 @@ class UniffiCoreGateway internal constructor(
     private data class FfiFavItemsPageDto(
         val items: List<FfiBiliVideoDto> = emptyList(),
         val hasMore: Boolean = false,
+        val truncated: Boolean = false,
     )
 
     @Serializable
@@ -892,21 +950,58 @@ class UniffiCoreGateway internal constructor(
                 vendor.contains("Android", ignoreCase = true)
         }
 
-        internal fun isAuthRejectionMessage(detail: String): Boolean {
-            val lower = detail.lowercase()
-            if (lower.contains("[network timeout") ||
-                lower.contains("[network connect") ||
-                lower.contains("[network error")
-            ) {
-                return false
-            }
-            return lower.contains("-101") ||
-                lower.contains("未登录") ||
-                lower.contains("无效") ||
-                lower.contains("失效") ||
-                lower.contains("过期") ||
-                lower.contains("unauthorized") ||
-                lower.contains("cookie")
+        /** Extracts the clean detail message from any of the 10 structured [FfiException] variants (`BW-017`). */
+        internal fun extractFfiDetail(err: FfiException): String = when (err) {
+            is FfiException.InvalidArgument -> err.detail
+            is FfiException.NotFound -> err.detail
+            is FfiException.Unauthorized -> err.detail
+            is FfiException.RateLimited -> err.detail
+            is FfiException.Network -> err.detail
+            is FfiException.Upstream -> err.detail
+            is FfiException.Io -> err.detail
+            is FfiException.Parse -> err.detail
+            is FfiException.CorruptLibrary -> err.detail
+            is FfiException.Core -> err.detail
+        }
+
+        /** Maps any of the 10 structured [FfiException] variants to [CoreErrorKind] (`BW-017`). */
+        internal fun classifyFfiErrorKind(err: FfiException): CoreErrorKind = when (err) {
+            is FfiException.InvalidArgument -> CoreErrorKind.INVALID_ARGUMENT
+            is FfiException.NotFound -> CoreErrorKind.NOT_FOUND
+            is FfiException.Unauthorized -> CoreErrorKind.UNAUTHORIZED
+            is FfiException.RateLimited -> CoreErrorKind.RATE_LIMITED
+            is FfiException.Network -> CoreErrorKind.NETWORK
+            is FfiException.Upstream -> CoreErrorKind.UPSTREAM
+            is FfiException.Io -> CoreErrorKind.IO
+            is FfiException.Parse -> CoreErrorKind.PARSE
+            is FfiException.CorruptLibrary -> CoreErrorKind.CORRUPT_LIBRARY
+            is FfiException.Core -> CoreErrorKind.CORE
+        }
+
+        internal fun FfiException.toCoreException(): BiliWaveCoreException =
+            BiliWaveCoreException(
+                message = extractFfiDetail(this),
+                cause = this,
+                kind = classifyFfiErrorKind(this),
+            )
+
+        /**
+         * Typed authentication rejection check (`BW-017`): ONLY [FfiException.Unauthorized] counts as
+         * auth rejection so `InvalidArgument("参数无效：...")` is never misclassified.
+         */
+        internal fun isAuthRejection(err: FfiException): Boolean = err is FfiException.Unauthorized
+
+        /**
+         * Typed network reachability check (`BW-017` / `LD-05`): treats [FfiException.Network] as
+         * unreachable and keeps message-marker fallback only for generic `Upstream`/`Core` errors
+         * (never for `Unauthorized`, `RateLimited`, `InvalidArgument`, or `CorruptLibrary`).
+         */
+        internal fun isNetworkUnreachable(err: FfiException): Boolean = when (err) {
+            is FfiException.Network -> true
+            is FfiException.Upstream,
+            is FfiException.Core,
+            -> isNetworkUnreachableMessage(extractFfiDetail(err))
+            else -> false
         }
 
         internal fun isNetworkUnreachableMessage(detail: String): Boolean {
@@ -1004,7 +1099,7 @@ class UniffiCoreGateway internal constructor(
                     CandidateSaveLine(time = it.timeSec, text = it.text, trans = it.trans)
                 },
                 source = candidate.source.ifBlank { "手动选择歌词" },
-                custom = false,
+                custom = true,
             )
             return Json.encodeToString(payload)
         }
@@ -1020,7 +1115,7 @@ class UniffiCoreGateway internal constructor(
         private data class CandidateSavePayload(
             val lines: List<CandidateSaveLine>,
             val source: String,
-            val custom: Boolean = false,
+            val custom: Boolean = true,
         )
     }
 }

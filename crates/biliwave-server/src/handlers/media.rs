@@ -9,9 +9,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use biliwave_core::bilibili::BiliHeaders;
-use biliwave_core::{
-    build_request_headers, resolve_managed_local_path, write_file_atomic, Track,
-};
+use biliwave_core::{resolve_managed_local_path, write_file_atomic, Track};
 use futures_util::{stream, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
@@ -98,6 +96,7 @@ fn guess_audio_mime(path: &FsPath) -> String {
     match extension.as_str() {
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
         "flac" => "audio/flac",
         "wav" => "audio/wav",
         "ogg" => "audio/ogg",
@@ -236,7 +235,7 @@ fn is_retryable_upstream_status(status: reqwest::StatusCode) -> bool {
 }
 
 /// 安全拉取 `ytdlp` 外部直链流：每跳强制校验 HTTPS + 非私网 IP + 自定义防重绑定 DNS 解析器（`CD-03`）。
-async fn send_external_media_with_safe_redirects(
+pub(crate) async fn send_external_media_with_safe_redirects(
     state: &AppState,
     initial_url: &str,
     headers: &BiliHeaders,
@@ -556,7 +555,11 @@ pub(crate) async fn cover(
     let write_result = tokio::task::spawn_blocking(move || write_file_atomic(&write_path, &write_bytes))
         .await;
     match write_result {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            // BW-023：封面写入后触发 100 MB 封面缓存上限淘汰（与歌词 20 MB 共用 aux 治理）。
+            let cache = state.cache.clone();
+            let _ = tokio::task::spawn_blocking(move || cache.enforce_aux_cache_limits()).await;
+        }
         Ok(Err(err)) => {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -755,7 +758,8 @@ pub(crate) async fn video_stream(
                 .into_response()
         }
     };
-    let up_headers = build_request_headers(&effective);
+    let mut is_preview = info.is_preview;
+    let up_headers = state.bili.request_headers_cached(&effective);
     let range_header = header_string(&headers, header::RANGE);
     let cancel = state.cancel.child_token();
 
@@ -782,24 +786,27 @@ pub(crate) async fn video_stream(
                 .resolve_video_url_fresh(&track.bvid, cid, target_qn, &effective, true)
                 .await
             {
-                Ok(refreshed) => match send_upstream_candidates(
-                    &state,
-                    &refreshed.candidate_urls(),
-                    &up_headers,
-                    range_header.as_deref(),
-                    &cancel,
-                )
-                .await
-                {
-                    Ok((_url, response)) => response,
-                    Err(err) => {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            format!("Video stream error: {err}"),
-                        )
-                            .into_response()
+                Ok(refreshed) => {
+                    is_preview = refreshed.is_preview;
+                    match send_upstream_candidates(
+                        &state,
+                        &refreshed.candidate_urls(),
+                        &up_headers,
+                        range_header.as_deref(),
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok((_url, response)) => response,
+                        Err(err) => {
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                format!("Video stream error: {err}"),
+                            )
+                                .into_response()
+                        }
                     }
-                },
+                }
                 Err(err) => {
                     return (
                         StatusCode::BAD_GATEWAY,
@@ -810,9 +817,16 @@ pub(crate) async fn video_stream(
             }
         }
     };
+    let mut extra_headers = vec![(
+        "access-control-expose-headers",
+        "X-BiliWave-Preview".to_string(),
+    )];
+    if is_preview {
+        extra_headers.push(("x-biliwave-preview", "1".to_string()));
+    }
     proxy_stream_response(
         upstream,
-        Vec::new(),
+        extra_headers,
         Some("video/mp4".to_string()),
         None,
         cancel,
@@ -830,6 +844,132 @@ fn user_is_vip(effective: &biliwave_core::Settings) -> bool {
         Some(serde_json::Value::Bool(flag)) => *flag,
         _ => false,
     }
+}
+
+/// 查找本地音频缓存：`allow_hires == false` 时只接受非 `.hires.m4a` 的普通缓存（`BW-027`）。
+fn find_cached_audio_path(state: &AppState, track: &Track, allow_hires: bool) -> Option<PathBuf> {
+    if allow_hires {
+        return state
+            .cache
+            .get_cached_audio_path(&track.id, track.cache_key.as_deref());
+    }
+    let mut keys: Vec<&str> = vec![track.id.as_str()];
+    if let Some(key) = track.cache_key.as_deref() {
+        if !key.is_empty() && key != track.id {
+            keys.push(key);
+        }
+    }
+    for key in keys {
+        for ext in biliwave_core::cache::AUDIO_CACHE_EXTENSIONS {
+            if ext == ".hires.m4a" {
+                continue;
+            }
+            let path = state.cache.audio_dir().join(format!("{key}{ext}"));
+            if std::fs::metadata(&path)
+                .map(|meta| meta.is_file() && meta.len() > 4096)
+                .unwrap_or(false)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// 在后台异步发起大会员 `.m4a -> .hires.m4a` 升级探测（10 分钟每曲目冷却，`BW-028`）。
+fn maybe_spawn_hires_upgrade_probe(
+    state: &Arc<AppState>,
+    track: &Track,
+    cached_path: &FsPath,
+    target_qn: i64,
+    en_hires: bool,
+    effective: &biliwave_core::Settings,
+) {
+    if !en_hires
+        || track.source != "bilibili"
+        || track.bvid.is_empty()
+        || track.cid == 0
+        || !user_is_vip(effective)
+    {
+        return;
+    }
+    let is_hires = cached_path
+        .file_name()
+        .map(|name| name.to_string_lossy().ends_with(".hires.m4a"))
+        .unwrap_or(false);
+    if is_hires {
+        return;
+    }
+    let cache_key = track.effective_cache_key().to_string();
+    if !state.try_begin_hires_upgrade_probe(&cache_key) {
+        return;
+    }
+    let probe_state = Arc::clone(state);
+    let probe_track = track.clone();
+    let probe_settings = effective.clone();
+    tokio::spawn(async move {
+        if let Ok(info) = probe_state
+            .bili
+            .resolve_audio_url(
+                &probe_track.bvid,
+                probe_track.cid,
+                target_qn,
+                en_hires,
+                &probe_settings,
+            )
+            .await
+        {
+            if !info.is_preview && info.ext == ".hires.m4a" {
+                probe_state.spawn_background_cache(
+                    probe_track,
+                    info.url,
+                    info.ext,
+                    probe_settings,
+                );
+            }
+        }
+    });
+}
+
+/// 带 5 分钟 TTL + in-flight 去重的 `yt-dlp` 直链解析（`BW-031`）：Range 重试不再重复 spawn 外部进程。
+async fn resolve_ytdlp_direct_url_cached(
+    state: &Arc<AppState>,
+    source_url: &str,
+) -> Result<String, YtdlpError> {
+    if let Some(cached) = state.ytdlp_cached_direct_url(source_url) {
+        return Ok(cached);
+    }
+    let gate = {
+        let mut map = state.ytdlp_stream_inflight.lock().await;
+        Arc::clone(
+            map.entry(source_url.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _gate_guard = gate.lock().await;
+    if let Some(cached) = state.ytdlp_cached_direct_url(source_url) {
+        return Ok(cached);
+    }
+    let value = resolve_via_ytdlp(state, source_url).await?;
+    let direct = value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("directUrl"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if direct.is_empty() {
+        return Err(YtdlpError::Failed("未获取到外部直链".to_string()));
+    }
+    state.ytdlp_store_direct_url(source_url, &direct);
+    let mut inflight = state.ytdlp_stream_inflight.lock().await;
+    if let Some(existing) = inflight.get(source_url) {
+        if Arc::ptr_eq(existing, &gate) {
+            inflight.remove(source_url);
+        }
+    }
+    Ok(direct)
 }
 
 /// `GET/HEAD /api/stream/{id}`：本地曲目、本地缓存 HIT 与在线代理 MISS（Range 200/206）。
@@ -891,44 +1031,17 @@ pub(crate) async fn stream(
         Some(value) => value.trim() == "1",
         None => effective.enable_hi_res,
     };
-    let use_cache = (target_qn == 0 || target_qn >= 112) && en_hires;
-    let mut cached_audio = if use_cache {
-        state
-            .cache
-            .get_cached_audio_path(&id, track.cache_key.as_deref())
-    } else {
-        None
-    };
+    let retry = params
+        .get("retry")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    // BW-027：是否使用本地缓存与画质档位 / Hi-Res 开关无关（`enableHiRes=false` 只跳过
+    // `.hires.m4a`，仍照常读写普通 `.m4a` 缓存；1080P/720P 也不得禁用全库离线缓存）。
+    let use_cache = true;
+    let cached_audio = find_cached_audio_path(&state, &track, en_hires);
 
-    // 大会员缓存升级检查（仅 GET 执行，HEAD 不触发上游解析）：
-    // CD-11：绝不在 `.hires.m4a` 下载成功前删除现有 `.m4a`，低档副本留待新缓存原子落盘后再清理。
-    if !head_only {
-        if let Some(cached_path) = cached_audio.clone() {
-            if track.source == "bilibili"
-                && !track.bvid.is_empty()
-                && track.cid != 0
-                && user_is_vip(&effective)
-            {
-                let is_hires = cached_path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().ends_with(".hires.m4a"))
-                    .unwrap_or(false);
-                if !is_hires {
-                    if let Ok(info) = state
-                        .bili
-                        .resolve_audio_url(&track.bvid, track.cid, target_qn, en_hires, &effective)
-                        .await
-                    {
-                        if info.ext == ".hires.m4a" {
-                            cached_audio = None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. 本地缓存命中
+    // 2. 本地缓存命中：零阻塞立即返回本地文件（HIT，BW-028）。
+    // 大会员 `.m4a -> .hires.m4a` 升级探测改为后台异步 + 10 分钟每曲目冷却（不再阻塞）。
     if let Some(path) = cached_audio {
         if !head_only {
             let touch_path = path.clone();
@@ -936,6 +1049,7 @@ pub(crate) async fn stream(
             tokio::task::spawn_blocking(move || {
                 let _ = cache.touch_audio_cache(&touch_path);
             });
+            maybe_spawn_hires_upgrade_probe(&state, &track, &path, target_qn, en_hires, &effective);
         }
         let content_type = guess_audio_mime(&path);
         return file_response(
@@ -971,6 +1085,7 @@ pub(crate) async fn stream(
     let cancel = state.cancel.child_token();
 
     // 3. 在线代理（Range 透传 + 403/5xx 切 backup_urls 与强制重解析 + 后台静默缓存）
+    let mut is_preview = false;
     let (winning_url, default_mime, cache_ext, quality_label, upstream) =
         if track.source == "bilibili" {
             let mut cid = track.cid;
@@ -986,11 +1101,25 @@ pub(crate) async fn stream(
                     }
                 }
             }
-            let mut info = match state
-                .bili
-                .resolve_audio_url(&track.bvid, cid, target_qn, en_hires, &effective)
-                .await
-            {
+            let first_resolve = if retry {
+                state
+                    .bili
+                    .resolve_audio_url_fresh(
+                        &track.bvid,
+                        cid,
+                        target_qn,
+                        en_hires,
+                        &effective,
+                        true,
+                    )
+                    .await
+            } else {
+                state
+                    .bili
+                    .resolve_audio_url(&track.bvid, cid, target_qn, en_hires, &effective)
+                    .await
+            };
+            let mut info = match first_resolve {
                 Ok(info) => info,
                 Err(err) => {
                     return (
@@ -1000,7 +1129,7 @@ pub(crate) async fn stream(
                         .into_response()
                 }
             };
-            let up_headers = build_request_headers(&effective);
+            let up_headers = state.bili.request_headers_cached(&effective);
             let first_attempt = send_upstream_candidates(
                 &state,
                 &info.candidate_urls(),
@@ -1062,9 +1191,11 @@ pub(crate) async fn stream(
                     }
                 }
             };
+            is_preview = info.is_preview;
 
-            // CD-16(c) & CD-05：仅默认画质播放（非临时 `?qn=` 覆写）且确认有变更时才写回 `track.quality`。
-            if !has_explicit_qn
+            // CD-16(c) & CD-05：仅默认画质播放（非临时 `?qn=` 覆写且非试看流）且确认有变更时才写回 `track.quality`。
+            if !is_preview
+                && !has_explicit_qn
                 && !info.quality.is_empty()
                 && track.quality.as_deref() != Some(info.quality.as_str())
             {
@@ -1092,16 +1223,8 @@ pub(crate) async fn stream(
             };
             (winning_url, info.mime, info.ext, quality_label, upstream)
         } else {
-            let direct = match resolve_via_ytdlp(&state, &track.source_url).await {
-                Ok(value) => {
-                    let direct = value
-                        .get("items")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|items| items.first())
-                        .and_then(|item| item.get("directUrl"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
+            let direct = match resolve_ytdlp_direct_url_cached(&state, &track.source_url).await {
+                Ok(direct) => {
                     if direct.is_empty() {
                         return (
                             StatusCode::BAD_GATEWAY,
@@ -1149,7 +1272,11 @@ pub(crate) async fn stream(
         };
 
     let upstream_status = upstream.status().as_u16();
-    if use_cache && effective.auto_cache && (upstream_status == 200 || upstream_status == 206) {
+    if use_cache
+        && effective.auto_cache
+        && !is_preview
+        && (upstream_status == 200 || upstream_status == 206)
+    {
         state.spawn_background_cache(
             track.clone(),
             winning_url,
@@ -1158,16 +1285,18 @@ pub(crate) async fn stream(
         );
     }
 
-    proxy_stream_response(
-        upstream,
-        vec![
-            ("x-biliwave-cache", "MISS".to_string()),
-            ("x-biliwave-quality", quality_label),
-        ],
-        None,
-        Some(default_mime),
-        cancel,
-    )
+    let mut extra_headers = vec![
+        ("x-biliwave-cache", "MISS".to_string()),
+        ("x-biliwave-quality", quality_label),
+        (
+            "access-control-expose-headers",
+            "X-BiliWave-Preview, X-BiliWave-Quality, X-BiliWave-Cache".to_string(),
+        ),
+    ];
+    if is_preview {
+        extra_headers.push(("x-biliwave-preview", "1".to_string()));
+    }
+    proxy_stream_response(upstream, extra_headers, None, Some(default_mime), cancel)
 }
 
 /// 保留 ID `preview` 试听流：`GET/HEAD /api/stream/preview?bvid=...&cid=...&qn=...&hires=...`。
@@ -1213,6 +1342,10 @@ async fn preview_stream(
         Some(value) => value.trim() == "1",
         None => effective.enable_hi_res,
     };
+    let retry = params
+        .get("retry")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
     let requested_cid = params
         .get("cid")
         .map(|value| value.trim().parse::<i64>().unwrap_or(0))
@@ -1236,11 +1369,18 @@ async fn preview_stream(
         }
     };
 
-    let info = match state
-        .bili
-        .resolve_audio_url(&bvid, cid, target_qn, en_hires, &effective)
-        .await
-    {
+    let first_resolve = if retry {
+        state
+            .bili
+            .resolve_audio_url_fresh(&bvid, cid, target_qn, en_hires, &effective, true)
+            .await
+    } else {
+        state
+            .bili
+            .resolve_audio_url(&bvid, cid, target_qn, en_hires, &effective)
+            .await
+    };
+    let info = match first_resolve {
         Ok(info) => info,
         Err(err) => {
             return (
@@ -1251,7 +1391,7 @@ async fn preview_stream(
         }
     };
 
-    let up_headers = build_request_headers(&effective);
+    let up_headers = state.bili.request_headers_cached(&effective);
     let cancel = state.cancel.child_token();
     let first_attempt = send_upstream_candidates(
         &state,
@@ -1310,12 +1450,20 @@ async fn preview_stream(
     } else {
         final_info.quality.clone()
     };
+    let mut extra_headers = vec![
+        ("x-biliwave-cache", "MISS".to_string()),
+        ("x-biliwave-quality", quality_label),
+        (
+            "access-control-expose-headers",
+            "X-BiliWave-Preview, X-BiliWave-Quality, X-BiliWave-Cache".to_string(),
+        ),
+    ];
+    if final_info.is_preview {
+        extra_headers.push(("x-biliwave-preview", "1".to_string()));
+    }
     proxy_stream_response(
         upstream,
-        vec![
-            ("x-biliwave-cache", "MISS".to_string()),
-            ("x-biliwave-quality", quality_label),
-        ],
+        extra_headers,
         None,
         Some(final_info.mime.clone()),
         cancel,
@@ -1349,5 +1497,11 @@ mod tests {
         // cid 已有效时无需走 ensure_cid，page 原样。
         assert_eq!(ensure_cid_page(&collection_track(123, 5, Some("bili_season_1"))), 5);
         assert_eq!(ensure_cid_page(&collection_track(0, 5, Some("   "))), 5);
+    }
+
+    #[test]
+    fn guess_audio_mime_recognizes_mp4_fallback() {
+        assert_eq!(guess_audio_mime(FsPath::new("tr_1.mp4")), "video/mp4");
+        assert_eq!(guess_audio_mime(FsPath::new("tr_1.m4a")), "audio/mp4");
     }
 }

@@ -1,6 +1,6 @@
 //! B 站协议解析、媒体流解析、认证、搜索/推荐/收藏夹与拆章核心。
 //!
-//! 纯解析函数严格对齐只读基线 `server.py`；网络访问由 [`BiliClient`] 封装，
+//! 纯解析函数无网络依赖；网络访问由 [`BiliClient`] 封装，
 //! 支持自定义 [`BiliEndpoints`] 指向本地回环桩，实现 100% 离线测试。
 
 use std::collections::BTreeMap;
@@ -16,13 +16,13 @@ mod client;
 
 pub use client::{
     build_default_http_client, build_request_headers, clear_login_settings, render_qr_svg,
-    BiliClient, BiliCookieLogin, BiliEndpoints, BiliHeaders, BiliUserProfile, QrLoginPoll,
-    QrLoginResponse, BILI_ACCEPT, BILI_ACCEPT_LANGUAGE, BILI_ORIGIN, BILI_REFERER,
-    BILI_USER_AGENT,
+    BiliClient, BiliCookieLogin, BiliEndpoints, BiliHeaders, BiliUserProfile, BuvidCache,
+    QrLoginPoll, QrLoginResponse, SpaceVideosQuery, BILI_ACCEPT, BILI_ACCEPT_LANGUAGE,
+    BILI_ORIGIN, BILI_REFERER, BILI_USER_AGENT,
 };
 
-/// B 站 DASH 音频清晰度优先顺序（Hi-Res / Dolby / 192k / 132k / 64k）。
-pub const AUDIO_QUALITY_PRIORITY: [i64; 5] = [30251, 30250, 30280, 30232, 30216];
+/// B 站 DASH 音频清晰度默认优先顺序（Hi-Res FLAC / 192k AAC / 132k AAC / 64k AAC / Dolby E-AC-3，`D-05`）。
+pub const AUDIO_QUALITY_PRIORITY: [i64; 5] = [30251, 30280, 30232, 30216, 30250];
 
 /// `accept_quality` 清晰度标签与会员标记映射。
 pub const QN_LABEL_MAP: &[(i64, &str, bool)] = &[
@@ -73,6 +73,9 @@ pub struct AudioStreamInfo {
     pub ext: String,
     /// MIME 类型。
     pub mime: String,
+    /// 选中音频流的编码标识（如 `mp4a.40.2`、`fLaC`、`ec-3`）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub codecs: String,
     /// 可选清晰度列表。
     pub qualities: Vec<QualityOption>,
     /// 当前清晰度编号。
@@ -81,6 +84,19 @@ pub struct AudioStreamInfo {
     /// 响应中是否存在 Hi-Res FLAC 流。
     #[serde(rename = "hasFlac")]
     pub has_flac: bool,
+    /// 是否为 B 站付费/大会员/充电试看片段（禁止写入永久离线缓存与流地址缓存）。
+    #[serde(rename = "isPreview", default)]
+    pub is_preview: bool,
+    /// B 站 playurl 返回的流实际毫秒时长（`data.timelength`）。
+    #[serde(
+        rename = "timelengthMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timelength_ms: Option<i64>,
+    /// 音频流直链过期时间戳（Unix 秒，优先解析 CDN `deadline=` 参数，回退 `fetched_at + TTL`）。
+    #[serde(rename = "expiresAtEpochSec", default)]
+    pub expires_at_epoch_sec: i64,
 }
 
 impl AudioStreamInfo {
@@ -111,6 +127,16 @@ pub struct VideoStreamInfo {
     pub qn: i64,
     /// 选中流的编码标识（如 `avc1.640032`）。
     pub codecs: String,
+    /// 是否为 B 站付费/大会员/充电试看片段。
+    #[serde(rename = "isPreview", default)]
+    pub is_preview: bool,
+    /// B 站 playurl 返回的流实际毫秒时长（`data.timelength`）。
+    #[serde(
+        rename = "timelengthMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timelength_ms: Option<i64>,
 }
 
 impl VideoStreamInfo {
@@ -237,6 +263,9 @@ pub struct ResolveResult {
     /// 单视频所属的 `ugc_season` 合集（供前端一键切换为整套合集导入）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season: Option<ResolvedSeason>,
+    /// 合集/批量解析是否发生分页截断或部分失败。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
 }
 
 /// 搜索/推荐/UP/收藏夹通用的视频卡片条目。
@@ -372,6 +401,29 @@ pub struct FavItemsPage {
     pub has_more: bool,
 }
 
+/// 收藏夹/合集完整拉取结果（带分页截断/部分失败标记，`BW-055`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionItemsPage {
+    /// 视频条目。
+    pub items: Vec<BiliVideoItem>,
+    /// 是否还有下一页。
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    /// 是否发生分页截断或部分拉取失败。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+impl From<FavItemsPage> for CollectionItemsPage {
+    fn from(page: FavItemsPage) -> Self {
+        Self {
+            items: page.items,
+            has_more: page.has_more,
+            truncated: false,
+        }
+    }
+}
+
 /// 章节时间轴条目（秒）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Chapter {
@@ -423,12 +475,26 @@ pub fn extract_bvid_and_page_local(raw: &str) -> ParsedVideoRef {
         }
     }
     if let Some(matched) = re_any_url().find(text) {
-        return ParsedVideoRef {
-            url: Some(matched.as_str().to_string()),
-            ..ParsedVideoRef::default()
-        };
+        let cleaned = strip_trailing_url_punctuation(matched.as_str());
+        if !cleaned.is_empty() {
+            return ParsedVideoRef {
+                url: Some(cleaned.to_string()),
+                page,
+                ..ParsedVideoRef::default()
+            };
+        }
     }
     ParsedVideoRef::default()
+}
+
+pub(crate) fn strip_trailing_url_punctuation(raw: &str) -> &str {
+    raw.trim_end_matches(|ch: char| {
+        matches!(
+            ch,
+            ')' | ']' | '}' | ',' | '，' | '。' | '.' | ';' | '；' | '"' | '\''
+                | '）' | '】' | '》' | '」' | '”' | '’' | '!' | '！' | '?' | '？'
+        )
+    })
 }
 
 fn parse_space_mid_from_url(url: &url::Url) -> Option<i64> {
@@ -768,12 +834,14 @@ fn re_bvid() -> &'static Regex {
 
 fn re_aid() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:^|/|video/)(?:av|AV)(\d+)").expect("av 正则合法"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^0-9A-Za-z_])av(\d+)\b").expect("av 正则合法")
+    })
 }
 
 fn re_any_url() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"https?://[^\s]+").expect("URL 正则合法"))
+    RE.get_or_init(|| Regex::new(r#"https?://[^\s"'<>]+"#).expect("URL 正则合法"))
 }
 
 pub(crate) fn re_short_link() -> &'static Regex {
@@ -785,7 +853,7 @@ pub(crate) fn re_short_link() -> &'static Regex {
 
 /// 从裸 SESSDATA 或完整 Cookie 头文本中提取登录字段。
 ///
-/// 仅识别 `SESSDATA`、`bili_jct`、`DedeUserID`，完全对齐 `server.py:770-790`。
+/// 仅识别 `SESSDATA`、`bili_jct`、`DedeUserID`。
 pub fn extract_bili_cookie_fields(raw: &str) -> BTreeMap<String, String> {
     let mut txt = raw.trim();
     let is_cookie_prefix = txt
@@ -818,7 +886,7 @@ pub fn extract_bili_cookie_fields(raw: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// 解析 B 站时长字符串/数字为秒（对齐 `server.py::parse_duration_str`）。
+/// 解析 B 站时长字符串/数字为秒（支持整数、`MM:SS` 与 `HH:MM:SS`）。
 pub fn parse_duration_str(val: &Value) -> i64 {
     match val {
         Value::Bool(flag) => i64::from(*flag),
@@ -872,7 +940,7 @@ fn noise_title_re() -> &'static Regex {
     })
 }
 
-/// 判断条目是否为纯音乐（对齐 `server.py::is_pure_music_item`）。
+/// 判断条目是否为纯音乐（过滤盘点/鬼畜/非音乐短片及默认超长合集）。
 pub fn is_pure_music_item(title: &str, duration: i64, allow_long: bool) -> bool {
     if title.is_empty() || noise_title_re().is_match(title) {
         return false;
@@ -937,11 +1005,23 @@ pub fn parse_view_point_chapters(view_points: &[Value]) -> Vec<Chapter> {
     chapters
 }
 
-fn re_desc_timestamp() -> &'static Regex {
+fn re_desc_timestamp_leading() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|\s)(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\s*[-–—~·.:|]?\s*)(.+)$")
-            .expect("简介时间戳正则合法")
+        Regex::new(
+            r"^(?:[Pp]?\d+[.、)\s]+)?[\[【(（]?\s*(?:(\d{1,2})\s*[:：]\s*)?(\d{1,2})\s*[:：]\s*(\d{2})\s*[\]】)）]?(?:\s*[-–—~·.:|｜]?\s*)(.+)$",
+        )
+        .expect("前置简介时间戳正则合法")
+    })
+}
+
+fn re_desc_timestamp_trailing() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(.+?)(?:\s*[-–—~·|｜]?\s*)[\[【(（]?\s*(?:(\d{1,2})\s*[:：]\s*)?(\d{1,2})\s*[:：]\s*(\d{2})\s*[\]】)）]?\s*$",
+        )
+        .expect("后置简介时间戳正则合法")
     })
 }
 
@@ -950,7 +1030,29 @@ fn re_chapter_title_prefix() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[P\d.\s、]+").expect("章节标题前缀正则合法"))
 }
 
-/// 从 UP 主简介时间戳解析章节（支持 `MM:SS` 与 `HH:MM:SS`）。
+fn re_chapter_title_suffix() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\s\-–—~·|｜:：]+$").expect("章节标题尾分隔符正则合法"))
+}
+
+fn parse_desc_hms(
+    hh_cap: Option<regex::Match<'_>>,
+    mm_cap: Option<regex::Match<'_>>,
+    ss_cap: Option<regex::Match<'_>>,
+) -> Option<i64> {
+    let has_hh = hh_cap.is_some();
+    let hh = hh_cap
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+        .unwrap_or(0);
+    let mm = mm_cap?.as_str().parse::<i64>().ok()?;
+    let ss = ss_cap?.as_str().parse::<i64>().ok()?;
+    if ss >= 60 || (has_hh && mm >= 60) {
+        return None;
+    }
+    Some(hh * 3600 + mm * 60 + ss)
+}
+
+/// 从 UP 主简介时间戳解析章节（支持 `MM:SS`/`HH:MM:SS`、括号/全角冒号与后置时间，并校验 `< total_duration`）。
 pub fn parse_description_chapters(description: &str, total_duration: i64) -> Vec<Chapter> {
     let mut parsed_points: Vec<(i64, String)> = Vec::new();
     for raw_line in description.lines() {
@@ -958,28 +1060,27 @@ pub fn parse_description_chapters(description: &str, total_duration: i64) -> Vec
         if line.is_empty() {
             continue;
         }
-        let Some(captures) = re_desc_timestamp().captures(line) else {
+        let extracted = if let Some(captures) = re_desc_timestamp_leading().captures(line) {
+            parse_desc_hms(captures.get(1), captures.get(2), captures.get(3)).map(|sec| {
+                let raw_title = captures.get(4).map(|m| m.as_str()).unwrap_or("");
+                (sec, raw_title.to_string())
+            })
+        } else if let Some(captures) = re_desc_timestamp_trailing().captures(line) {
+            parse_desc_hms(captures.get(2), captures.get(3), captures.get(4)).map(|sec| {
+                let raw_title = captures.get(1).map(|m| m.as_str()).unwrap_or("");
+                (sec, raw_title.to_string())
+            })
+        } else {
+            None
+        };
+        let Some((seconds, raw_title)) = extracted else {
             continue;
         };
-        let hh = captures
-            .get(1)
-            .and_then(|m| m.as_str().parse::<i64>().ok())
-            .unwrap_or(0);
-        let Some(mm) = captures
-            .get(2)
-            .and_then(|m| m.as_str().parse::<i64>().ok())
-        else {
+        if total_duration > 0 && seconds >= total_duration {
             continue;
-        };
-        let Some(ss) = captures
-            .get(3)
-            .and_then(|m| m.as_str().parse::<i64>().ok())
-        else {
-            continue;
-        };
-        let seconds = hh * 3600 + mm * 60 + ss;
-        let raw_title = captures.get(4).map(|m| m.as_str()).unwrap_or("");
-        let stripped = re_chapter_title_prefix().replace(raw_title, "");
+        }
+        let stripped = re_chapter_title_prefix().replace(&raw_title, "");
+        let stripped = re_chapter_title_suffix().replace(&stripped, "");
         let title = stripped.trim();
         if title.is_empty() {
             continue;
@@ -1070,11 +1171,11 @@ pub(crate) fn string_params(items: &[(&str, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 按基线规则从 DASH 音频流列表中选择最佳流。
+/// 按优先规则从 DASH 音频流列表中选择最佳流。
 ///
 /// `target_qn` 为 16/32 取最低码率、64 取次低码率、80 排除 Hi-Res/Dolby 后取最高码率；
 /// 其余情况按 [`AUDIO_QUALITY_PRIORITY`] 优先、同优先级取更高带宽。
-pub(crate) fn pick_audio_stream<'a>(audios: &'a [Value], target_qn: i64) -> Option<&'a Value> {
+pub(crate) fn pick_audio_stream(audios: &[Value], target_qn: i64) -> Option<&Value> {
     if audios.is_empty() {
         return None;
     }
@@ -1432,5 +1533,48 @@ mod tests {
         );
         assert!(!tokens.iter().any(|token| token.contains("example.com")));
         assert!(!tokens.iter().any(|token| token.contains("evilbilibili.com")));
+    }
+
+    #[test]
+    fn bw052_aid_word_boundary_cjk_punctuation_and_rich_description_chapters() {
+        // 大小写不敏感 + 词边界 av 号解析
+        assert_eq!(extract_bvid_and_page_local("Av98765").aid, Some(98765));
+        assert_eq!(extract_bvid_and_page_local("推荐看 av12345！").aid, Some(12345));
+        assert_eq!(extract_bvid_and_page_local("wav12345 不是视频").aid, None);
+        assert_eq!(extract_bvid_and_page_local("nav99999").aid, None);
+        assert_eq!(extract_bvid_and_page_local("av12345abc").aid, None);
+
+        // 泛 URL 剥离尾中文标点
+        assert_eq!(
+            extract_bvid_and_page_local("分享链接（https://example.com/song?id=1）。").url.as_deref(),
+            Some("https://example.com/song?id=1")
+        );
+
+        // 简介章节支持括号、全角冒号、后置时间戳并过滤超总时长项
+        let rich_desc = "\
+            [00:10] 开场曲\n\
+            （01：25） 第二首\n\
+            第三首 - [03:00]\n\
+            【05:00】 超出总时长应忽略\n";
+        let chapters = parse_description_chapters(rich_desc, 240);
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0].start, 10.0);
+        assert_eq!(chapters[0].title, "开场曲");
+        assert_eq!(chapters[1].start, 85.0);
+        assert_eq!(chapters[1].title, "第二首");
+        assert_eq!(chapters[2].start, 180.0);
+        assert_eq!(chapters[2].title, "第三首");
+        assert_eq!(chapters[2].end, 240.0);
+    }
+
+    #[test]
+    fn bw013_default_audio_priority_prefers_aac_over_dolby_eac3() {
+        assert_eq!(AUDIO_QUALITY_PRIORITY, [30251, 30280, 30232, 30216, 30250]);
+        let streams = vec![
+            json!({"id": 30250, "bandwidth": 256000, "codecs": "ec-3"}),
+            json!({"id": 30280, "bandwidth": 192000, "codecs": "mp4a.40.2"}),
+        ];
+        let picked = pick_audio_stream(&streams, 0).unwrap();
+        assert_eq!(picked["id"], 30280);
     }
 }

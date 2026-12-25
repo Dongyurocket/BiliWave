@@ -117,6 +117,13 @@ jobs:
           }
           Write-Host "[OK] Windows portable LICENSE/NOTICE & PE metadata verified."
 
+      - name: Run Windows clean-environment acceptance verification (verify_windows.ps1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\scripts\verify_windows.ps1 -DistDir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:

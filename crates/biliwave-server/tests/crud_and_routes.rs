@@ -833,7 +833,7 @@ async fn settings_patch_cache_clear_and_redaction() {
     // .part 不参与容量清理。
     assert!(part_file.exists());
 
-    // 清空音频缓存（含 .part）。
+    // 清空音频缓存（BW-023：近 5 分钟活跃 .part 受保护，陈旧 .part 才清理）。
     std::fs::write(&cache_file, vec![b'y'; 64]).unwrap();
     let (status, cleared) = env.post_json("/api/cache/clear", json!({})).await;
     assert_eq!(status, 200);
@@ -842,7 +842,17 @@ async fn settings_patch_cache_clear_and_redaction() {
         json!({"ok": true, "cache": {"cachedCount": 0, "cachedBytes": 0}})
     );
     assert!(!cache_file.exists());
-    assert!(!part_file.exists());
+    assert!(part_file.exists(), "fresh active .part must be preserved");
+    let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&part_file)
+        .unwrap()
+        .set_modified(stale_time)
+        .unwrap();
+    let (status, _) = env.post_json("/api/cache/clear", json!({})).await;
+    assert_eq!(status, 200);
+    assert!(!part_file.exists(), "stale .part must be cleaned");
 
     let disk: Value =
         serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
@@ -1061,7 +1071,10 @@ async fn resolve_bilibili_links_and_external_ytdlp() {
     if args.get(1).map(|s| s.as_str()) != Some("--dump-single-json") {
         std::process::exit(9);
     }
-    if args.get(5).map(|s| s.as_str()) != Some("--") {
+    let has_format = args.iter().position(|a| a == "-f")
+        .and_then(|i| args.get(i + 1))
+        .map(|v| v.as_str()) == Some("bestaudio[ext=m4a]/bestaudio/best");
+    if !has_format || !args.iter().any(|a| a == "--") {
         std::process::exit(10);
     }
     let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
@@ -1087,7 +1100,7 @@ async fn resolve_bilibili_links_and_external_ytdlp() {
             let path = tools.path().join("yt-dlp");
             std::fs::write(
                 &path,
-                "#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ] && [ \"$5\" = \"--\" ]; then cat \"$(dirname \"$0\")/fixture.json\"; else exit 9; fi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--dump-single-json\" ] && printf '%s\\n' \"$@\" | grep -qx -- '--' && printf '%s\\n' \"$@\" | grep -qx -- '-f'; then cat \"$(dirname \"$0\")/fixture.json\"; else exit 9; fi\n",
             )
             .unwrap();
             let mut perms = std::fs::metadata(&path).unwrap().permissions();

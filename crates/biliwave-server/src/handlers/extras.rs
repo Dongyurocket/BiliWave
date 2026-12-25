@@ -575,6 +575,25 @@ pub(crate) fn is_ytdlp_configured(state: &AppState) -> bool {
     resolve_configured_ytdlp(state).is_ok()
 }
 
+/// 从 `yt-dlp --dump-single-json` 输出中提取音频直链：优先 `url`，回退 `requested_formats[].url`（`BW-031`）。
+pub(crate) fn ytdlp_direct_url_from_output(info: &Value) -> String {
+    if let Some(url) = info.get("url").and_then(Value::as_str) {
+        if !url.trim().is_empty() {
+            return url.to_string();
+        }
+    }
+    if let Some(formats) = info.get("requested_formats").and_then(Value::as_array) {
+        for format in formats {
+            if let Some(url) = format.get("url").and_then(Value::as_str) {
+                if !url.trim().is_empty() {
+                    return url.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// 调用外部 `yt-dlp --dump-single-json` 解析非 B 站链接（禁止通过 `cmd /C` 执行 `.bat/.cmd`，
 /// 强制 `kill_on_drop(true)` 与超时控制，优先读取动态设置 `Settings.extra["ytDlpPath"]`）。
 pub(crate) async fn resolve_via_ytdlp(
@@ -601,6 +620,8 @@ pub(crate) async fn resolve_via_ytdlp(
             "--skip-download",
             "--no-playlist",
             "--no-warnings",
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio/best",
             "--",
             url,
         ]);
@@ -647,11 +668,7 @@ pub(crate) async fn resolve_via_ytdlp(
         .unwrap_or("")
         .to_string();
     let duration = value_to_duration(info.get("duration"));
-    let direct = info
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let direct = ytdlp_direct_url_from_output(&info);
     Ok(json!({
         "title": title,
         "artist": artist,
@@ -913,22 +930,24 @@ pub(crate) async fn fav_items(
     let page = query_i64(&params, "page", 1).max(1);
     let effective = state.effective_settings();
 
-    let outcome = if fetch_all {
+    let outcome: Result<biliwave_core::CollectionItemsPage, CoreError> = if fetch_all {
+        // BW-055：全量拉取透出可选 `truncated` 字段（分页截断/部分失败状态）。
         state
             .bili
-            .fetch_all_collection_items(media_id, kind, upper_mid, &effective)
+            .fetch_all_collection_items_page(media_id, kind, upper_mid, &effective)
             .await
-            .map(|items| biliwave_core::FavItemsPage {
-                items,
-                has_more: false,
-            })
     } else if kind.eq_ignore_ascii_case("season") {
         state
             .bili
             .fetch_season_items(media_id, upper_mid, page, &effective)
             .await
+            .map(Into::into)
     } else {
-        state.bili.fetch_fav_items(media_id, page, &effective).await
+        state
+            .bili
+            .fetch_fav_items(media_id, page, &effective)
+            .await
+            .map(Into::into)
     };
 
     match outcome {

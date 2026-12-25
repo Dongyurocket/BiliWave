@@ -3,6 +3,7 @@ package com.biliwave.android.playback
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
@@ -27,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -36,12 +38,19 @@ import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 /**
  * Custom internal URI scheme for Media3 Timeline entries (`biliwave://track/{trackId}`),
@@ -204,6 +213,7 @@ object StreamResolutionRegistry {
             return size > MAX_ENTRIES
         }
     }
+    private val previewStoredAtEpochSec = HashMap<String, Long>()
     private val forceRefreshPending = mutableSetOf<String>()
     private val listeners = CopyOnWriteArraySet<Listener>()
     /**
@@ -227,12 +237,18 @@ object StreamResolutionRegistry {
     fun put(trackId: String, stream: ResolvedStream, cacheKey: String? = null) {
         synchronized(lock) {
             resolvedByTrack[trackId] = stream
+            if (stream.isPreview) {
+                previewStoredAtEpochSec[trackId] = System.currentTimeMillis() / 1000L
+            } else {
+                previewStoredAtEpochSec.remove(trackId)
+            }
             forceRefreshPending.remove(trackId)
             registerCacheKeyLocked(cacheKey, trackId)
             registerCacheKeyLocked(MediaCacheManager.cacheKeyForTrackId(trackId), trackId)
             if (trackIdByCacheKey.size > MAX_ENTRIES * 4) {
                 val liveIds = resolvedByTrack.keys
                 trackIdByCacheKey.entries.removeAll { it.value !in liveIds }
+                previewStoredAtEpochSec.keys.retainAll(liveIds)
             }
         }
         if (stream.headers.isNotEmpty()) {
@@ -273,17 +289,31 @@ object StreamResolutionRegistry {
         synchronized(lock) {
             if (forceRefreshPending.contains(trackId)) return null
             val cached = resolvedByTrack[trackId] ?: return null
+            if (cached.isPreview) {
+                val storedAt = previewStoredAtEpochSec[trackId] ?: nowEpochSec
+                if (nowEpochSec - storedAt >= PREVIEW_STREAM_IN_MEMORY_TTL_SEC) {
+                    resolvedByTrack.remove(trackId)
+                    previewStoredAtEpochSec.remove(trackId)
+                    return null
+                }
+            }
             if (cached.isExpired(nowEpochSec = nowEpochSec, safetyMarginSec = 120L)) {
                 resolvedByTrack.remove(trackId)
+                previewStoredAtEpochSec.remove(trackId)
                 return null
             }
             return cached
         }
     }
 
+    fun hasPendingForceRefresh(trackId: String): Boolean = synchronized(lock) {
+        forceRefreshPending.contains(trackId)
+    }
+
     fun requestForceRefresh(trackId: String) {
         synchronized(lock) {
             resolvedByTrack.remove(trackId)
+            previewStoredAtEpochSec.remove(trackId)
             forceRefreshPending.add(trackId)
             removeCacheKeysLocked(trackId)
         }
@@ -298,6 +328,7 @@ object StreamResolutionRegistry {
     fun invalidate(trackId: String) {
         synchronized(lock) {
             resolvedByTrack.remove(trackId)
+            previewStoredAtEpochSec.remove(trackId)
             forceRefreshPending.remove(trackId)
             removeCacheKeysLocked(trackId)
         }
@@ -306,10 +337,13 @@ object StreamResolutionRegistry {
     fun clear() {
         synchronized(lock) {
             resolvedByTrack.clear()
+            previewStoredAtEpochSec.clear()
             forceRefreshPending.clear()
             trackIdByCacheKey.clear()
         }
     }
+
+    private const val PREVIEW_STREAM_IN_MEMORY_TTL_SEC = 60L
 
     private fun registerCacheKeyLocked(cacheKey: String?, trackId: String) {
         if (cacheKey.isNullOrBlank() || trackId.isBlank()) return
@@ -344,6 +378,16 @@ class BiliHttpDataSourceFactory(
     private val statsRefreshLock = Any()
     private val pendingCacheKeys = linkedSetOf<String>()
     private var pendingStatsRefreshJob: Job? = null
+
+    /** Cancels background cache-stats refresh jobs when the owning PlaybackService is destroyed (`BW-085`). */
+    fun release() {
+        synchronized(statsRefreshLock) {
+            pendingStatsRefreshJob?.cancel()
+            pendingStatsRefreshJob = null
+            pendingCacheKeys.clear()
+        }
+        statsScope.cancel()
+    }
 
     /**
      * Batch V6 §6.3: incremental single-key cache check replacing full-directory scans on every
@@ -390,30 +434,34 @@ class BiliHttpDataSourceFactory(
         DefaultDataSource.Factory(appContext, DataSource.Factory { perStreamHttp }).createDataSource()
     }
 
+    private fun resolveTrackStream(trackId: String, cacheKey: String?): ResolvedStream {
+        val shouldForceRefresh = StreamResolutionRegistry.consumeForceRefresh(trackId)
+        val cached = if (!shouldForceRefresh) {
+            StreamResolutionRegistry.getValid(trackId)
+        } else {
+            null
+        }
+        val resolved = cached ?: runBlockingWithResolveTimeout(STREAM_RESOLVE_TIMEOUT_MS) {
+            gatewayProvider().resolveAudioStream(trackId, forceRefresh = shouldForceRefresh)
+        }.also { fresh ->
+            StreamResolutionRegistry.put(trackId, fresh, cacheKey = cacheKey)
+        }
+        StreamResolutionRegistry.registerCacheKey(cacheKey, trackId)
+        return resolved
+    }
+
     private val resolvingUpstreamFactory: DataSource.Factory = ResolvingDataSource.Factory(
         streamingHttpFactory,
         object : ResolvingDataSource.Resolver {
             override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
                 val trackId = BiliWaveStreamUri.extractTrackId(dataSpec.uri) ?: return dataSpec
-                val shouldForceRefresh = StreamResolutionRegistry.consumeForceRefresh(trackId)
-                val cached = if (!shouldForceRefresh) {
-                    StreamResolutionRegistry.getValid(trackId)
-                } else {
-                    null
-                }
-
-                val resolved = cached ?: runBlockingWithResolveTimeout(STREAM_RESOLVE_TIMEOUT_MS) {
-                    gatewayProvider().resolveAudioStream(trackId, forceRefresh = shouldForceRefresh)
-                }.also { fresh ->
-                    StreamResolutionRegistry.put(trackId, fresh, cacheKey = dataSpec.key)
-                }
-                StreamResolutionRegistry.registerCacheKey(dataSpec.key, trackId)
+                val resolved = resolveTrackStream(trackId, dataSpec.key)
 
                 if (resolved.url.isBlank()) {
                     throw IOException("解析到空音频流地址")
                 }
 
-                val resolvedUri = Uri.parse(resolved.url)
+                val resolvedUri = resolved.url.toUri()
                 val cacheKey = dataSpec.key ?: MediaCacheManager.cacheKeyForTrackId(trackId)
                 return dataSpec.buildUpon()
                     .setUri(resolvedUri)
@@ -454,7 +502,7 @@ class BiliHttpDataSourceFactory(
                     throw IOException("解析到空音频流地址")
                 }
                 return dataSpec.buildUpon()
-                    .setUri(Uri.parse(resolved.url))
+                    .setUri(resolved.url.toUri())
                     .setKey(MediaCacheManager.cacheKeyForTrackId(previewId))
                     .build()
             }
@@ -468,6 +516,10 @@ class BiliHttpDataSourceFactory(
             previewOnlineSourceFactory = { previewResolvingFactory.createDataSource() },
             isAutoCacheEnabled = { cacheManager.isAutoCacheEnabled() },
             onClosedAfterOnlineRead = { cacheKey -> scheduleIncrementalCacheCheck(cacheKey) },
+            directOnlineSourceFactory = { resolvingUpstreamFactory.createDataSource() },
+            isKeyCachedOnDisk = { key -> cacheManager.isKeyCachedOnDisk(key) },
+            isForceRefreshPending = { trackId -> StreamResolutionRegistry.hasPendingForceRefresh(trackId) },
+            resolveTrackForCachePolicy = { trackId, cacheKey -> resolveTrackStream(trackId, cacheKey) },
         )
     }
 
@@ -504,6 +556,10 @@ class BiliHttpDataSourceFactory(
         private val previewOnlineSourceFactory: () -> DataSource,
         private val isAutoCacheEnabled: () -> Boolean,
         private val onClosedAfterOnlineRead: (cacheKey: String) -> Unit,
+        private val directOnlineSourceFactory: (() -> DataSource)? = null,
+        private val isKeyCachedOnDisk: (cacheKey: String) -> Boolean = { false },
+        private val isForceRefreshPending: (trackId: String) -> Boolean = { false },
+        private val resolveTrackForCachePolicy: ((trackId: String, cacheKey: String?) -> ResolvedStream?)? = null,
     ) : DataSource {
 
         private val transferListeners = mutableListOf<TransferListener>()
@@ -518,9 +574,72 @@ class BiliHttpDataSourceFactory(
         private val previewOnlineSource: DataSource by lazy(LazyThreadSafetyMode.NONE) {
             attachTransferListeners(previewOnlineSourceFactory())
         }
+        private val directOnlineSource: DataSource by lazy(LazyThreadSafetyMode.NONE) {
+            attachTransferListeners((directOnlineSourceFactory ?: cachedOnlineSourceFactory)())
+        }
 
         private var activeSource: DataSource? = null
         private var openedCacheKey: String? = null
+
+        internal enum class StreamRoute {
+            LOCAL,
+            PREVIEW_URI,
+            DIRECT_ONLINE_NO_CACHE,
+            CACHED_ONLINE,
+        }
+
+        internal data class RouteDecision(
+            val route: StreamRoute,
+            val openedCacheKey: String?,
+        )
+
+        internal fun decideRoute(
+            scheme: String?,
+            isPreviewUri: Boolean,
+            trackId: String?,
+            dataSpecKey: String?,
+        ): RouteDecision {
+            val isDirectLocal = scheme == "file" || scheme == "content"
+            val effectiveTrackId = if (!isDirectLocal && !isPreviewUri) trackId else null
+            val resolvedCacheKey = dataSpecKey?.takeIf { it.isNotBlank() }
+                ?: effectiveTrackId?.let { MediaCacheManager.cacheKeyForTrackId(it) }
+
+            // BW-004: When a formal Bilibili track resolves to a paid/VIP trial preview stream
+            // (`resolved.isPreview == true`), bypass `CacheDataSource` completely and stream directly
+            // from upstream `OkHttpStreamDataSource` without writing truncated audio into `SimpleCache`.
+            val isTrialPreviewStream = if (effectiveTrackId != null && directOnlineSourceFactory != null) {
+                val alreadyCachedOffline = !isForceRefreshPending(effectiveTrackId) &&
+                    !resolvedCacheKey.isNullOrBlank() &&
+                    isKeyCachedOnDisk(resolvedCacheKey)
+                if (alreadyCachedOffline) {
+                    false
+                } else {
+                    resolveTrackForCachePolicy?.invoke(effectiveTrackId, resolvedCacheKey)?.isPreview == true
+                }
+            } else {
+                false
+            }
+
+            val route = when {
+                isDirectLocal -> StreamRoute.LOCAL
+                isPreviewUri -> StreamRoute.PREVIEW_URI
+                isTrialPreviewStream -> StreamRoute.DIRECT_ONLINE_NO_CACHE
+                else -> StreamRoute.CACHED_ONLINE
+            }
+            val cacheKeyForStats = if (route == StreamRoute.CACHED_ONLINE && isAutoCacheEnabled()) {
+                resolvedCacheKey
+            } else {
+                null
+            }
+            return RouteDecision(route = route, openedCacheKey = cacheKeyForStats)
+        }
+
+        internal fun sourceForRoute(route: StreamRoute): DataSource = when (route) {
+            StreamRoute.LOCAL -> localSource
+            StreamRoute.PREVIEW_URI -> previewOnlineSource
+            StreamRoute.DIRECT_ONLINE_NO_CACHE -> directOnlineSource
+            StreamRoute.CACHED_ONLINE -> cachedOnlineSource
+        }
 
         private fun attachTransferListeners(source: DataSource): DataSource {
             transferListeners.forEach { source.addTransferListener(it) }
@@ -534,23 +653,16 @@ class BiliHttpDataSourceFactory(
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val scheme = dataSpec.uri.scheme?.lowercase()
-            val isDirectLocal = scheme == "file" || scheme == "content"
-            val isPreview = BiliWaveStreamUri.isPreviewUri(dataSpec.uri)
-            val target = when {
-                isDirectLocal -> localSource
-                isPreview -> previewOnlineSource
-                else -> cachedOnlineSource
-            }
+            val decision = decideRoute(
+                scheme = dataSpec.uri.scheme?.lowercase(),
+                isPreviewUri = BiliWaveStreamUri.isPreviewUri(dataSpec.uri),
+                trackId = BiliWaveStreamUri.extractTrackId(dataSpec.uri),
+                dataSpecKey = dataSpec.key,
+            )
+            val target = sourceForRoute(decision.route)
             activeSource = target
-            // AU-08 / Batch V6: capture the exact cache key for single-key incremental checks.
-            openedCacheKey = if (!isDirectLocal && !isPreview && isAutoCacheEnabled()) {
-                dataSpec.key?.takeIf { it.isNotBlank() }
-                    ?: BiliWaveStreamUri.extractTrackId(dataSpec.uri)
-                        ?.let { MediaCacheManager.cacheKeyForTrackId(it) }
-            } else {
-                null
-            }
+            // AU-08 / Batch V6 / BW-004: capture the exact cache key only for full cacheable tracks.
+            openedCacheKey = decision.openedCacheKey
             return target.open(dataSpec)
         }
 
@@ -600,7 +712,7 @@ class BiliHttpDataSourceFactory(
                 val candidateSpec = if (candidateUrl == primaryUrl) {
                     dataSpec
                 } else {
-                    dataSpec.buildUpon().setUri(Uri.parse(candidateUrl)).build()
+                    dataSpec.buildUpon().setUri(candidateUrl.toUri()).build()
                 }
                 val headers = StreamHeaderRegistry.resolveForUrl(candidateUrl, trackId = trackId)
                 val source = OkHttpStreamDataSource(callFactory)
@@ -638,7 +750,7 @@ class BiliHttpDataSourceFactory(
      * (`Batch V6 §6.3`), eliminating per-stream `HttpURLConnection` TLS handshakes without pulling
      * an extra uncached `media3-datasource-okhttp` Maven artifact.
      */
-    private class OkHttpStreamDataSource(
+    internal class OkHttpStreamDataSource(
         private val callFactory: Call.Factory,
     ) : BaseDataSource(/* isNetwork = */ true), HttpDataSource {
 
@@ -646,6 +758,8 @@ class BiliHttpDataSourceFactory(
             BiliHeaderConstants.defaultStreamHeaders(),
         )
         private var dataSpec: DataSpec? = null
+        @Volatile
+        private var activeCall: Call? = null
         private var response: Response? = null
         private var responseInputStream: InputStream? = null
         private var opened: Boolean = false
@@ -670,7 +784,7 @@ class BiliHttpDataSourceFactory(
             response?.headers?.toMultimap() ?: emptyMap()
 
         override fun getUri(): Uri? =
-            response?.request?.url?.toString()?.let { Uri.parse(it) } ?: dataSpec?.uri
+            response?.request?.url?.toString()?.toUri() ?: dataSpec?.uri
 
         override fun open(dataSpec: DataSpec): Long {
             this.dataSpec = dataSpec
@@ -680,7 +794,7 @@ class BiliHttpDataSourceFactory(
 
             val request = buildOkHttpRequest(dataSpec)
             val execResponse = try {
-                callFactory.newCall(request).execute()
+                executeRequest(request)
             } catch (e: IOException) {
                 throw HttpDataSource.HttpDataSourceException.createForIOException(
                     e,
@@ -841,7 +955,22 @@ class BiliHttpDataSourceFactory(
             }
         }
 
+        internal fun executeRequest(request: Request): Response {
+            val call = callFactory.newCall(request)
+            activeCall = call
+            return try {
+                call.execute()
+            } catch (e: IOException) {
+                activeCall = null
+                throw e
+            }
+        }
+
         private fun closeConnectionQuietly() {
+            // BW-042: abort any in-flight OkHttp call immediately on fast track switches/cancels.
+            val call = activeCall
+            activeCall = null
+            runCatching { call?.cancel() }
             runCatching { responseInputStream?.close() }
             responseInputStream = null
             runCatching { response?.close() }
@@ -852,7 +981,7 @@ class BiliHttpDataSourceFactory(
     companion object {
         const val STREAM_RESOLVE_TIMEOUT_MS = 15_000L
         private const val CACHE_STATS_DEBOUNCE_MS = 350L
-        private val BACKUP_FALLBACK_HTTP_CODES = setOf(403, 404, 410)
+        private val BACKUP_FALLBACK_HTTP_CODES = setOf(403, 404, 410, 429)
 
         /**
          * Process-shared HTTP/2 [OkHttpClient] connection pool reused across all audio streams
@@ -918,8 +1047,8 @@ class BiliHttpDataSourceFactory(
         }
 
         /**
-         * Iterates `[primaryUrl] + backupUrls` on HTTP 403/404/410 CDN failures before surfacing
-         * an error (`AU-05`).
+         * Iterates `[primaryUrl] + backupUrls` on HTTP 403/404/410/429/5xx CDN failures and
+         * connect/timeout network [IOException]s before surfacing an error (`AU-05` / `BW-042`).
          */
         internal fun <R> openWithBackupFallback(
             primaryUrl: String,
@@ -946,12 +1075,39 @@ class BiliHttpDataSourceFactory(
                     lastError = err
                     val hasMore = index + 1 < candidates.size
                     val statusCode = statusCodeExtractor(err)
-                    if (!hasMore || statusCode !in BACKUP_FALLBACK_HTTP_CODES) {
+                    if (!hasMore || !shouldTryBackupCdn(err, statusCode)) {
                         throw err
                     }
                 }
             }
             throw lastError ?: IOException("音频流打开失败")
+        }
+
+        internal fun shouldTryBackupCdn(err: Throwable, statusCode: Int?): Boolean {
+            if (statusCode != null) {
+                return statusCode in BACKUP_FALLBACK_HTTP_CODES || statusCode in 500..599
+            }
+            return isRetryableNetworkIoException(err)
+        }
+
+        internal fun isRetryableNetworkIoException(err: Throwable): Boolean {
+            var cur: Throwable? = err
+            while (cur != null) {
+                when (cur) {
+                    is SocketTimeoutException -> return true
+                    // Explicit thread/call cancellation must NOT waste time probing backup CDNs.
+                    is InterruptedIOException -> return false
+                    is ConnectException,
+                    is UnknownHostException,
+                    is NoRouteToHostException,
+                    is SocketException,
+                    is SSLException,
+                    is EOFException,
+                    -> return true
+                }
+                cur = cur.cause
+            }
+            return false
         }
 
         private fun extractHttpStatusCode(err: Throwable): Int? {

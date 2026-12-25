@@ -42,6 +42,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
@@ -59,6 +60,7 @@ class BiliWavePlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
+    private var dataSourceFactory: BiliHttpDataSourceFactory? = null
     private var bitmapExecutor: ListeningExecutorService? = null
     private var coilBitmapLoader: CoilMediaBitmapLoader? = null
     private var resumptionExecutor: ListeningExecutorService? = null
@@ -74,7 +76,7 @@ class BiliWavePlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        val dataSourceFactory = BiliHttpDataSourceFactory(
+        val factory = BiliHttpDataSourceFactory(
             context = this,
             gatewayProvider = {
                 app.ensureCoreReadyBlocking()
@@ -82,7 +84,8 @@ class BiliWavePlaybackService : MediaSessionService() {
             },
             cacheManager = app.mediaCacheManager,
         )
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        dataSourceFactory = factory
+        val mediaSourceFactory = DefaultMediaSourceFactory(factory)
 
         val player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
@@ -92,6 +95,18 @@ class BiliWavePlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build().apply {
                 repeatMode = Player.REPEAT_MODE_ALL
+                // BW-009: auto-disarm pauseAtEndOfMediaItems once Media3 pauses at end of item,
+                // guaranteeing subsequent tracks never remain permanently stuck pausing at track end.
+                addListener(object : Player.Listener {
+                    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                        if (!playWhenReady &&
+                            reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM &&
+                            pauseAtEndOfMediaItems
+                        ) {
+                            pauseAtEndOfMediaItems = false
+                        }
+                    }
+                })
             }
         exoPlayer = player
 
@@ -143,6 +158,8 @@ class BiliWavePlaybackService : MediaSessionService() {
         mediaSession = null
         exoPlayer?.release()
         exoPlayer = null
+        dataSourceFactory?.release()
+        dataSourceFactory = null
         coilBitmapLoader?.release()
         coilBitmapLoader = null
         bitmapExecutor?.shutdown()
@@ -190,7 +207,6 @@ class BiliWavePlaybackService : MediaSessionService() {
             return super.onCustomCommand(mediaSession, controllerInfo, customCommand, args)
         }
 
-        @Suppress("UNCHECKED_CAST")
         override fun onPlaybackResumption(
             mediaSession: MediaSession,
             controllerInfo: MediaSession.ControllerInfo,
@@ -199,26 +215,27 @@ class BiliWavePlaybackService : MediaSessionService() {
             val executor = resumptionExecutor ?: MoreExecutors.listeningDecorator(
                 Executors.newSingleThreadExecutor(),
             ).also { resumptionExecutor = it }
-            return (executor.submit(Callable {
-                runCatching {
-                    app.ensureCoreReadyBlocking()
-                    val ready = app.initState.value as? CoreInitState.Ready
-                        ?: return@Callable null
-                    val tracks = ready.initialSnapshot?.tracks ?: return@Callable null
-                    val progressStore = app.collectionProgressStore
-                    progressStore.ensureLoaded()
-                    app.playbackController.buildResumptionMediaItems(tracks) { track ->
-                        val collectionKey = LibraryCollectionGrouper.groupKeyForTrack(track)
-                        val progress = collectionKey?.let { progressStore.getProgress(it) }
-                            ?: progressStore.getProgress("track:${track.id}")
-                        if (progress != null && progress.lastTrackId == track.id && !progress.completed) {
-                            progress.lastPositionMs
-                        } else {
-                            0L
-                        }
+            return submitPlaybackResumption(executor) {
+                app.ensureCoreReadyBlocking()
+                if (app.initState.value !is CoreInitState.Ready) return@submitPlaybackResumption null
+                // BW-040: load fresh library tracks rather than any stale cold-start snapshot.
+                val tracks = runCatching { runBlocking { app.gateway.loadLibrary() }.tracks }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: return@submitPlaybackResumption null
+                val progressStore = app.collectionProgressStore
+                progressStore.ensureLoaded()
+                app.playbackController.buildResumptionMediaItems(tracks) { track ->
+                    val collectionKey = LibraryCollectionGrouper.groupKeyForTrack(track)
+                    val progress = collectionKey?.let { progressStore.getProgress(it) }
+                        ?: progressStore.getProgress("track:${track.id}")
+                    if (progress != null && progress.lastTrackId == track.id && !progress.completed) {
+                        progress.lastPositionMs
+                    } else {
+                        0L
                     }
-                }.getOrNull()
-            })) as ListenableFuture<MediaSession.MediaItemsWithStartPosition>
+                }
+            }
         }
     }
 
@@ -434,5 +451,18 @@ class BiliWavePlaybackService : MediaSessionService() {
                     AUDIO_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
                 )
                 .build()
+
+        /**
+         * Submits a Media3 playback-resumption lookup and fails the returned [ListenableFuture]
+         * with [UnsupportedOperationException] whenever nothing can be resumed (`BW-040`),
+         * avoiding unsafe `null` casts into `MediaItemsWithStartPosition`.
+         */
+        internal fun submitPlaybackResumption(
+            executor: ListeningExecutorService,
+            loader: () -> MediaSession.MediaItemsWithStartPosition?,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
+            executor.submit(Callable {
+                loader() ?: throw UnsupportedOperationException("暂无可恢复的播放队列")
+            })
     }
 }

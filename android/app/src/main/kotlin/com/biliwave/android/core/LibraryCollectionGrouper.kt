@@ -23,10 +23,16 @@ object LibraryCollectionGrouper {
     private const val MIN_COMMON_PREFIX_LENGTH = 4
 
     private val TRAILING_EPISODE_MARKER_REGEX = Regex(
-        """[\s\-–—_·/|｜：:（(\[【,，、]+(?:第\d*|[Pp]\d*|[Ee][Pp]\.?\d*|\d+)$""",
+        """[\s\-–—_·/|｜：:（(\[【,，、.。~～]+(?:第\d*|[Pp]\d*|[Ee][Pp]\.?\d*|\d+)$""",
+    )
+    private val TRAILING_EPISODE_WORD_REGEX = Regex(
+        """[\s·:：\-–—_|｜/、,，.。~～]*[第集期章话节Pp]\s*$""",
     )
     private val TRAILING_SEPARATORS_REGEX = Regex(
-        """[\s\-–—_·/|｜：:（(\[【,，、]+$""",
+        """[\s\-–—_·/|｜：:（(\[【,，、.。~～]+$""",
+    )
+    private val LEADING_PART_NOISE_REGEX = Regex(
+        """^(?:\s*[Pp]\s*\d{1,4}\s*[·:：\-–—_|｜.．、]?\s*|\s*第\s*\d{1,4}\s*[集期章话节]\s*[·:：\-–—_|｜.．、]?\s*)+""",
     )
     private val CLEAN_TITLE_TAGS_REGEX = Regex(
         """(?i)【[^】]*】|\[[^\]]*\]""",
@@ -38,9 +44,9 @@ object LibraryCollectionGrouper {
     /**
      * Computes the candidate collection grouping key for [track], or `null` if it never groups.
      *
-     * Priority:
+     * Priority (aligned with `biliwave-core::collections::collection_group_key`, `BW-021`/`BW-053`):
      * 1. Non-blank `collectionId` -> `"col:<collectionId>"`
-     * 2. Chapter split (`isChapter == true` with non-blank `bvid`) -> `"chapter:<bvid>"`
+     * 2. Chapter split (`isChapter == true`) -> `"chapter:<cacheKey>"` (falling back to `bvid` when `cacheKey` is absent)
      * 3. Bilibili non-chapter track with non-blank `bvid` -> `"bvid:<bvid>"`
      * 4. All other tracks (e.g. local audio without `collectionId`) -> `null`
      */
@@ -50,10 +56,13 @@ object LibraryCollectionGrouper {
             return "$PREFIX_CUSTOM$customId"
         }
         val bvid = track.bvid.trim()
-        if (track.isChapter == true && bvid.isNotEmpty()) {
-            return "$PREFIX_CHAPTER$bvid"
+        if (track.isChapter == true) {
+            val chapterKey = track.cacheKey?.trim()?.takeIf { it.isNotEmpty() }
+                ?: bvid.takeIf { it.isNotEmpty() }
+                ?: return null
+            return "$PREFIX_CHAPTER$chapterKey"
         }
-        if (track.source == "bilibili" && bvid.isNotEmpty() && track.isChapter != true) {
+        if (track.source == "bilibili" && bvid.isNotEmpty()) {
             return "$PREFIX_MULTI_PART$bvid"
         }
         return null
@@ -125,7 +134,7 @@ object LibraryCollectionGrouper {
             LibraryCollectionKind.MULTI_PART,
             LibraryCollectionKind.CUSTOM,
             -> tracks.sortedWith(
-                compareBy<TrackItem>({ it.page }, { it.addedAt }, { it.id }),
+                compareBy<TrackItem>({ it.page }, { it.addedAt }, { it.trimStart }, { it.id }),
             )
         }
         return if (reversed) forward.reversed() else forward
@@ -442,25 +451,32 @@ object LibraryCollectionGrouper {
         }
         var prefix = first.substring(0, prefixLen)
 
-        // If LCP cut through the middle of a number (e.g. "Book_01" vs "Book_02" -> "Book_0"),
-        // trim the split trailing digits so only intact title text remains.
-        if (prefix.isNotEmpty() && prefix.last().isDigit() &&
-            titles.any { it.length > prefixLen && it[prefixLen].isDigit() }
+        // If LCP cut through the middle of an ASCII number (e.g. "Book_01" vs "Book_02" -> "Book_0"),
+        // trim the split trailing ASCII digits so only intact title text remains.
+        if (prefix.isNotEmpty() && prefix.last() in '0'..'9' &&
+            titles.any { it.length > prefixLen && it[prefixLen] in '0'..'9' }
         ) {
-            prefix = prefix.trimEnd { it.isDigit() }
+            prefix = prefix.trimEnd { it in '0'..'9' }
         }
 
-        // Trim trailing episode prefix markers after a separator (e.g. " - 第", " - P0", "_01").
+        // Align with `biliwave-core::collections::longest_common_prefix_title` (`BW-053`):
+        // trim trailing episode marker, separators, trailing episode word, and final separators.
         prefix = TRAILING_EPISODE_MARKER_REGEX.replace(prefix, "")
-        // Trim trailing separator characters (- _ · / | ： : （ ( etc.).
+        prefix = TRAILING_SEPARATORS_REGEX.replace(prefix, "")
+        if (TRAILING_EPISODE_WORD_REGEX.containsMatchIn(prefix)) {
+            prefix = TRAILING_EPISODE_WORD_REGEX.replace(prefix, "")
+        }
         prefix = TRAILING_SEPARATORS_REGEX.replace(prefix, "").trim()
 
-        return prefix.takeIf { it.length >= MIN_COMMON_PREFIX_LENGTH }
+        return prefix.takeIf { it.codePointCount(0, it.length) >= MIN_COMMON_PREFIX_LENGTH }
     }
 
     private fun cleanSingleTrackTitle(rawTitle: String): String {
-        val withoutTags = CLEAN_TITLE_TAGS_REGEX.replace(rawTitle, "")
+        val trimmed = rawTitle.trim()
+        if (trimmed.isEmpty()) return ""
+        val withoutPart = LEADING_PART_NOISE_REGEX.replace(trimmed, "")
+        val withoutTags = CLEAN_TITLE_TAGS_REGEX.replace(withoutPart, "")
         val cleaned = EDGE_SEPARATORS_REGEX.replace(withoutTags, "").trim()
-        return if (cleaned.isNotEmpty()) cleaned else rawTitle.trim()
+        return if (cleaned.isNotEmpty()) cleaned else trimmed
     }
 }

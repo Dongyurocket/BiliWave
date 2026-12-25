@@ -160,6 +160,7 @@ struct TrayMenuHandles {
 #[derive(Default)]
 pub struct TrayMenuState {
     handles: Mutex<Option<TrayMenuHandles>>,
+    last_playback: Mutex<Option<(String, String, bool)>>,
 }
 
 impl TrayMenuState {
@@ -176,6 +177,20 @@ impl TrayMenuState {
                 let _ = handles.play_pause_item.set_text(play_pause_text);
             }
         }
+    }
+
+    fn set_last_playback(&self, title: &str, artist: &str, is_playing: bool) {
+        if let Ok(mut guard) = self.last_playback.lock() {
+            *guard = Some((title.to_string(), artist.to_string(), is_playing));
+        }
+    }
+
+    fn last_playback_tooltip(&self) -> Option<String> {
+        self.last_playback.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|(title, artist, is_playing)| format_tray_tooltip(title, artist, *is_playing))
+        })
     }
 }
 
@@ -241,7 +256,21 @@ pub fn update_tray_playback(app: &AppHandle<Wry>, title: &str, artist: &str, is_
 
     if let Some(menu_state) = app.try_state::<TrayMenuState>() {
         menu_state.update_labels(&now_playing, play_pause);
+        menu_state.set_last_playback(title, artist, is_playing);
     }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+/// 恢复“当前在播曲目”的托盘提示（首次最小化提示覆盖后，重新显示主窗口时调用，`BW-067`）。
+pub fn restore_tray_playback_tooltip<R: Runtime>(app: &AppHandle<R>) {
+    let Some(menu_state) = app.try_state::<TrayMenuState>() else {
+        return;
+    };
+    let tooltip = menu_state
+        .last_playback_tooltip()
+        .unwrap_or_else(|| "BiliWave".to_string());
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(tooltip));
     }
@@ -272,6 +301,15 @@ pub fn tray_minimized_hint_message_for_os(is_macos: bool) -> &'static str {
         "BiliWave 已最小化到顶部菜单栏继续后台播放，点击菜单栏图标或程序坞图标可恢复主界面。"
     } else {
         "BiliWave 已最小化到系统托盘继续后台播放，点击右下角托盘图标可恢复主界面。"
+    }
+}
+
+/// 首次最小化后的托盘提示文案（macOS 为「菜单栏」、Windows 为「系统托盘」，`BW-067`）。
+pub fn tray_minimized_tooltip_for_os(is_macos: bool) -> &'static str {
+    if is_macos {
+        "BiliWave · 已最小化到菜单栏继续后台播放"
+    } else {
+        "BiliWave · 已最小化到系统托盘继续后台播放"
     }
 }
 
@@ -375,7 +413,9 @@ pub fn handle_window_close_requested<R: Runtime>(window: &Window<R>, api: &Close
                 tray_minimized_hint_message_for_os(cfg!(target_os = "macos")),
             );
             if let Some(tray) = app.tray_by_id(TRAY_ID) {
-                let _ = tray.set_tooltip(Some("BiliWave · 已最小化到托盘继续后台播放"));
+                let _ = tray.set_tooltip(Some(tray_minimized_tooltip_for_os(cfg!(
+                    target_os = "macos"
+                ))));
             }
         }
     } else {
@@ -391,6 +431,7 @@ pub fn show_and_focus_main_window<R: Runtime>(app: &AppHandle<R>) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+    restore_tray_playback_tooltip(app);
 }
 
 /// Toggles visibility of the main window from the system tray.
@@ -404,6 +445,7 @@ pub fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
+            restore_tray_playback_tooltip(app);
         }
     }
 }
@@ -537,5 +579,7 @@ mod tests {
         assert!(!tray_shows_menu_on_left_click_for_os(false));
         assert!(tray_minimized_hint_message_for_os(true).contains("菜单栏"));
         assert!(tray_minimized_hint_message_for_os(false).contains("系统托盘"));
+        assert!(tray_minimized_tooltip_for_os(true).contains("菜单栏"));
+        assert!(tray_minimized_tooltip_for_os(false).contains("系统托盘"));
     }
 }

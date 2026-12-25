@@ -19,6 +19,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -37,6 +38,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
@@ -69,19 +72,27 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -96,7 +107,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -104,6 +119,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.biliwave.android.playback.BiliImageHeaders
@@ -641,6 +658,7 @@ fun BiliWaveSearchBar(
     onClear: () -> Unit = { onValueChange("") },
     showSearchActionButton: Boolean = false,
     searchEnabled: Boolean = true,
+    focusRequester: FocusRequester? = null,
 ) {
     val palette = BiliWaveTheme.colors
     val keyboard = LocalSoftwareKeyboardController.current
@@ -697,8 +715,11 @@ fun BiliWaveSearchBar(
                 BasicTextField(
                     value = value,
                     onValueChange = onValueChange,
+                    enabled = searchEnabled,
                     singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.textPrimary),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                        color = if (searchEnabled) palette.textPrimary else palette.textMuted,
+                    ),
                     cursorBrush = SolidColor(palette.brandPrimary),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(
@@ -706,18 +727,26 @@ fun BiliWaveSearchBar(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(
+                            if (focusRequester != null) {
+                                Modifier.focusRequester(focusRequester)
+                            } else {
+                                Modifier
+                            },
+                        )
                         .onFocusChanged { focused = it.isFocused },
                 )
             }
             if (value.isNotEmpty()) {
                 IconButton(
                     onClick = onClear,
+                    enabled = searchEnabled,
                     modifier = Modifier.size(BiliWaveSpacing.MinTouchTarget),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "清空搜索词",
-                        tint = palette.textSecondary,
+                        tint = if (searchEnabled) palette.textSecondary else palette.textMuted.copy(alpha = 0.45f),
                         modifier = Modifier.size(18.dp),
                     )
                 }
@@ -1209,6 +1238,7 @@ fun MediaCoverBox(
     modifier: Modifier = Modifier,
     durationLabel: String? = null,
     isPlaying: Boolean = false,
+    isAudioPlaying: Boolean = true,
     showCornerPlayBadge: Boolean = false,
     enableCrossfade: Boolean = false,
     topCornersOnly: Boolean = false,
@@ -1216,9 +1246,12 @@ fun MediaCoverBox(
 ) {
     val context = LocalContext.current
     val palette = BiliWaveTheme.colors
-    val normalizedUrl = remember(coverUrl) { BiliImageHeaders.normalizeImageUrl(coverUrl) }
     val sizePx = with(LocalDensity.current) {
         if (showCornerPlayBadge || topCornersOnly) 210.dp.roundToPx() else 76.dp.roundToPx()
+    }
+    val heightPx = (sizePx * 0.625f).toInt().coerceAtLeast(1)
+    val normalizedUrl = remember(coverUrl, sizePx, heightPx) {
+        BiliImageHeaders.normalizeImageUrl(coverUrl, sizePx, heightPx)
     }
     val shape = if (topCornersOnly) {
         RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius)
@@ -1246,10 +1279,10 @@ fun MediaCoverBox(
             modifier = Modifier.size(22.dp),
         )
         if (normalizedUrl != null) {
-            val request = remember(context, normalizedUrl, sizePx, enableCrossfade) {
+            val request = remember(context, normalizedUrl, sizePx, heightPx, enableCrossfade) {
                 ImageRequest.Builder(context)
                     .data(normalizedUrl)
-                    .size(sizePx, (sizePx * 0.625f).toInt().coerceAtLeast(1))
+                    .size(sizePx, heightPx)
                     .crossfade(if (enableCrossfade) 180 else 0)
                     .build()
             }
@@ -1294,7 +1327,7 @@ fun MediaCoverBox(
         if (isPlaying) {
             PlayingEqualizerOverlay(
                 cornerRadius = if (topCornersOnly) 0.dp else cornerRadius,
-                isPlaying = true,
+                isPlaying = isAudioPlaying,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -1362,6 +1395,7 @@ fun BiliWaveFeaturedMediaCard(
     isImporting: Boolean = false,
     onMore: (() -> Unit)? = null,
     multiPartLabel: String? = null,
+    isAudioPlaying: Boolean = true,
 ) {
     val palette = BiliWaveTheme.colors
     val haptics = rememberBiliWaveHaptics()
@@ -1393,6 +1427,7 @@ fun BiliWaveFeaturedMediaCard(
                 durationLabel = durationLabel,
                 multiPartLabel = multiPartLabel,
                 isPlaying = isPlaying,
+                isAudioPlaying = isAudioPlaying,
                 showCornerPlayBadge = false,
                 topCornersOnly = true,
                 modifier = Modifier
@@ -1487,6 +1522,7 @@ fun BiliWaveMediaRow(
     onToggleSelect: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    isAudioPlaying: Boolean = true,
 ) {
     val palette = BiliWaveTheme.colors
     val haptics = rememberBiliWaveHaptics()
@@ -1540,6 +1576,7 @@ fun BiliWaveMediaRow(
                 contentDescription = title,
                 durationLabel = durationLabel,
                 isPlaying = isPlaying,
+                isAudioPlaying = isAudioPlaying,
                 modifier = Modifier.size(width = 76.dp, height = 48.dp),
             )
             Spacer(modifier = Modifier.width(12.dp))
@@ -1626,18 +1663,111 @@ fun BiliWaveMediaRow(
     }
 }
 
-/** 7. 统一底部抽屉容器：`surfaceBase` + `24dp` 顶角 + 居中 `36×4dp` 拖拽条 + 统一 `scrimMedium`。 */
+/**
+ * Tracks active modal bottom sheet tokens and bridges the single global `uiEvents` toast notice
+ * into the topmost [BiliWaveModalSheet] Dialog Window (`BW-043`) without recomposing root screens.
+ */
+@Stable
+class SheetOverlayFeedbackController(
+    val noticeState: State<ToastNotice?>,
+    val onDismiss: () -> Unit,
+    val onAction: (Long) -> Unit,
+) {
+    private var nextToken = 0
+    private val openTokens = mutableStateListOf<Int>()
+
+    val hasActiveSheet: Boolean
+        get() = openTokens.isNotEmpty()
+
+    fun registerSheet(): Int {
+        val token = ++nextToken
+        openTokens.add(token)
+        return token
+    }
+
+    fun unregisterSheet(token: Int) {
+        openTokens.remove(token)
+    }
+
+    fun isTopmostSheet(token: Int): Boolean = openTokens.lastOrNull() == token
+}
+
+val LocalSheetOverlayFeedback = staticCompositionLocalOf<SheetOverlayFeedbackController?> { null }
+
+/**
+ * Inline error banner for forms inside bottom sheets (`BW-043`), ensuring validation and network
+ * failures stay directly visible inside the sheet Dialog Window above the IME.
+ */
+@Composable
+fun BiliWaveInlineErrorBanner(
+    message: String?,
+    modifier: Modifier = Modifier,
+) {
+    val clean = message?.trim().orEmpty()
+    if (clean.isEmpty()) return
+    val palette = BiliWaveTheme.colors
+    Surface(
+        shape = RoundedCornerShape(BiliWaveRadius.Sm),
+        color = palette.accentError.copy(alpha = if (palette.isDark) 0.14f else 0.10f),
+        border = BorderStroke(0.75.dp, palette.accentError.copy(alpha = 0.45f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Assertive },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = palette.accentError,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = clean,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.accentError,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+/**
+ * 7. 统一底部抽屉容器：`surfaceBase` + `24dp` 顶角 + 居中 `36×4dp` 拖拽条 + 统一 `scrimMedium`。
+ * - `BW-086`: 施加 `Modifier.statusBarsPadding()` 避免全高抽屉侵入系统状态栏；
+ * - `BW-087`: 同步 Dialog Window 的状态栏/导航栏明暗图标，根治浅色系统+深色 App 状态栏图标不可见；
+ * - `BW-043`: 内置顶层浮层反馈槽，确保抽屉内触发的 Toast 不被 Dialog Window 遮挡。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BiliWaveModalSheet(
     onDismissRequest: () -> Unit,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    overlayFeedback: (@Composable BoxScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
+    val feedbackController = LocalSheetOverlayFeedback.current
+    val sheetToken = remember(feedbackController) { mutableIntStateOf(0) }
+    if (feedbackController != null) {
+        DisposableEffect(feedbackController) {
+            val token = feedbackController.registerSheet()
+            sheetToken.intValue = token
+            onDispose {
+                feedbackController.unregisterSheet(token)
+            }
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
         shape = RoundedCornerShape(topStart = BiliWaveRadius.Lg, topEnd = BiliWaveRadius.Lg),
         containerColor = palette.surfaceBase,
         contentColor = palette.textPrimary,
@@ -1657,7 +1787,41 @@ fun BiliWaveModalSheet(
                 )
             }
         },
-        content = content,
+        content = {
+            // BW-087: synchronize status & nav bar icon polarity with BiliWave's effective theme.
+            val view = LocalView.current
+            val isDark = palette.isDark
+            SideEffect {
+                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+                if (dialogWindow != null) {
+                    WindowInsetsControllerCompat(dialogWindow, view).apply {
+                        isAppearanceLightStatusBars = !isDark
+                        isAppearanceLightNavigationBars = !isDark
+                    }
+                }
+            }
+
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth(), content = content)
+                if (overlayFeedback != null) {
+                    overlayFeedback()
+                } else if (feedbackController != null) {
+                    val notice = if (feedbackController.isTopmostSheet(sheetToken.intValue)) {
+                        feedbackController.noticeState.value
+                    } else {
+                        null
+                    }
+                    BiliWaveToastBanner(
+                        notice = notice,
+                        onDismiss = feedbackController.onDismiss,
+                        onAction = feedbackController.onAction,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        },
     )
 }
 
@@ -1864,16 +2028,18 @@ fun DrawerQuickActionTile(
     icon: ImageVector,
     tint: Color,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val palette = BiliWaveTheme.colors
     val shape = RoundedCornerShape(BiliWaveRadius.Sm)
+    val contentAlpha = if (enabled) 1f else 0.38f
     Column(
         modifier = modifier
             .heightIn(min = 56.dp)
             .clip(shape)
             .background(palette.surfaceRecessed)
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(vertical = 10.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -1881,14 +2047,14 @@ fun DrawerQuickActionTile(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = tint,
+            tint = tint.copy(alpha = tint.alpha * contentAlpha),
             modifier = Modifier.size(20.dp),
         )
         Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = palette.textPrimary,
+            color = palette.textPrimary.copy(alpha = contentAlpha),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

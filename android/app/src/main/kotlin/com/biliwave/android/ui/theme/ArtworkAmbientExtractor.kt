@@ -1,9 +1,9 @@
 package com.biliwave.android.ui.theme
 
 import android.graphics.Bitmap
-import android.os.Build
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import androidx.core.graphics.scale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -163,9 +163,7 @@ object ArtworkAmbientExtractor {
         var softwareCopy: Bitmap? = null
         var scaled: Bitmap? = null
         return try {
-            val readable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                source.config == Bitmap.Config.HARDWARE
-            ) {
+            val readable = if (source.config == Bitmap.Config.HARDWARE) {
                 source.copy(Bitmap.Config.ARGB_8888, false)?.also { softwareCopy = it } ?: return null
             } else {
                 source
@@ -173,7 +171,7 @@ object ArtworkAmbientExtractor {
             val target = if (readable.width == SAMPLE_DIMENSION && readable.height == SAMPLE_DIMENSION) {
                 readable
             } else {
-                Bitmap.createScaledBitmap(readable, SAMPLE_DIMENSION, SAMPLE_DIMENSION, true)
+                readable.scale(SAMPLE_DIMENSION, SAMPLE_DIMENSION)
                     .also { if (it !== readable) scaled = it }
             }
             val pixels = IntArray(target.width * target.height)

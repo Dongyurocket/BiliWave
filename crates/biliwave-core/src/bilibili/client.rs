@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,9 +22,9 @@ use super::{
     api_url, extract_batch_video_inputs, extract_collection_ref_local, is_pure_music_item,
     matches_search_query, normalize_bili_http_url, normalize_bili_media_url, parse_chapters,
     parse_duration_str, pick_audio_stream, qn_label, re_short_link, string_params, truthy_string,
-    AudioStreamInfo, BiliVideoItem, ChapterTimeline, CollectionLinkKind, FavFolder, FavItemsPage,
-    ParsedCollectionRef, ParsedVideoRef, QualityOption, RecommendResult, ResolveResult,
-    ResolvedItem, ResolvedSeason, SearchResult, VideoStreamInfo,
+    AudioStreamInfo, BiliVideoItem, ChapterTimeline, CollectionItemsPage, CollectionLinkKind,
+    FavFolder, FavItemsPage, ParsedCollectionRef, ParsedVideoRef, QualityOption, RecommendResult,
+    ResolveResult, ResolvedItem, ResolvedSeason, SearchResult, VideoStreamInfo,
 };
 
 /// B 站请求默认 User-Agent（与基线桌面 Chrome UA 一致）。
@@ -451,21 +451,45 @@ struct CachedBuvid {
     is_real: bool,
 }
 
-struct BuvidCache {
+/// B 站 SPI 真实设备指纹（`buvid3` / `buvid4`）进程内共享缓存（`BW-015`）。
+///
+/// 由 `BiliClient`、`LyricsService` 与音视频拉流头共同复用，仅进程内有效、不落盘；
+/// 调试输出脱敏，不打印指纹明文。
+pub struct BuvidCache {
     inner: std::sync::Mutex<Option<CachedBuvid>>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
+impl Default for BuvidCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for BuvidCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let valid = self.get_valid().is_some();
+        f.debug_struct("BuvidCache")
+            .field("valid", &valid)
+            .finish()
+    }
+}
+
 impl BuvidCache {
-    fn new() -> Self {
+    /// 创建空的 SPI 设备指纹缓存。
+    pub fn new() -> Self {
         Self {
             inner: std::sync::Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn get_valid(&self) -> Option<(Option<String>, Option<String>, Option<String>)> {
-        let guard = self.inner.lock().ok()?;
+    /// 读取仍在有效期内的指纹三元组 `(spi_buvid3, spi_buvid4, fallback_buvid3)`。
+    pub fn get_valid(&self) -> Option<(Option<String>, Option<String>, Option<String>)> {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let entry = guard.as_ref()?;
         let ttl = if entry.is_real {
             BUVID_CACHE_TTL
@@ -489,6 +513,123 @@ impl BuvidCache {
         };
         *guard = Some(entry);
     }
+
+    /// 懒加载并单飞缓存 B 站 `/x/frontend/finger/spi` 颁发的真实 `buvid3`/`buvid4`。
+    pub async fn resolve_or_fetch(
+        &self,
+        http: &reqwest::Client,
+        api_base: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        if let Some(cached) = self.get_valid() {
+            return cached;
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if let Some(cached) = self.get_valid() {
+            return cached;
+        }
+        let url = api_url(api_base, "/x/frontend/finger/spi");
+        let base_headers = BiliHeaders::default_headers();
+        let fetched = async {
+            let mut request = http
+                .get(&url)
+                .header(reqwest::header::USER_AGENT, &base_headers.user_agent)
+                .header(reqwest::header::REFERER, &base_headers.referer)
+                .header(reqwest::header::ORIGIN, &base_headers.origin)
+                .header(reqwest::header::ACCEPT, BILI_ACCEPT)
+                .header(reqwest::header::ACCEPT_LANGUAGE, BILI_ACCEPT_LANGUAGE)
+                .timeout(SPI_REQUEST_TIMEOUT);
+            if !base_headers.cookie.is_empty() {
+                request = request.header(reqwest::header::COOKIE, &base_headers.cookie);
+            }
+            let response = request.send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let payload: Value = response.json().await.ok()?;
+            if payload.get("code").map(|v| json_to_i64(Some(v))) != Some(0) {
+                return None;
+            }
+            let data = payload.get("data")?;
+            let b3 = data
+                .get("b_3")
+                .and_then(Value::as_str)
+                .map(sanitize_cookie_component)
+                .filter(|v| !v.is_empty())?;
+            let b4 = data
+                .get("b_4")
+                .and_then(Value::as_str)
+                .map(sanitize_cookie_component)
+                .filter(|v| !v.is_empty());
+            Some((b3, b4))
+        }
+        .await;
+
+        if let Some((b3, b4)) = fetched {
+            self.store(CachedBuvid {
+                buvid3: b3.clone(),
+                buvid4: b4.clone(),
+                fetched_at: Instant::now(),
+                is_real: true,
+            });
+            (Some(b3), b4, None)
+        } else {
+            let synthetic = format!("{}infoc", uuid::Uuid::new_v4());
+            self.store(CachedBuvid {
+                buvid3: synthetic.clone(),
+                buvid4: None,
+                fetched_at: Instant::now(),
+                is_real: false,
+            });
+            (None, None, Some(synthetic))
+        }
+    }
+
+    /// 构造带共享 SPI `buvid3`/`buvid4` 的 B 站请求头（缺失时自动单飞拉取 SPI）。
+    pub async fn request_headers(
+        &self,
+        http: &reqwest::Client,
+        api_base: &str,
+        settings: &Settings,
+    ) -> BiliHeaders {
+        let (spi_b3, spi_b4, fallback_b3) = self.resolve_or_fetch(http, api_base).await;
+        build_request_headers_with_buvids(
+            settings,
+            spi_b3.as_deref(),
+            spi_b4.as_deref(),
+            fallback_b3.as_deref(),
+        )
+    }
+
+    /// 同步构造请求头：仅使用当前已缓存的 SPI 指纹（未命中时回退 `settings.buvid3`）。
+    pub fn request_headers_cached(&self, settings: &Settings) -> BiliHeaders {
+        if let Some((spi_b3, spi_b4, fallback_b3)) = self.get_valid() {
+            build_request_headers_with_buvids(
+                settings,
+                spi_b3.as_deref(),
+                spi_b4.as_deref(),
+                fallback_b3.as_deref(),
+            )
+        } else {
+            build_request_headers(settings)
+        }
+    }
+}
+
+/// UP 主空间投稿检索参数（`BW-092`）。
+#[derive(Debug, Clone)]
+pub struct SpaceVideosQuery<'a> {
+    /// UP 主 mid。
+    pub mid: i64,
+    /// 可选搜索关键词。
+    pub keyword: &'a str,
+    /// 页码。
+    pub page: i64,
+    /// 排序方式（`click` / `pubdate`）。
+    pub order: &'a str,
+    /// 每页条数。
+    pub page_size: i64,
+    /// 是否来自优先聚合 UP。
+    pub is_priority: bool,
 }
 
 struct UpBatchOutcome {
@@ -549,12 +690,22 @@ impl BiliClient {
         endpoints: BiliEndpoints,
         wbi_cache: Arc<WbiKeyCache>,
     ) -> Self {
+        Self::from_shared_with_buvid(http, endpoints, wbi_cache, Arc::new(BuvidCache::new()))
+    }
+
+    /// 使用共享的 `reqwest::Client`、`Arc<WbiKeyCache>` 与 `Arc<BuvidCache>` 创建客户端（`BW-015`）。
+    pub fn from_shared_with_buvid(
+        http: reqwest::Client,
+        endpoints: BiliEndpoints,
+        wbi_cache: Arc<WbiKeyCache>,
+        buvid_cache: Arc<BuvidCache>,
+    ) -> Self {
         Self {
             http,
             endpoints,
             wbi_cache,
             stream_url_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            buvid_cache: Arc::new(BuvidCache::new()),
+            buvid_cache,
         }
     }
 
@@ -576,6 +727,21 @@ impl BiliClient {
     /// 获取可共享的 `Arc<WbiKeyCache>` 句柄（便于注入 `LyricsService::from_shared`）。
     pub fn shared_wbi_cache(&self) -> Arc<WbiKeyCache> {
         Arc::clone(&self.wbi_cache)
+    }
+
+    /// 获取可共享的 `Arc<BuvidCache>` 句柄（便于注入 `LyricsService` 与桌面/移动端拉流头，`BW-015`）。
+    pub fn shared_buvid_cache(&self) -> Arc<BuvidCache> {
+        Arc::clone(&self.buvid_cache)
+    }
+
+    /// 异步构造携带共享 SPI `buvid3`/`buvid4` 的 B 站请求头（供 `biliwave-server` 与 `biliwave-ffi` 拉流复用，`BW-015`）。
+    pub async fn request_headers_for(&self, settings: &Settings) -> BiliHeaders {
+        self.request_headers(settings).await
+    }
+
+    /// 同步构造携带当前已缓存 SPI 指纹的 B 站请求头（不触发网络请求）。
+    pub fn request_headers_cached(&self, settings: &Settings) -> BiliHeaders {
+        self.buvid_cache.request_headers_cached(settings)
     }
 
     /// 清空流地址进程内缓存（登录、登出或 Cookie 变化后调用）。
@@ -624,77 +790,11 @@ impl BiliClient {
         request
     }
 
-    /// 懒加载并单飞缓存 B 站 `/x/frontend/finger/spi` 颁发的真实 `buvid3`/`buvid4`。
-    ///
-    /// SPI 拉取失败时回退为进程内合成 `buvid3` 并进入短暂冷却，不阻塞业务请求。
-    async fn resolve_spi_buvids(&self) -> (Option<String>, Option<String>, Option<String>) {
-        if let Some(cached) = self.buvid_cache.get_valid() {
-            return cached;
-        }
-        let _guard = self.buvid_cache.refresh_lock.lock().await;
-        if let Some(cached) = self.buvid_cache.get_valid() {
-            return cached;
-        }
-        let url = api_url(&self.endpoints.api_base, "/x/frontend/finger/spi");
-        let base_headers = BiliHeaders::default_headers();
-        let fetched = async {
-            let response = self
-                .apply_headers(self.http.get(&url), &base_headers)
-                .timeout(SPI_REQUEST_TIMEOUT)
-                .send()
-                .await
-                .ok()?;
-            if !response.status().is_success() {
-                return None;
-            }
-            let payload: Value = response.json().await.ok()?;
-            if payload.get("code").map(|v| json_to_i64(Some(v))) != Some(0) {
-                return None;
-            }
-            let data = payload.get("data")?;
-            let b3 = data
-                .get("b_3")
-                .and_then(Value::as_str)
-                .map(sanitize_cookie_component)
-                .filter(|v| !v.is_empty())?;
-            let b4 = data
-                .get("b_4")
-                .and_then(Value::as_str)
-                .map(sanitize_cookie_component)
-                .filter(|v| !v.is_empty());
-            Some((b3, b4))
-        }
-        .await;
-
-        if let Some((b3, b4)) = fetched {
-            self.buvid_cache.store(CachedBuvid {
-                buvid3: b3.clone(),
-                buvid4: b4.clone(),
-                fetched_at: Instant::now(),
-                is_real: true,
-            });
-            (Some(b3), b4, None)
-        } else {
-            let synthetic = format!("{}infoc", uuid::Uuid::new_v4());
-            self.buvid_cache.store(CachedBuvid {
-                buvid3: synthetic.clone(),
-                buvid4: None,
-                fetched_at: Instant::now(),
-                is_real: false,
-            });
-            (None, None, Some(synthetic))
-        }
-    }
-
     /// 构造带真实 SPI `buvid3`/`buvid4`（失败时回退）与控制字符清理的 B 站请求头。
     async fn request_headers(&self, settings: &Settings) -> BiliHeaders {
-        let (spi_b3, spi_b4, fallback_b3) = self.resolve_spi_buvids().await;
-        build_request_headers_with_buvids(
-            settings,
-            spi_b3.as_deref(),
-            spi_b4.as_deref(),
-            fallback_b3.as_deref(),
-        )
+        self.buvid_cache
+            .request_headers(&self.http, &self.endpoints.api_base, settings)
+            .await
     }
 
     async fn get_json(
@@ -739,13 +839,24 @@ impl BiliClient {
     }
 
     fn get_cached_audio(&self, key: &str) -> Option<AudioStreamInfo> {
-        let guard = self.stream_url_cache.lock().ok()?;
+        let guard = match self.stream_url_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let entry = guard.get(key)?;
         if entry.fetched_at.elapsed() >= STREAM_CACHE_TTL {
             return None;
         }
         match &entry.value {
-            CachedStreamValue::Audio(info) => Some(info.clone()),
+            CachedStreamValue::Audio(info) => {
+                if info.expires_at_epoch_sec > 0 {
+                    let now_sec = now_epoch_sec();
+                    if now_sec >= info.expires_at_epoch_sec.saturating_sub(60) {
+                        return None;
+                    }
+                }
+                Some(info.clone())
+            }
             CachedStreamValue::Video(_) => None,
         }
     }
@@ -837,40 +948,71 @@ impl BiliClient {
         }
     }
 
+    /// 安全展开 `b23.tv`/`b22.top` 短链：最多跟随 3 跳白名单重定向（防 SSRF），保留原始 `?p=`，
+    /// 并在已命中 BV/av/合集目标时立即停止不拉取目标 HTML 页面（`BW-052`）。
     async fn expand_short_link(&self, short_url: &str) -> Option<String> {
         let no_redirect = no_redirect_http_client()?;
-        let request =
-            self.apply_headers(no_redirect.get(short_url), &BiliHeaders::default_headers());
-        let response = request.send().await.ok()?;
-        if response.status().is_redirection() {
-            if let Some(loc) = response
+        let allow_loopback = api_base_is_loopback(&self.endpoints.api_base);
+        let original_page = super::extract_bvid_and_page_local(short_url).page;
+        let mut current = short_url.trim().to_string();
+
+        for _ in 0..3 {
+            let parsed_cur = url::Url::parse(&current).ok()?;
+            if !is_allowed_short_link_url(&parsed_cur, allow_loopback) {
+                return None;
+            }
+            let request =
+                self.apply_headers(no_redirect.get(&current), &BiliHeaders::default_headers());
+            let response = request.send().await.ok()?;
+            if !response.status().is_redirection() {
+                current = response.url().to_string();
+                break;
+            }
+            let Some(loc) = response
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
+            else {
+                break;
+            };
+            let next_url = parsed_cur.join(loc).ok()?;
+            if !is_allowed_short_link_url(&next_url, allow_loopback) {
+                return None;
+            }
+            current = next_url.to_string();
+            let local = super::extract_bvid_and_page_local(&current);
+            if local.bvid.is_some()
+                || local.aid.is_some()
+                || extract_collection_ref_local(&current).is_some()
             {
-                let resolved = url::Url::parse(short_url)
-                    .ok()
-                    .and_then(|base| base.join(loc).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| loc.to_string());
-                return Some(resolved);
+                break;
             }
         }
-        Some(response.url().to_string())
+
+        Some(preserve_page_param(current, original_page))
     }
 
-    /// 解析 B 站链接/av 号/泛 URL（自动展开 `b23.tv` 与 `b22.top` 短链）。
+    /// 解析 B 站链接/av 号/泛 URL（优先提取原文已有 BV/av，必要时自动展开 `b23.tv` / `b22.top` 短链并保留 `?p=`）。
     pub async fn extract_bvid_and_page(&self, raw: &str) -> ParsedVideoRef {
-        let mut text = raw.trim().to_string();
-        if let Some(short_match) = re_short_link().find(&text) {
+        let text = raw.trim();
+        let initial = super::extract_bvid_and_page_local(text);
+        if initial.bvid.is_some() || initial.aid.is_some() {
+            return initial;
+        }
+        if let Some(short_match) = re_short_link().find(text) {
             let short = short_match.as_str().to_string();
+            let raw_page = initial.page;
             if let Some(expanded) = self.expand_short_link(&short).await {
-                text = expanded;
+                let mut parsed = super::extract_bvid_and_page_local(&expanded);
+                if parsed.page.is_none() {
+                    parsed.page = raw_page;
+                }
+                return parsed;
             }
         }
-        super::extract_bvid_and_page_local(&text)
+        initial
     }
 
     /// 识别 B 站合集 / 收藏夹 / 系列链接（支持先展开单条 `b23.tv` / `b22.top` 短链）。
@@ -910,15 +1052,7 @@ impl BiliClient {
         };
         let headers = self.request_headers(settings).await;
         let payload = self.get_json(&url, &headers, None).await?;
-        let code = payload.get("code").map(|value| json_to_i64(Some(value)));
-        if code != Some(0) {
-            let message = payload
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .unwrap_or("无法获取 B 站视频信息");
-            return Err(CoreError::upstream(message.to_string()));
-        }
+        check_bili_api_code(&payload, "无法获取 B 站视频信息")?;
         let data = payload
             .get("data")
             .filter(|value| value.is_object())
@@ -1020,6 +1154,7 @@ impl BiliClient {
             collection_id: None,
             collection_kind: None,
             season,
+            truncated: false,
         })
     }
 
@@ -1082,23 +1217,11 @@ impl BiliClient {
         let payload = self
             .get_wbi_json("/x/player/wbi/playurl", &params, &headers, settings)
             .await?;
-        let code = payload.get("code").map(|value| json_to_i64(Some(value)));
-        if code == Some(0) {
-            return Ok(payload);
-        }
-        let message = payload
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-            .unwrap_or(fallback_error);
-        let detail = match code {
-            Some(c) => format!("{message} (code={c})"),
-            None => message.to_string(),
-        };
-        Err(CoreError::upstream(detail))
+        check_bili_api_code(&payload, fallback_error)?;
+        Ok(payload)
     }
 
-    /// 解析音频流（对齐 `server.py:399-503`），支持 Hi-Res FLAC/Dolby 与 `durl` 回退。
+    /// 解析音频流，支持 Hi-Res FLAC / AAC / Dolby 与 `durl` 回退。
     pub async fn resolve_audio_url(
         &self,
         bvid: &str,
@@ -1140,6 +1263,11 @@ impl BiliClient {
             .await?;
 
         let data_obj = payload.get("data").cloned().unwrap_or(Value::Null);
+        let is_preview = detect_playurl_is_preview(&data_obj);
+        let timelength_ms = data_obj
+            .get("timelength")
+            .map(|value| json_to_i64(Some(value)))
+            .filter(|ms| *ms > 0);
         let dash = data_obj.get("dash").cloned().unwrap_or(Value::Null);
         let mut audios: Vec<Value> = dash
             .get("audio")
@@ -1160,40 +1288,72 @@ impl BiliClient {
                 audios.insert(0, flac.clone());
             }
             if !dolby_audios.is_empty() {
-                let mut merged = dolby_audios.clone();
-                merged.extend(audios);
-                audios = merged;
+                audios.extend(dolby_audios);
             }
         }
 
         let accept_q = accept_quality_values(&data_obj);
         let qualities = build_qualities(&data_obj, &accept_q);
         let active_qn = active_qn(&data_obj, &accept_q);
+        let now_sec = now_epoch_sec();
 
-        // 非 DASH 响应回退到 `data.durl` 直链（无则继续报错）。
+        // 非 DASH 响应回退到 `data.durl` 直链：校验多段切片与容器格式（`BW-013`）。
         if audios.is_empty() {
-            if let Some((durl_url, backup_urls)) = data_obj
-                .get("durl")
-                .and_then(Value::as_array)
-                .and_then(|items| items.first())
-                .and_then(pick_durl_urls)
-            {
-                let quality_label = qn_label(active_qn)
-                    .map(|(label, _)| label.to_string())
-                    .unwrap_or_else(|| "AAC".to_string());
-                let info = AudioStreamInfo {
-                    url: durl_url,
-                    backup_urls,
-                    quality: quality_label,
-                    bitrate: 0,
-                    ext: ".m4a".to_string(),
-                    mime: "audio/mp4".to_string(),
-                    qualities,
-                    active_qn,
-                    has_flac: false,
-                };
-                self.put_cached_stream(cache_key, CachedStreamValue::Audio(info.clone()));
-                return Ok(info);
+            if let Some(durl_items) = data_obj.get("durl").and_then(Value::as_array) {
+                if durl_items.len() > 1 {
+                    return Err(CoreError::upstream(
+                        "该视频仅提供多分段非 DASH 流，暂不支持直接播放".to_string(),
+                    ));
+                }
+                if let Some((durl_url, backup_urls)) =
+                    durl_items.first().and_then(pick_durl_urls)
+                {
+                    let format_raw = data_obj
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let format_lower = format_raw.to_ascii_lowercase();
+                    if format_lower.contains("flv") {
+                        return Err(CoreError::upstream(format!(
+                            "该视频仅提供 FLV 非 DASH 流 ({format_raw})，暂不支持音频直连播放"
+                        )));
+                    }
+                    let (ext, mime) = if format_lower.contains("mp4") {
+                        (".mp4", "video/mp4")
+                    } else if format_lower.contains("webm") {
+                        (".webm", "audio/webm")
+                    } else if format_lower.is_empty() {
+                        (".m4a", "audio/mp4")
+                    } else {
+                        return Err(CoreError::upstream(format!(
+                            "该视频仅提供不受支持的非 DASH 容器格式 ({format_raw})"
+                        )));
+                    };
+                    let quality_label = qn_label(active_qn)
+                        .map(|(label, _)| label.to_string())
+                        .unwrap_or_else(|| "AAC".to_string());
+                    let expires_at_epoch_sec = parse_stream_expires_at(&durl_url, now_sec);
+                    let info = AudioStreamInfo {
+                        url: durl_url,
+                        backup_urls,
+                        quality: quality_label,
+                        bitrate: 0,
+                        ext: ext.to_string(),
+                        mime: mime.to_string(),
+                        codecs: format_raw.to_string(),
+                        qualities,
+                        active_qn,
+                        has_flac: false,
+                        is_preview,
+                        timelength_ms,
+                        expires_at_epoch_sec,
+                    };
+                    if !is_preview {
+                        self.put_cached_stream(cache_key, CachedStreamValue::Audio(info.clone()));
+                    }
+                    return Ok(info);
+                }
             }
             return Err(CoreError::upstream("该视频未返回 DASH 音频流".to_string()));
         }
@@ -1205,6 +1365,18 @@ impl BiliClient {
         let audio_id = json_to_i64(best.get("id"));
         let bandwidth = json_to_i64(best.get("bandwidth"));
         let kbps = python_round_int(bandwidth as f64 / 1000.0);
+        let codecs = best
+            .get("codecs")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let raw_mime = best
+            .get("mimeType")
+            .or_else(|| best.get("mime_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let (quality_label, ext, mime) = if audio_id == 30251 {
             (
                 if kbps != 0 {
@@ -1213,9 +1385,14 @@ impl BiliClient {
                     "Hi-Res FLAC".to_string()
                 },
                 ".hires.m4a",
-                "audio/mp4",
+                raw_mime.unwrap_or("audio/mp4"),
             )
         } else if audio_id == 30250 {
+            let dolby_mime = if codecs.to_ascii_lowercase().starts_with("ec-3") {
+                raw_mime.unwrap_or("audio/eac3")
+            } else {
+                raw_mime.unwrap_or("audio/mp4")
+            };
             (
                 if kbps != 0 {
                     format!("Dolby · {kbps}k")
@@ -1223,7 +1400,7 @@ impl BiliClient {
                     "Dolby Audio".to_string()
                 },
                 ".m4a",
-                "audio/mp4",
+                dolby_mime,
             )
         } else {
             (
@@ -1233,9 +1410,10 @@ impl BiliClient {
                     "AAC".to_string()
                 },
                 ".m4a",
-                "audio/mp4",
+                raw_mime.unwrap_or("audio/mp4"),
             )
         };
+        let expires_at_epoch_sec = parse_stream_expires_at(&stream_url, now_sec);
         let info = AudioStreamInfo {
             url: stream_url,
             backup_urls,
@@ -1243,15 +1421,21 @@ impl BiliClient {
             bitrate: kbps,
             ext: ext.to_string(),
             mime: mime.to_string(),
+            codecs,
             qualities,
             active_qn,
             has_flac,
+            is_preview,
+            timelength_ms,
+            expires_at_epoch_sec,
         };
-        self.put_cached_stream(cache_key, CachedStreamValue::Audio(info.clone()));
+        if !is_preview {
+            self.put_cached_stream(cache_key, CachedStreamValue::Audio(info.clone()));
+        }
         Ok(info)
     }
 
-    /// 解析视频流（对齐 `server.py:505-566`），同清晰度优先 AVC/AVC codecid=7。
+    /// 解析视频流，同清晰度优先 AVC (`codecid=7`)。
     pub async fn resolve_video_url(
         &self,
         bvid: &str,
@@ -1287,6 +1471,11 @@ impl BiliClient {
             .fetch_playurl_payload(bvid, cid, req_qn, settings, "无法解析视频流")
             .await?;
         let data_obj = payload.get("data").cloned().unwrap_or(Value::Null);
+        let is_preview = detect_playurl_is_preview(&data_obj);
+        let timelength_ms = data_obj
+            .get("timelength")
+            .map(|value| json_to_i64(Some(value)))
+            .filter(|ms| *ms > 0);
         let videos: Vec<Value> = json_get(&data_obj, &["dash", "video"])
             .and_then(Value::as_array)
             .cloned()
@@ -1349,8 +1538,12 @@ impl BiliClient {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            is_preview,
+            timelength_ms,
         };
-        self.put_cached_stream(cache_key, CachedStreamValue::Video(info.clone()));
+        if !is_preview {
+            self.put_cached_stream(cache_key, CachedStreamValue::Video(info.clone()));
+        }
         Ok(info)
     }
 
@@ -1633,9 +1826,9 @@ impl BiliClient {
         })
     }
 
-    /// 登录状态视图（对齐 `/api/auth/status`，必要时单次刷新用户资料并在过期时清理缓存用户）。
+    /// 登录状态视图（对齐 `/api/auth/status`，必要时单次刷新用户资料并在 Cookie 失效时清理过期 `sessdata`/`user` 与鉴权缓存，`BW-014`）。
     pub async fn auth_status(&self, refresh: bool, settings: &mut Settings) -> Value {
-        let has_cookie = !settings.sessdata.trim().is_empty();
+        let mut has_cookie = !settings.sessdata.trim().is_empty();
         if !has_cookie {
             settings.user = None;
             return json!({
@@ -1653,9 +1846,13 @@ impl BiliClient {
                     user = Some(value);
                 }
                 Ok(None) => {
-                    // Cookie 已失效（例如 /nav 返回 -101 或 isLogin=false），清理过期缓存用户。
+                    // Cookie 已失效（例如 /nav 返回 -101 或 isLogin=false）：同步清理过期凭据避免继续外发。
+                    settings.sessdata.clear();
+                    settings.bili_jct.clear();
                     settings.user = None;
+                    has_cookie = false;
                     user = None;
+                    self.clear_auth_caches();
                 }
                 Err(_) => {
                     // 瞬态网络或上游异常：保留既有缓存用户，避免离线时误判退出登录。
@@ -1669,7 +1866,7 @@ impl BiliClient {
         })
     }
 
-    /// WBI 全站视频搜索（对齐 `server.py::wbi_search_music`）。
+    /// WBI 全站视频搜索（支持风控 `v_voucher` 显式报错）。
     pub async fn wbi_search_music(
         &self,
         keyword: &str,
@@ -1695,6 +1892,11 @@ impl BiliClient {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if raw_list.is_empty() && has_v_voucher(&payload) {
+            return Err(CoreError::upstream(
+                "搜索接口触发风控校验 (v_voucher)，请先登录 B 站账号或稍后重试".to_string(),
+            ));
+        }
         let mut items = Vec::new();
         for raw in &raw_list {
             let bvid = match raw.get("bvid").and_then(Value::as_str) {
@@ -1729,22 +1931,18 @@ impl BiliClient {
         Ok(items)
     }
 
-    /// WBI UP 主投稿搜索（对齐 `server.py::wbi_space_videos` 并补充 Web 防风控参数）。
+    /// WBI UP 主投稿搜索（附 Web 防风控指纹与 `v_voucher` 识别）。
     pub async fn wbi_space_videos(
         &self,
-        mid: i64,
-        keyword: &str,
-        page: i64,
-        order: &str,
-        page_size: i64,
-        is_priority: bool,
+        query: &SpaceVideosQuery<'_>,
         settings: &Settings,
     ) -> Result<Vec<BiliVideoItem>, CoreError> {
+        let mid = query.mid;
         let mut param_items = vec![
             ("mid", mid.to_string()),
-            ("ps", page_size.to_string()),
-            ("pn", page.to_string()),
-            ("order", order.to_string()),
+            ("ps", query.page_size.to_string()),
+            ("pn", query.page.to_string()),
+            ("order", query.order.to_string()),
             ("platform", "web".to_string()),
             ("web_location", SPACE_WEB_LOCATION.to_string()),
             ("dm_img_list", DM_IMG_LIST_DEFAULT.to_string()),
@@ -1752,8 +1950,8 @@ impl BiliClient {
             ("dm_cover_img_str", DM_COVER_IMG_STR_DEFAULT.to_string()),
             ("dm_img_inter", DM_IMG_INTER_DEFAULT.to_string()),
         ];
-        if !keyword.is_empty() {
-            param_items.push(("keyword", keyword.to_string()));
+        if !query.keyword.is_empty() {
+            param_items.push(("keyword", query.keyword.to_string()));
         }
         let params = string_params(&param_items);
         let headers = self
@@ -1768,6 +1966,11 @@ impl BiliClient {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if vlist.is_empty() && has_v_voucher(&payload) {
+            return Err(CoreError::upstream(
+                "UP 主投稿接口触发风控校验 (v_voucher)，请先登录 B 站账号或稍后重试".to_string(),
+            ));
+        }
         let mut items = Vec::new();
         for raw in &vlist {
             let bvid = match raw.get("bvid").and_then(Value::as_str) {
@@ -1797,7 +2000,7 @@ impl BiliClient {
                 duration,
                 views: Some(views),
                 mid: Some(mid),
-                is_priority: Some(is_priority),
+                is_priority: Some(query.is_priority),
                 source_url: format!("https://www.bilibili.com/video/{bvid}"),
             });
         }
@@ -1837,9 +2040,15 @@ impl BiliClient {
                         Err(CoreError::upstream("并发请求信号量已关闭".to_string())),
                     );
                 };
-                let res = client
-                    .wbi_space_videos(mid, &keyword, page, &order, page_size, true, &settings)
-                    .await;
+                let query = SpaceVideosQuery {
+                    mid,
+                    keyword: &keyword,
+                    page,
+                    order: &order,
+                    page_size,
+                    is_priority: true,
+                };
+                let res = client.wbi_space_videos(&query, &settings).await;
                 (idx, res)
             });
         }
@@ -2307,14 +2516,7 @@ impl BiliClient {
         );
         let headers = self.request_headers(settings).await;
         let payload = self.get_json(&url, &headers, None).await?;
-        if payload.get("code").map(|value| json_to_i64(Some(value))) != Some(0) {
-            let message = payload
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .unwrap_or("获取收藏夹失败");
-            return Err(CoreError::upstream(message.to_string()));
-        }
+        check_bili_api_code(&payload, "获取收藏夹失败")?;
         let folders_json: Vec<Value> = json_get(&payload, &["data", "list"])
             .and_then(Value::as_array)
             .cloned()
@@ -2378,14 +2580,9 @@ impl BiliClient {
                 Err(err) if page == 1 => return Err(err),
                 Err(_) => break,
             };
-            if payload.get("code").map(|value| json_to_i64(Some(value))) != Some(0) {
+            if let Err(err) = check_bili_api_code(&payload, "获取我追的合集/收藏夹失败") {
                 if page == 1 {
-                    let message = payload
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .filter(|text| !text.is_empty())
-                        .unwrap_or("获取我追的合集/收藏夹失败");
-                    return Err(CoreError::upstream(message.to_string()));
+                    return Err(err);
                 }
                 break;
             }
@@ -2508,14 +2705,7 @@ impl BiliClient {
         );
         let headers = self.request_headers(settings).await;
         let payload = self.get_json(&url, &headers, None).await?;
-        if payload.get("code").map(|value| json_to_i64(Some(value))) != Some(0) {
-            let message = payload
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .unwrap_or("读取收藏夹内容失败");
-            return Err(CoreError::upstream(message.to_string()));
-        }
+        check_bili_api_code(&payload, "读取收藏夹内容失败")?;
         let data = payload.get("data").cloned().unwrap_or(Value::Null);
         let info = data.get("info").cloned().unwrap_or(Value::Null);
         let folder_title = info
@@ -2562,7 +2752,7 @@ impl BiliClient {
         settings: &Settings,
     ) -> Result<FavItemsPage, CoreError> {
         let (_, _, _, page_res) = self
-            .fetch_season_items_with_meta(season_id, upper_mid, page, settings)
+            .fetch_season_items_with_meta(season_id, upper_mid, page, false, settings)
             .await?;
         Ok(page_res)
     }
@@ -2572,6 +2762,7 @@ impl BiliClient {
         season_id: &str,
         upper_mid: Option<i64>,
         page: i64,
+        accept_all: bool,
         settings: &Settings,
     ) -> Result<(Option<String>, Option<String>, Option<String>, FavItemsPage), CoreError> {
         let clean_id = season_id.trim();
@@ -2619,14 +2810,20 @@ impl BiliClient {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                // 注意：部分合集在 pn=1 会一次性返回全部 medias（远超 ps=20），若请求 page>1 时切片或终止避免重复。
+                // 部分合集在 pn=1 会一次性返回全部 medias（远超 ps=20）：
+                // - accept_all=true（整套拉取）时单次全部接走并置 has_more=false，消除 N 倍重复请求（BW-055）；
+                // - accept_all=false（分页浏览）时按每页 20 条切片返回。
                 let (sliced_medias, has_more) = if medias.len() > 20 {
-                    let start = ((page - 1) as usize).saturating_mul(20);
-                    if start >= medias.len() {
-                        (Vec::new(), false)
+                    if accept_all {
+                        (medias, false)
                     } else {
-                        let end = (start + 20).min(medias.len());
-                        (medias[start..end].to_vec(), end < medias.len())
+                        let start = ((page - 1) as usize).saturating_mul(20);
+                        if start >= medias.len() {
+                            (Vec::new(), false)
+                        } else {
+                            let end = (start + 20).min(medias.len());
+                            (medias[start..end].to_vec(), end < medias.len())
+                        }
                     }
                 } else {
                     let explicit_more = data.get("has_more").map(json_truthy);
@@ -2756,7 +2953,15 @@ impl BiliClient {
                     });
                 }
                 let has_more = total > 0 && (page * 30) < total && !archives.is_empty();
-                return Ok((title, artist, cover, FavItemsPage { items, has_more }));
+                return Ok((
+                    title,
+                    artist,
+                    cover,
+                    FavItemsPage {
+                        items,
+                        has_more,
+                    },
+                ));
             }
         }
 
@@ -2772,10 +2977,28 @@ impl BiliClient {
         upper_mid: Option<i64>,
         settings: &Settings,
     ) -> Result<Vec<BiliVideoItem>, CoreError> {
-        let (_, _, _, items) = self
+        let (_, _, _, items, _) = self
             .fetch_all_collection_items_with_meta(id, kind, upper_mid, settings)
             .await?;
         Ok(items)
+    }
+
+    /// 自动翻页拉取全部有效条目并透出分页截断状态（`BW-055`）。
+    pub async fn fetch_all_collection_items_page(
+        &self,
+        id: &str,
+        kind: &str,
+        upper_mid: Option<i64>,
+        settings: &Settings,
+    ) -> Result<CollectionItemsPage, CoreError> {
+        let (_, _, _, items, truncated) = self
+            .fetch_all_collection_items_with_meta(id, kind, upper_mid, settings)
+            .await?;
+        Ok(CollectionItemsPage {
+            items,
+            has_more: false,
+            truncated,
+        })
     }
 
     async fn fetch_all_collection_items_with_meta(
@@ -2790,22 +3013,25 @@ impl BiliClient {
             Option<String>,
             Option<String>,
             Vec<BiliVideoItem>,
+            bool,
         ),
         CoreError,
     > {
+        const MAX_PAGES: i64 = 50;
         let is_season = kind.eq_ignore_ascii_case("season");
         let mut all_items: Vec<BiliVideoItem> = Vec::new();
         let mut seen_bv: HashSet<String> = HashSet::new();
         let mut meta_title: Option<String> = None;
         let mut meta_artist: Option<String> = None;
         let mut meta_cover: Option<String> = None;
+        let mut truncated = false;
 
-        for page in 1..=50 {
+        for page in 1..=MAX_PAGES {
             if page >= 2 && !api_base_is_loopback(&self.endpoints.api_base) {
                 tokio::time::sleep(COLLECTION_PAGE_DELAY).await;
             }
             let (title, artist, cover, page_res) = if is_season {
-                self.fetch_season_items_with_meta(id, upper_mid, page, settings)
+                self.fetch_season_items_with_meta(id, upper_mid, page, true, settings)
                     .await?
             } else {
                 self.fetch_fav_items_with_meta(id, page, settings).await?
@@ -2829,8 +3055,11 @@ impl BiliClient {
             if !page_res.has_more || added_count == 0 {
                 break;
             }
+            if page == MAX_PAGES && page_res.has_more {
+                truncated = true;
+            }
         }
-        Ok((meta_title, meta_artist, meta_cover, all_items))
+        Ok((meta_title, meta_artist, meta_cover, all_items, truncated))
     }
 
     /// 解析粘贴的 B 站「合集 / 收藏夹 / 系列」链接为整套 [`ResolveResult`]（自动填充 `collectionId` 与 `collectionTitle`）。
@@ -2842,7 +3071,7 @@ impl BiliClient {
         let id_str = col.id.to_string();
         match col.kind {
             CollectionLinkKind::Season => {
-                let (title, artist, cover, items) = self
+                let (title, artist, cover, items, truncated) = self
                     .fetch_all_collection_items_with_meta(&id_str, "season", col.mid, settings)
                     .await?;
                 build_collection_resolve_result(
@@ -2852,10 +3081,11 @@ impl BiliClient {
                     artist,
                     cover,
                     items,
+                    truncated,
                 )
             }
             CollectionLinkKind::FavFolder => {
-                let (title, artist, cover, items) = self
+                let (title, artist, cover, items, truncated) = self
                     .fetch_all_collection_items_with_meta(&id_str, "fav", col.mid, settings)
                     .await?;
                 build_collection_resolve_result(
@@ -2865,6 +3095,7 @@ impl BiliClient {
                     artist,
                     cover,
                     items,
+                    truncated,
                 )
             }
             CollectionLinkKind::CollectedAuto => {
@@ -2873,7 +3104,7 @@ impl BiliClient {
                     .fetch_all_collection_items_with_meta(&id_str, "season", col.mid, settings)
                     .await
                 {
-                    Ok((title, artist, cover, items)) if !items.is_empty() => {
+                    Ok((title, artist, cover, items, truncated)) if !items.is_empty() => {
                         build_collection_resolve_result(
                             &format!("bili_season_{}", col.id),
                             "season",
@@ -2881,10 +3112,11 @@ impl BiliClient {
                             artist,
                             cover,
                             items,
+                            truncated,
                         )
                     }
                     _ => {
-                        let (title, artist, cover, items) = self
+                        let (title, artist, cover, items, truncated) = self
                             .fetch_all_collection_items_with_meta(
                                 &id_str, "fav", col.mid, settings,
                             )
@@ -2896,6 +3128,7 @@ impl BiliClient {
                             artist,
                             cover,
                             items,
+                            truncated,
                         )
                     }
                 }
@@ -2910,6 +3143,7 @@ impl BiliClient {
         mid: Option<i64>,
         settings: &Settings,
     ) -> Result<ResolveResult, CoreError> {
+        const MAX_SERIES_PAGES: i64 = 30;
         let headers = self
             .request_headers(settings)
             .await
@@ -2943,7 +3177,11 @@ impl BiliClient {
         };
         let mut all_items: Vec<BiliVideoItem> = Vec::new();
         let mut seen_bv: HashSet<String> = HashSet::new();
-        for page in 1..=30 {
+        let mut truncated = false;
+        for page in 1..=MAX_SERIES_PAGES {
+            if page >= 2 && !api_base_is_loopback(&self.endpoints.api_base) {
+                tokio::time::sleep(COLLECTION_PAGE_DELAY).await;
+            }
             let url = format!(
                 "{}?mid={}&series_id={series_id}&only_normal=true&sort=desc&pn={page}&ps=30",
                 api_url(&self.endpoints.api_base, "/x/series/archives"),
@@ -2996,6 +3234,9 @@ impl BiliClient {
             {
                 break;
             }
+            if page == MAX_SERIES_PAGES && (total == 0 || (all_items.len() as i64) < total) {
+                truncated = true;
+            }
         }
         build_collection_resolve_result(
             &format!("bili_series_{series_id}"),
@@ -3004,6 +3245,7 @@ impl BiliClient {
             artist,
             None,
             all_items,
+            truncated,
         )
     }
 
@@ -3105,10 +3347,11 @@ impl BiliClient {
             collection_id: None,
             collection_kind: Some("batch".to_string()),
             season: None,
+            truncated: first_error.is_some(),
         })
     }
 
-    /// 拉取曲目对应的章节时间轴（官方 `view_points` 优先，简介时间戳兜底）。
+    /// 拉取曲目对应的章节时间轴（官方 `view_points` 优先，简介时间戳兜底；多 P 精确匹配当前分 P 的 `cid` 与时长，`BW-021`）。
     pub async fn fetch_chapters_for_track(
         &self,
         track: &Track,
@@ -3127,21 +3370,59 @@ impl BiliClient {
             python_quote(&bvid)
         );
         let view_payload = self.get_json(&view_url, &headers, None).await?;
+        check_bili_api_code(&view_payload, "获取 B 站视频章节信息失败")?;
         let view_data = view_payload.get("data").cloned().unwrap_or(Value::Null);
-        let mut cid = track.cid;
-        if cid == 0 {
-            cid = json_to_i64(view_data.get("cid"));
-        }
-        let total_duration = match view_data.get("duration").filter(|value| json_truthy(value)) {
-            Some(value) => json_to_i64(Some(value)),
-            None => {
-                if track.duration != 0 {
-                    track.duration
-                } else {
-                    0
-                }
+        let pages = view_data
+            .get("pages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let matched_page = if !pages.is_empty() {
+            if track.cid > 0 {
+                pages
+                    .iter()
+                    .find(|p| json_to_i64(p.get("cid")) == track.cid)
+                    .or_else(|| {
+                        if track.page > 0 {
+                            pages
+                                .iter()
+                                .find(|p| json_to_i64(p.get("page")) == track.page)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| pages.first())
+            } else if track.page > 0 {
+                pages
+                    .iter()
+                    .find(|p| json_to_i64(p.get("page")) == track.page)
+                    .or_else(|| pages.first())
+            } else {
+                pages.first()
             }
+        } else {
+            None
         };
+
+        let mut cid = track.cid;
+        if cid <= 0 {
+            cid = matched_page
+                .map(|p| json_to_i64(p.get("cid")))
+                .filter(|v| *v > 0)
+                .unwrap_or_else(|| json_to_i64(view_data.get("cid")));
+        }
+        let part_duration = matched_page
+            .map(|p| json_to_i64(p.get("duration")))
+            .filter(|d| *d > 0);
+        let total_duration = part_duration
+            .or_else(|| {
+                view_data
+                    .get("duration")
+                    .filter(|value| json_truthy(value))
+                    .map(|value| json_to_i64(Some(value)))
+                    .filter(|d| *d > 0)
+            })
+            .unwrap_or_else(|| track.duration.max(0));
         let description = view_data
             .get("desc")
             .and_then(Value::as_str)
@@ -3244,6 +3525,7 @@ fn build_collection_resolve_result(
     artist: Option<String>,
     cover: Option<String>,
     video_items: Vec<BiliVideoItem>,
+    truncated: bool,
 ) -> Result<ResolveResult, CoreError> {
     if video_items.is_empty() {
         return Err(CoreError::InvalidArgument(
@@ -3301,6 +3583,7 @@ fn build_collection_resolve_result(
         collection_id: Some(collection_id.to_string()),
         collection_kind: Some(collection_kind.to_string()),
         season: None,
+        truncated,
     })
 }
 
@@ -3425,6 +3708,157 @@ fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> CoreError {
     CoreError::upstream(format!("{prefix} [{tag}]：{err}"))
 }
 
+fn now_epoch_sec() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_stream_expires_at(url: &str, now_sec: i64) -> i64 {
+    let fallback = now_sec.saturating_add(STREAM_CACHE_TTL.as_secs() as i64);
+    if let Ok(parsed) = url::Url::parse(url) {
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("deadline") {
+                if let Ok(ts) = v.trim().parse::<i64>() {
+                    if ts > now_sec {
+                        return ts;
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn is_substantially_truncated_ms(actual_ms: i64, full_ms: i64) -> bool {
+    actual_ms > 0
+        && full_ms > actual_ms
+        && (full_ms - actual_ms) > 15_000
+        && (actual_ms as i128) * 100 < (full_ms as i128) * 85
+}
+
+fn detect_playurl_is_preview(data_obj: &Value) -> bool {
+    if data_obj.get("is_preview").map(json_truthy).unwrap_or(false)
+        || data_obj
+            .get("is_upower_preview")
+            .map(json_truthy)
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    let vhead_preview = match data_obj.get("vhead") {
+        Some(Value::Object(map)) => map
+            .get("is_preview")
+            .map(json_truthy)
+            .unwrap_or_else(|| !map.is_empty()),
+        Some(other) => json_truthy(other),
+        None => false,
+    };
+    if vhead_preview {
+        return true;
+    }
+
+    let timelength_ms = data_obj
+        .get("timelength")
+        .map(|value| json_to_i64(Some(value)))
+        .unwrap_or(0);
+    if timelength_ms <= 0 {
+        return false;
+    }
+
+    let dash_obj = data_obj.get("dash").and_then(Value::as_object);
+    let dash_has_streams = dash_obj.is_some_and(|map| {
+        map.get("audio")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+            || map
+                .get("video")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+    });
+
+    if !dash_has_streams {
+        if let Some(durl_items) = data_obj.get("durl").and_then(Value::as_array) {
+            if !durl_items.is_empty() {
+                let mut durl_total_ms: i64 = 0;
+                let mut all_positive = true;
+                for item in durl_items {
+                    let seg_ms = item
+                        .get("length")
+                        .map(|value| json_to_i64(Some(value)))
+                        .unwrap_or(0);
+                    if seg_ms <= 0 {
+                        all_positive = false;
+                        break;
+                    }
+                    durl_total_ms = durl_total_ms.saturating_add(seg_ms);
+                }
+                if all_positive && is_substantially_truncated_ms(durl_total_ms, timelength_ms) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(dash_map) = dash_obj {
+        if let Some(dash_dur_sec) = dash_map
+            .get("duration")
+            .map(|value| json_to_i64(Some(value)))
+            .filter(|sec| *sec > 0)
+        {
+            let dash_dur_ms = dash_dur_sec.saturating_mul(1000);
+            if is_substantially_truncated_ms(dash_dur_ms, timelength_ms) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_allowed_short_link_url(parsed: &url::Url, allow_loopback: bool) -> bool {
+    let scheme = parsed.scheme();
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    if scheme == "http" && allow_loopback && is_loopback {
+        return true;
+    }
+    if scheme != "https" && scheme != "http" {
+        return false;
+    }
+    let matches_domain = |domain: &str| {
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    };
+    matches_domain("b23.tv") || matches_domain("b22.top") || matches_domain("bilibili.com")
+}
+
+fn preserve_page_param(expanded: String, original_page: Option<i64>) -> String {
+    let Some(page) = original_page.filter(|p| *p > 0) else {
+        return expanded;
+    };
+    if super::extract_bvid_and_page_local(&expanded).page.is_some() {
+        return expanded;
+    }
+    if let Ok(mut parsed) = url::Url::parse(&expanded) {
+        parsed.query_pairs_mut().append_pair("p", &page.to_string());
+        return parsed.to_string();
+    }
+    expanded
+}
+
+fn has_v_voucher(payload: &Value) -> bool {
+    json_get(payload, &["data", "v_voucher"])
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn check_bili_api_code(payload: &Value, default_msg: &str) -> Result<(), CoreError> {
     let code = payload.get("code").map(|value| json_to_i64(Some(value)));
     if code == Some(0) {
@@ -3435,16 +3869,27 @@ fn check_bili_api_code(payload: &Value, default_msg: &str) -> Result<(), CoreErr
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
         .unwrap_or(default_msg);
-    let detail = match code {
-        Some(-352) | Some(-412) => format!(
+    match code {
+        Some(-101) => Err(CoreError::unauthorized(format!(
+            "{message} (code=-101)，请重新登录 B 站账号"
+        ))),
+        Some(-404) | Some(62002) | Some(62004) => Err(CoreError::not_found(format!(
+            "{message} (code={})",
+            code.unwrap()
+        ))),
+        Some(-10403) => Err(CoreError::upstream(format!(
+            "{message} (code=-10403)，该内容受地区、版权或大会员权限限制"
+        ))),
+        Some(-352) | Some(-412) => Err(CoreError::upstream(format!(
             "{message} (code={})，请先登录 B 站账号或稍后重试",
             code.unwrap()
-        ),
-        Some(-799) => format!("{message} (code=-799)，请求过于频繁，请稍后重试"),
-        Some(c) => format!("{message} (code={c})"),
-        None => default_msg.to_string(),
-    };
-    Err(CoreError::upstream(detail))
+        ))),
+        Some(-799) => Err(CoreError::upstream(format!(
+            "{message} (code=-799)，请求过于频繁，请稍后重试"
+        ))),
+        Some(c) => Err(CoreError::upstream(format!("{message} (code={c})"))),
+        None => Err(CoreError::upstream(default_msg.to_string())),
+    }
 }
 
 fn accept_quality_values(data_obj: &Value) -> Vec<Value> {
@@ -4537,7 +4982,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(for_you.mode, "for_you");
-        assert!(for_you.items.len() >= 1);
+        assert!(!for_you.items.is_empty());
         let first = &for_you.items[0];
         assert_eq!(first.bvid, "BV1feed0000001");
         assert_eq!(first.cover, "https://i0.hdslb.com/f.jpg");
@@ -4679,8 +5124,10 @@ mod tests {
         assert_eq!(fallback.chapters[0].end, 200.0);
         assert_eq!(fallback.chapters[1].end, 400.0);
 
-        let mut local_track = Track::default();
-        local_track.source = "local".to_string();
+        let local_track = Track {
+            source: "local".to_string(),
+            ..Track::default()
+        };
         assert!(matches!(
             client.fetch_chapters_for_track(&local_track, &settings).await,
             Err(CoreError::InvalidArgument(_))
@@ -5159,12 +5606,32 @@ mod tests {
         let settings = Settings::default();
 
         let items = client
-            .wbi_space_videos(9666167, "", 1, "click", 10, true, &settings)
+            .wbi_space_videos(
+                &SpaceVideosQuery {
+                    mid: 9666167,
+                    keyword: "",
+                    page: 1,
+                    order: "click",
+                    page_size: 10,
+                    is_priority: true,
+                },
+                &settings,
+            )
             .await
             .unwrap();
         assert_eq!(items.len(), 1);
         let _ = client
-            .wbi_space_videos(9666167, "", 2, "click", 10, true, &settings)
+            .wbi_space_videos(
+                &SpaceVideosQuery {
+                    mid: 9666167,
+                    keyword: "",
+                    page: 2,
+                    order: "click",
+                    page_size: 10,
+                    is_priority: true,
+                },
+                &settings,
+            )
             .await
             .unwrap();
 
@@ -5276,15 +5743,17 @@ mod tests {
         let mut settings = test_settings();
         settings.user = Some(json!({"mid": 123456, "uname": "旧缓存用户"}));
 
-        // 1. Cookie 过期（-101）：refresh=true 仅请求 1 次 /nav，且清空 settings.user。
+        // 1. Cookie 过期（-101）：refresh=true 仅请求 1 次 /nav，清空 settings.user 与过期 sessdata（BW-014）。
         let expired = client.auth_status(true, &mut settings).await;
         assert_eq!(server.count_path("/bili/x/web-interface/nav"), 1);
         assert_eq!(expired["loggedIn"], Value::Bool(false));
-        assert_eq!(expired["hasCookie"], Value::Bool(true));
+        assert_eq!(expired["hasCookie"], Value::Bool(false));
         assert_eq!(expired["user"], Value::Null);
         assert!(settings.user.is_none());
+        assert!(settings.sessdata.is_empty());
 
-        // 2. 有效态刷新恢复 settings.user。
+        // 2. 重新注入有效凭据后刷新恢复 settings.user。
+        settings.sessdata = "placeholder-sessdata-fresh".to_string();
         mode.store(2, Ordering::SeqCst);
         let valid = client.auth_status(true, &mut settings).await;
         assert_eq!(server.count_path("/bili/x/web-interface/nav"), 2);
@@ -5316,5 +5785,422 @@ mod tests {
         let expanded = "https://space.bilibili.com/123456/favlist?fid=889900&ftype=collect&ctype=21";
         let parsed = crate::bilibili::extract_collection_ref_local(expanded).expect("短链展开后的合集链接");
         assert_eq!(parsed.id, 889900);
+    }
+
+    #[tokio::test]
+    async fn bw001_v_voucher_empty_search_returns_explicit_error() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/web-interface/wbi/search/type" => MockResponse::json(json!({
+                "code": 0,
+                "data": {"v_voucher": "voucher_test_123", "result": []}
+            })),
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let err = client
+            .wbi_search_music("Hi-Res 无损 音乐", 1, "click", 24, &test_settings())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("v_voucher"), "err={err}");
+        let req = server
+            .requests()
+            .into_iter()
+            .find(|r| r.path_only == "/bili/x/web-interface/wbi/search/type")
+            .unwrap();
+        assert!(
+            req.query.contains("keyword=Hi-Res%20"),
+            "sent query must use %20: {}",
+            req.query
+        );
+    }
+
+    #[tokio::test]
+    async fn bw004_bw013_bw018_preview_skips_cache_parses_deadline_codecs_and_durl_formats() {
+        let future_deadline = now_epoch_sec() + 7200;
+        let server = MockServer::start(move |req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/player/wbi/playurl" => {
+                let bvid = req.query_param("bvid").unwrap_or_default();
+                match bvid.as_str() {
+                    "BV1PREVIEW001" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "is_preview": 1,
+                            "timelength": 45000,
+                            "quality": 80,
+                            "accept_quality": [80],
+                            "dash": {
+                                "audio": [{
+                                    "id": 30280,
+                                    "bandwidth": 192000,
+                                    "codecs": "mp4a.40.2",
+                                    "baseUrl": format!("https://cdn.invalid/prev.m4s?deadline={future_deadline}")
+                                }]
+                            }
+                        }
+                    })),
+                    "BV1DURLFLV001" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "format": "flv720",
+                            "durl": [{"url": "https://cdn.invalid/a.flv"}]
+                        }
+                    })),
+                    "BV1DURLMULTI1" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "format": "mp4720",
+                            "durl": [
+                                {"url": "https://cdn.invalid/part1.mp4"},
+                                {"url": "https://cdn.invalid/part2.mp4"}
+                            ]
+                        }
+                    })),
+                    "BV1DEADLINE01" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "timelength": 215000,
+                            "quality": 80,
+                            "accept_quality": [80],
+                            "dash": {
+                                "audio": [{
+                                    "id": 30280,
+                                    "bandwidth": 192000,
+                                    "codecs": "mp4a.40.2",
+                                    "baseUrl": format!("https://cdn.invalid/full.m4s?deadline={future_deadline}&e=1")
+                                }],
+                                "dolby": {
+                                    "audio": [{
+                                        "id": 30250,
+                                        "bandwidth": 256000,
+                                        "codecs": "ec-3",
+                                        "baseUrl": "https://cdn.invalid/dolby.m4s"
+                                    }]
+                                }
+                            }
+                        }
+                    })),
+                    _ => MockResponse::text(404, "not found"),
+                }
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        // 1. 试看流（is_preview == 1）绝不写入 40 分钟流缓存：二次请求仍打上游。
+        let prev1 = client
+            .resolve_audio_url("BV1PREVIEW001", 101, 0, true, &settings)
+            .await
+            .unwrap();
+        assert!(prev1.is_preview);
+        assert_eq!(prev1.timelength_ms, Some(45000));
+        assert_eq!(prev1.codecs, "mp4a.40.2");
+        let calls_after_first = server.count_path("/bili/x/player/wbi/playurl");
+        let _prev2 = client
+            .resolve_audio_url("BV1PREVIEW001", 101, 0, true, &settings)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.count_path("/bili/x/player/wbi/playurl"),
+            calls_after_first + 1,
+            "试看流不得写入 stream_url_cache"
+        );
+
+        // 2. 默认优先级（D-05）选 30280 AAC 而非 30250 Dolby，且解析真实 CDN deadline=。
+        let full = client
+            .resolve_audio_url("BV1DEADLINE01", 202, 0, true, &settings)
+            .await
+            .unwrap();
+        assert!(!full.is_preview);
+        assert_eq!(full.codecs, "mp4a.40.2");
+        assert_eq!(full.timelength_ms, Some(215000));
+        assert_eq!(full.expires_at_epoch_sec, future_deadline);
+
+        // 3. FLV 与多分段 durl 返回明确不支持错误而非假冒 audio/mp4。
+        let flv_err = client
+            .resolve_audio_url("BV1DURLFLV001", 303, 0, true, &settings)
+            .await
+            .unwrap_err();
+        assert!(flv_err.to_string().contains("FLV"), "flv_err={flv_err}");
+
+        let multi_err = client
+            .resolve_audio_url("BV1DURLMULTI1", 404, 0, true, &settings)
+            .await
+            .unwrap_err();
+        assert!(multi_err.to_string().contains("多分段"), "multi_err={multi_err}");
+    }
+
+    #[tokio::test]
+    async fn d01_charging_exclusive_durl_trial_detected_as_preview_and_skips_stream_cache() {
+        let upower_payload = json!({
+            "format": "mp4",
+            "quality": 80,
+            "accept_quality": [80, 64, 32, 16],
+            "timelength": 7252543,
+            "dash": null,
+            "durl": [{
+                "order": 1,
+                "length": 299979,
+                "size": 157691134,
+                "url": "https://cdn.invalid/BV1pmYS6FENt_trial.mp4"
+            }]
+        });
+        assert!(
+            detect_playurl_is_preview(&upower_payload),
+            "充电专属 durl 5 分钟试看流 (299979ms vs 7252543ms) 必须识别为 preview"
+        );
+        assert!(detect_playurl_is_preview(&json!({
+            "is_upower_preview": true,
+            "timelength": 300000
+        })));
+        assert!(detect_playurl_is_preview(&json!({
+            "is_upower_preview": 1,
+            "timelength": 300000
+        })));
+        // 正常完整 durl mp4 流不得误判为 preview。
+        assert!(!detect_playurl_is_preview(&json!({
+            "format": "mp4",
+            "timelength": 215000,
+            "dash": null,
+            "durl": [{ "length": 214500, "url": "https://cdn.invalid/normal.mp4" }]
+        })));
+        // 正常 DASH 与截断 DASH 判别边界。
+        assert!(!detect_playurl_is_preview(&json!({
+            "timelength": 215000,
+            "dash": { "duration": 215, "audio": [{ "id": 30280 }] }
+        })));
+        assert!(detect_playurl_is_preview(&json!({
+            "timelength": 300000,
+            "dash": { "duration": 60, "audio": [{ "id": 30280 }] }
+        })));
+
+        let server = MockServer::start(move |req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/player/wbi/playurl" => {
+                let bvid = req.query_param("bvid").unwrap_or_default();
+                match bvid.as_str() {
+                    "BV1pmYS6FENt" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": upower_payload
+                    })),
+                    "BV1NORMALMP41" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "format": "mp4",
+                            "quality": 80,
+                            "accept_quality": [80],
+                            "timelength": 215000,
+                            "dash": null,
+                            "durl": [{
+                                "order": 1,
+                                "length": 214800,
+                                "url": "https://cdn.invalid/normal_full.mp4"
+                            }]
+                        }
+                    })),
+                    _ => MockResponse::text(404, "not found"),
+                }
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        let trial1 = client
+            .resolve_audio_url_fresh("BV1pmYS6FENt", 9001, 80, true, &settings, false)
+            .await
+            .unwrap();
+        assert!(trial1.is_preview, "BV1pmYS6FENt 试看流必须标记 is_preview = true");
+        assert_eq!(trial1.ext, ".mp4");
+        assert_eq!(trial1.timelength_ms, Some(7252543));
+
+        let calls_after_first = server.count_path("/bili/x/player/wbi/playurl");
+        let trial2 = client
+            .resolve_audio_url_fresh("BV1pmYS6FENt", 9001, 80, true, &settings, false)
+            .await
+            .unwrap();
+        assert!(trial2.is_preview);
+        assert_eq!(
+            server.count_path("/bili/x/player/wbi/playurl"),
+            calls_after_first + 1,
+            "充电专属试看流不得写入 40 分钟 stream_url_cache"
+        );
+
+        // 正常完整 durl mp4 流允许缓存，二次请求命中缓存。
+        let normal1 = client
+            .resolve_audio_url_fresh("BV1NORMALMP41", 9002, 80, true, &settings, false)
+            .await
+            .unwrap();
+        assert!(!normal1.is_preview);
+        assert_eq!(normal1.ext, ".mp4");
+        let calls_after_normal = server.count_path("/bili/x/player/wbi/playurl");
+        let _normal2 = client
+            .resolve_audio_url_fresh("BV1NORMALMP41", 9002, 80, true, &settings, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.count_path("/bili/x/player/wbi/playurl"),
+            calls_after_normal,
+            "正常完整 durl mp4 流应正常命中进程内流缓存"
+        );
+    }
+
+    #[tokio::test]
+    async fn bw014_bw021_bw052_bw055_api_code_mapping_multipart_chapters_shortlink_and_season_single_shot() {
+        let server = MockServer::start(|req| match req.path_only.as_str() {
+            "/bili/x/web-interface/nav" => MockResponse::json(nav_payload()),
+            "/bili/x/web-interface/view" => {
+                let bvid = req.query_param("bvid").unwrap_or_default();
+                match bvid.as_str() {
+                    "BV1UNAUTH0001" => {
+                        MockResponse::json(json!({"code": -101, "message": "账号未登录"}))
+                    }
+                    "BV1NOTFND0001" => {
+                        MockResponse::json(json!({"code": 62002, "message": "稿件不可见"}))
+                    }
+                    "BV1REGION0001" => {
+                        MockResponse::json(json!({"code": -10403, "message": "版权受限"}))
+                    }
+                    "BV1MULTIPCH01" => MockResponse::json(json!({
+                        "code": 0,
+                        "data": {
+                            "bvid": "BV1MULTIPCH01",
+                            "cid": 1001,
+                            "duration": 900,
+                            "desc": "00:00 第一章\n02:00 第二章",
+                            "pages": [
+                                {"cid": 1001, "page": 1, "part": "P1", "duration": 600},
+                                {"cid": 1002, "page": 2, "part": "P2", "duration": 300}
+                            ]
+                        }
+                    })),
+                    _ => MockResponse::text(404, "not found"),
+                }
+            }
+            "/bili/x/player/wbi/v2" => MockResponse::json(json!({"code": 0, "data": {"view_points": []}})),
+            "/hop1" => MockResponse {
+                status: 302,
+                headers: vec![("Location".to_string(), "/hop2".to_string())],
+                body: Vec::new(),
+            },
+            "/hop2" => MockResponse {
+                status: 302,
+                headers: vec![(
+                    "Location".to_string(),
+                    "/video/BV1MULTIPCH01".to_string(),
+                )],
+                body: Vec::new(),
+            },
+            "/evil-hop" => MockResponse {
+                status: 302,
+                headers: vec![(
+                    "Location".to_string(),
+                    "https://evil.example.com/steal".to_string(),
+                )],
+                body: Vec::new(),
+            },
+            "/bili/x/space/fav/season/list" => {
+                // 模拟一次返回 35 条 medias 的合集接口（BW-055）。
+                let medias: Vec<Value> = (1..=35)
+                    .map(|i| {
+                        json!({
+                            "attr": 0,
+                            "bvid": format!("BV1SEA{i:06}"),
+                            "title": format!("第{i}集"),
+                            "cover": "https://i0.hdslb.com/c.jpg",
+                            "upper": {"name": "合集UP"},
+                            "duration": 200,
+                            "ugc": {"first_cid": 5000 + i}
+                        })
+                    })
+                    .collect();
+                MockResponse::json(json!({
+                    "code": 0,
+                    "data": {
+                        "info": {"title": "大合集", "media_count": 35, "upper": {"name": "合集UP"}},
+                        "medias": medias
+                    }
+                }))
+            }
+            _ => MockResponse::text(404, "not found"),
+        })
+        .await;
+
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        // BW-014 错误码精确映射
+        assert!(matches!(
+            client.resolve_view(Some("BV1UNAUTH0001"), None, &settings).await,
+            Err(CoreError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            client.resolve_view(Some("BV1NOTFND0001"), None, &settings).await,
+            Err(CoreError::NotFound(_))
+        ));
+        let region_err = client
+            .resolve_view(Some("BV1REGION0001"), None, &settings)
+            .await
+            .unwrap_err();
+        assert!(region_err.to_string().contains("地区、版权或大会员"));
+
+        // BW-021 多 P 拆章取当前分 P 的精确 cid 与时长（300s 而非总时长 900s）
+        let p2_track = Track {
+            id: "tr_p2".to_string(),
+            source: "bilibili".to_string(),
+            bvid: "BV1MULTIPCH01".to_string(),
+            cid: 0,
+            page: 2,
+            ..Track::default()
+        };
+        let timeline = client
+            .fetch_chapters_for_track(&p2_track, &settings)
+            .await
+            .unwrap();
+        assert_eq!(timeline.cid, 1002);
+        assert_eq!(timeline.total_duration, 300);
+
+        // BW-052 多跳短链展开保留 ?p= 且拦截白名单外跳转
+        let expanded = client
+            .expand_short_link(&format!("{}/hop1?p=2", server.origin()))
+            .await
+            .unwrap();
+        assert!(expanded.contains("BV1MULTIPCH01"));
+        assert!(expanded.contains("p=2"));
+        assert!(client
+            .expand_short_link(&format!("{}/evil-hop", server.origin()))
+            .await
+            .is_none());
+
+        // BW-055 整套拉取一次返回 >20 条 medias 时仅发 1 次请求不重复拉取
+        let all_season = client
+            .fetch_all_collection_items("777", "season", None, &settings)
+            .await
+            .unwrap();
+        assert_eq!(all_season.len(), 35);
+        assert_eq!(server.count_path("/bili/x/space/fav/season/list"), 1);
     }
 }

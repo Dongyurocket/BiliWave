@@ -46,7 +46,10 @@ pub(crate) async fn get_lyrics(
         .resolve_lyrics(&track, &effective, custom_query, refresh)
         .await
     {
-        Ok(payload) => json_response(payload.to_value()),
+        Ok(payload) => {
+            state.cache.enforce_aux_cache_limits();
+            json_response(payload.to_value())
+        }
         Err(err) => core_error_response(&err),
     }
 }
@@ -102,7 +105,10 @@ async fn get_preview_lyrics(
         .resolve_lyrics(&track, &effective, custom_query, refresh)
         .await
     {
-        Ok(payload) => json_response(payload.to_value()),
+        Ok(payload) => {
+            state.cache.enforce_aux_cache_limits();
+            json_response(payload.to_value())
+        }
         Err(err) => core_error_response(&err),
     }
 }
@@ -153,7 +159,10 @@ pub(crate) async fn save_lyrics(
         .save_track_lyrics(&track, &body_value)
         .await
     {
-        Ok(payload) => json_response(payload.to_value()),
+        Ok(payload) => {
+            state.cache.enforce_aux_cache_limits();
+            json_response(payload.to_value())
+        }
         Err(CoreError::InvalidArgument(message)) => {
             error_response(StatusCode::BAD_REQUEST, message)
         }

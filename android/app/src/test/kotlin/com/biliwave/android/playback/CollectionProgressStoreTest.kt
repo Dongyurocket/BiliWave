@@ -253,4 +253,62 @@ class CollectionProgressStoreTest {
         val recovered = CollectionProgressStore(corruptBackend)
         assertTrue(recovered.progressMap.value.isEmpty())
     }
+
+    @Test
+    fun deferredInitialLoadHydratesBeforeAllFourWriteMethodsWithoutWipingPersistedEntries() {
+        // BW-011: persist 10 entries in backend, then create a fresh store with deferInitialLoad = true
+        // and immediately invoke write methods before any read/ensureLoaded().
+        val backend = InMemoryProgressBackend()
+        val seedStore = CollectionProgressStore(backend)
+        for (i in 1..10) {
+            val tr = part("tr_seed_$i", page = 1, durationSec = 900L)
+            seedStore.recordProgress(
+                collectionKey = "bvid:BV1SEED_$i",
+                track = tr,
+                positionMs = i * 10_000L,
+                durationMs = 900_000L,
+                force = true,
+                nowMs = 1_000L + i,
+            )
+        }
+        assertEquals(10, seedStore.progressMap.value.size)
+
+        // 1. Immediate recordProgress preserves all 10 existing entries + writes 11th -> 11 total
+        val deferredRecordStore = CollectionProgressStore(backend, deferInitialLoad = true)
+        deferredRecordStore.recordProgress(
+            collectionKey = "bvid:BV1NEW_11",
+            track = part("tr_new_11", page = 1, durationSec = 900L),
+            positionMs = 45_000L,
+            durationMs = 900_000L,
+            force = true,
+            nowMs = 2_000L,
+        )
+        assertEquals(11, deferredRecordStore.progressMap.value.size)
+        assertEquals(11, CollectionProgressStore(backend).progressMap.value.size)
+
+        // 2. Immediate advanceOnTrackCompleted preserves all 11 entries
+        val deferredAdvanceStore = CollectionProgressStore(backend, deferInitialLoad = true)
+        val ep1 = part("tr_adv_1", page = 1, durationSec = 600L)
+        val ep2 = part("tr_adv_2", page = 2, durationSec = 600L)
+        deferredAdvanceStore.advanceOnTrackCompleted(
+            collectionKey = "bvid:BV1ADV_12",
+            completedTrack = ep1,
+            orderedTracks = listOf(ep1, ep2),
+            nowMs = 3_000L,
+        )
+        assertEquals(12, deferredAdvanceStore.progressMap.value.size)
+        assertEquals("tr_adv_2", deferredAdvanceStore.getProgress("bvid:BV1ADV_12")?.lastTrackId)
+
+        // 3. Immediate clearProgress removes ONLY the target key, leaving 11 intact
+        val deferredClearStore = CollectionProgressStore(backend, deferInitialLoad = true)
+        deferredClearStore.clearProgress("bvid:BV1SEED_1")
+        assertEquals(11, deferredClearStore.progressMap.value.size)
+        assertNull(deferredClearStore.getProgress("bvid:BV1SEED_1"))
+        assertNotNull(deferredClearStore.getProgress("bvid:BV1SEED_2"))
+
+        // 4. Immediate pruneRemovedCollections hydrates persisted entries and keeps valid subset
+        val deferredPruneStore = CollectionProgressStore(backend, deferInitialLoad = true)
+        deferredPruneStore.pruneRemovedCollections(setOf("bvid:BV1SEED_2", "bvid:BV1NEW_11"))
+        assertEquals(setOf("bvid:BV1SEED_2", "bvid:BV1NEW_11"), deferredPruneStore.progressMap.value.keys)
+    }
 }

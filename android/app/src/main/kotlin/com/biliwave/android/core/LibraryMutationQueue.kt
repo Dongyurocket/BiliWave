@@ -1,8 +1,5 @@
 package com.biliwave.android.core
 
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Collections
@@ -19,9 +16,7 @@ import java.util.concurrent.atomic.AtomicLong
  * - guarantees no lost updates under concurrent taps (`Mutex`);
  * - eliminates the `gateway.loadLibrary()` reload after every single-item write;
  * - exposes a monotonic [mutationVersion] so a background full refresh can never overwrite a
- *   newer local mutation with an older snapshot;
- * - provides an optimistic favorite overlay that makes the heart flip instantly and rolls back
- *   precisely on failure.
+ *   newer local mutation with an older snapshot.
  */
 class LibraryMutationQueue(
     private val gateway: BiliWaveCoreGateway,
@@ -36,9 +31,6 @@ class LibraryMutationQueue(
 
     @Volatile
     private var cached: LibrarySnapshot? = null
-
-    private val _optimisticFavorites = MutableStateFlow<Map<String, Boolean>>(emptyMap())
-    val optimisticFavorites: StateFlow<Map<String, Boolean>> = _optimisticFavorites.asStateFlow()
 
     private val inFlightImportKeys: MutableSet<String> =
         Collections.synchronizedSet(LinkedHashSet<String>())
@@ -100,6 +92,63 @@ class LibraryMutationQueue(
         version.incrementAndGet()
     }
 
+    /**
+     * Serializes `patchSettings` through the mutation mutex (`BW-010`) so settings updates
+     * immediately refresh the authoritative snapshot and bump [mutationVersion].
+     */
+    suspend fun patchSettings(patch: SettingsPatch): SettingsViewData = mutex.withLock {
+        val updated = gateway.patchSettings(patch)
+        cached = cached?.copy(settings = updated)
+        version.incrementAndGet()
+        updated
+    }
+
+    /**
+     * Synchronizes an out-of-band persisted track update (e.g. `playCountIncremented` from
+     * `PlaybackController`) into the authoritative in-memory snapshot (`BW-010`).
+     */
+    suspend fun applyExternalTrackUpdate(updated: TrackItem) = mutex.withLock {
+        val snapshot = cached ?: return@withLock
+        if (snapshot.tracks.none { it.id == updated.id }) return@withLock
+        cached = snapshot.copy(
+            tracks = snapshot.tracks.map { if (it.id == updated.id) updated else it },
+        )
+        version.incrementAndGet()
+    }
+
+    /**
+     * Unlocks a corrupt-degraded library inside the mutation mutex (`BW-002`), updating [cached]
+     * and bumping [mutationVersion] so subsequent mutations immediately succeed.
+     */
+    suspend fun acknowledgeCorruptReset(): LibrarySnapshot = mutex.withLock {
+        val snapshot = gateway.acknowledgeCorruptReset()
+        cached = snapshot
+        version.incrementAndGet()
+        snapshot
+    }
+
+    /**
+     * Replaces or merges the library from a sanitized backup JSON inside the mutation mutex (`BW-010`, `BW-019`),
+     * atomically updating [cached] and bumping [mutationVersion] so subsequent mutations never
+     * see a stale pre-restore snapshot.
+     */
+    suspend fun importSanitizedLibraryJson(rawJson: String): LibrarySnapshot = mutex.withLock {
+        val snapshot = gateway.importSanitizedLibraryJson(rawJson)
+        cached = snapshot
+        version.incrementAndGet()
+        snapshot
+    }
+
+    suspend fun importSanitizedLibraryJson(
+        rawJson: String,
+        mode: LibraryImportMode,
+    ): LibrarySnapshot = mutex.withLock {
+        val snapshot = gateway.importSanitizedLibraryJson(rawJson, mode)
+        cached = snapshot
+        version.incrementAndGet()
+        snapshot
+    }
+
     /** Applies [playlists] returned by an external playlist write. */
     suspend fun updatePlaylists(playlists: List<PlaylistItem>) = mutex.withLock {
         val snapshot = cached ?: return@withLock
@@ -107,28 +156,27 @@ class LibraryMutationQueue(
         version.incrementAndGet()
     }
 
-    /**
-     * Toggles favorite on the authoritative track and exposes the target value through
-     * [optimisticFavorites] while the write is in flight (`L-01`).
-     */
-    suspend fun toggleFavorite(trackId: String): TrackItem {
-        var optimisticApplied = false
-        try {
-            return commit { snapshot ->
-                val current = snapshot.tracks.firstOrNull { it.id == trackId }
-                    ?: throw IllegalArgumentException("未找到曲目：$trackId")
-                val target = !current.favorite
-                _optimisticFavorites.value = _optimisticFavorites.value + (trackId to target)
-                optimisticApplied = true
-                val updated = gateway.patchTrack(trackId, TrackPatch(favorite = target))
-                snapshot.copy(
-                    tracks = snapshot.tracks.map { if (it.id == trackId) updated else it },
-                ) to updated
-            }
-        } finally {
-            if (optimisticApplied) {
-                _optimisticFavorites.value = _optimisticFavorites.value - trackId
-            }
+    /** Toggles favorite on the authoritative track (`BW-078`). */
+    suspend fun toggleFavorite(trackId: String): TrackItem = commit { snapshot ->
+        val current = snapshot.tracks.firstOrNull { it.id == trackId }
+            ?: throw IllegalArgumentException("未找到曲目：$trackId")
+        val updated = gateway.patchTrack(trackId, TrackPatch(favorite = !current.favorite))
+        snapshot.copy(
+            tracks = snapshot.tracks.map { if (it.id == trackId) updated else it },
+        ) to updated
+    }
+
+    /** Sets explicit favorite target on the authoritative track (safe under rapid double-taps, `BW-078`). */
+    suspend fun setFavorite(trackId: String, favorite: Boolean): TrackItem = commit { snapshot ->
+        val current = snapshot.tracks.firstOrNull { it.id == trackId }
+            ?: throw IllegalArgumentException("未找到曲目：$trackId")
+        if (current.favorite == favorite) {
+            snapshot to current
+        } else {
+            val updated = gateway.patchTrack(trackId, TrackPatch(favorite = favorite))
+            snapshot.copy(
+                tracks = snapshot.tracks.map { if (it.id == trackId) updated else it },
+            ) to updated
         }
     }
 
@@ -140,27 +188,55 @@ class LibraryMutationQueue(
     }
 
     suspend fun favoriteTracks(trackIds: List<String>, favorite: Boolean = true): List<TrackItem> =
-        commit { snapshot ->
+        mutex.withLock {
+            val snapshot = cached ?: gateway.loadLibrary().also { cached = it }
             var tracks = snapshot.tracks
             val updatedTracks = mutableListOf<TrackItem>()
-            trackIds.distinct().forEach { id ->
-                val updated = gateway.patchTrack(id, TrackPatch(favorite = favorite))
-                updatedTracks += updated
-                tracks = tracks.map { if (it.id == id) updated else it }
+            try {
+                trackIds.distinct().forEach { id ->
+                    val updated = gateway.patchTrack(id, TrackPatch(favorite = favorite))
+                    updatedTracks += updated
+                    tracks = tracks.map { if (it.id == id) updated else it }
+                }
+                cached = snapshot.copy(tracks = tracks)
+                version.incrementAndGet()
+                updatedTracks
+            } catch (err: Throwable) {
+                if (updatedTracks.isNotEmpty()) {
+                    cached = snapshot.copy(tracks = tracks)
+                    version.incrementAndGet()
+                }
+                throw err
             }
-            snapshot.copy(tracks = tracks) to updatedTracks
         }
 
-    suspend fun deleteTracks(trackIds: List<String>) = commit { snapshot ->
-        val deleted = trackIds.distinct()
-        deleted.forEach { gateway.deleteTrack(it) }
-        val deletedSet = deleted.toSet()
-        snapshot.copy(
-            tracks = snapshot.tracks.filterNot { it.id in deletedSet },
-            playlists = snapshot.playlists.map { playlist ->
-                playlist.copy(trackIds = playlist.trackIds.filterNot { it in deletedSet })
-            },
-        ) to Unit
+    suspend fun deleteTracks(trackIds: List<String>) = mutex.withLock {
+        val snapshot = cached ?: gateway.loadLibrary().also { cached = it }
+        val deletedIds = linkedSetOf<String>()
+        try {
+            trackIds.distinct().forEach { id ->
+                gateway.deleteTrack(id)
+                deletedIds += id
+            }
+            cached = snapshot.copy(
+                tracks = snapshot.tracks.filterNot { it.id in deletedIds },
+                playlists = snapshot.playlists.map { playlist ->
+                    playlist.copy(trackIds = playlist.trackIds.filterNot { it in deletedIds })
+                },
+            )
+            version.incrementAndGet()
+        } catch (err: Throwable) {
+            if (deletedIds.isNotEmpty()) {
+                cached = snapshot.copy(
+                    tracks = snapshot.tracks.filterNot { it.id in deletedIds },
+                    playlists = snapshot.playlists.map { playlist ->
+                        playlist.copy(trackIds = playlist.trackIds.filterNot { it in deletedIds })
+                    },
+                )
+                version.incrementAndGet()
+            }
+            throw err
+        }
     }
 
     suspend fun addTrackToPlaylist(playlistId: String, trackId: String): PlaylistMutation =

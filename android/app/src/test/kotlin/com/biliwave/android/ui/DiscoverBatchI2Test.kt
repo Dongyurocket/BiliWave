@@ -176,7 +176,7 @@ class DiscoverBatchI2Test {
         )
         assertEquals(listOf("click", "pubdate"), UpSortOrder.entries.map { it.wireValue })
         assertEquals(
-            listOf("totalrank", "click", "dm", "stow"),
+            listOf("totalrank", "click", "pubdate", "dm", "stow"),
             SearchSortOrder.entries.map { it.wireValue },
         )
 

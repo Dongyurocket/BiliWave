@@ -5,6 +5,14 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import com.biliwave.android.core.TrackItem
 import kotlinx.coroutines.delay
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Timeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -13,7 +21,10 @@ import org.junit.Test
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.lang.reflect.Proxy
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(UnstableApi::class)
 class Batch3PlaybackAndCacheTest {
@@ -153,22 +164,94 @@ class Batch3PlaybackAndCacheTest {
             tried,
         )
 
-        // Non-403/404/410 error (e.g. HTTP 500) surfaces immediately without iterating backups
-        val tried500 = mutableListOf<String>()
+        // BW-042: HTTP 5xx, 429, and connect/timeout IOExceptions switch to backup CDN.
+        val triedTransient = mutableListOf<String>()
+        val transientOk = BiliHttpDataSourceFactory.openWithBackupFallback(
+            primaryUrl = "https://cdn1.bilivideo.com/a.m4s",
+            backupUrls = listOf(
+                "https://cdn2.bilivideo.com/a.m4s",
+                "https://cdn3.bilivideo.com/a.m4s",
+                "https://cdn4.bilivideo.com/a.m4s",
+                "https://cdn5.bilivideo.com/a.m4s",
+            ),
+            statusCodeExtractor = { (it as? FakeHttpStatusException)?.statusCode },
+        ) { url ->
+            triedTransient += url
+            when (url) {
+                "https://cdn1.bilivideo.com/a.m4s" -> throw FakeHttpStatusException(502)
+                "https://cdn2.bilivideo.com/a.m4s" -> throw FakeHttpStatusException(429)
+                "https://cdn3.bilivideo.com/a.m4s" -> throw SocketTimeoutException("read timed out")
+                "https://cdn4.bilivideo.com/a.m4s" -> throw ConnectException("connection refused")
+                else -> 67890L
+            }
+        }
+        assertEquals(67890L, transientOk)
+        assertEquals(5, triedTransient.size)
+
+        // Non-retryable client error (HTTP 400) and explicit cancellation (InterruptedIOException) stop immediately.
+        val tried400 = mutableListOf<String>()
         try {
             BiliHttpDataSourceFactory.openWithBackupFallback(
                 primaryUrl = "https://cdn1.bilivideo.com/a.m4s",
                 backupUrls = listOf("https://cdn2.bilivideo.com/a.m4s"),
                 statusCodeExtractor = { (it as? FakeHttpStatusException)?.statusCode },
             ) { url ->
-                tried500 += url
-                throw FakeHttpStatusException(500)
+                tried400 += url
+                throw FakeHttpStatusException(400)
             }
-            fail("Expected HTTP 500 exception")
+            fail("Expected HTTP 400 exception")
         } catch (err: FakeHttpStatusException) {
-            assertEquals(500, err.statusCode)
-            assertEquals(listOf("https://cdn1.bilivideo.com/a.m4s"), tried500)
+            assertEquals(400, err.statusCode)
+            assertEquals(listOf("https://cdn1.bilivideo.com/a.m4s"), tried400)
         }
+
+        val triedInterrupted = mutableListOf<String>()
+        try {
+            BiliHttpDataSourceFactory.openWithBackupFallback(
+                primaryUrl = "https://cdn1.bilivideo.com/a.m4s",
+                backupUrls = listOf("https://cdn2.bilivideo.com/a.m4s"),
+                statusCodeExtractor = { null },
+            ) { url ->
+                triedInterrupted += url
+                throw InterruptedIOException("cancelled")
+            }
+            fail("Expected InterruptedIOException")
+        } catch (_: InterruptedIOException) {
+            assertEquals(listOf("https://cdn1.bilivideo.com/a.m4s"), triedInterrupted)
+        }
+    }
+
+    @Test
+    fun okHttpStreamDataSourceCloseCancelsActiveCall() {
+        val cancelled = AtomicBoolean(false)
+        val fakeCallFactory = Call.Factory { request ->
+            object : Call {
+                override fun request(): Request = request
+                override fun execute(): Response = Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body("hello-stream".toResponseBody("audio/mp4".toMediaType()))
+                    .build()
+                override fun enqueue(responseCallback: Callback) = Unit
+                override fun cancel() {
+                    cancelled.set(true)
+                }
+                override fun isExecuted(): Boolean = true
+                override fun isCanceled(): Boolean = cancelled.get()
+                override fun timeout(): Timeout = Timeout.NONE
+                override fun clone(): Call = this
+            }
+        }
+        val source = BiliHttpDataSourceFactory.OkHttpStreamDataSource(fakeCallFactory)
+        val request = Request.Builder()
+            .url("https://cdn.bilivideo.com/test.m4s")
+            .build()
+        source.executeRequest(request).close()
+        assertFalse(cancelled.get())
+        source.close()
+        assertTrue("BW-042: OkHttpStreamDataSource.close() must cancel active OkHttp Call", cancelled.get())
     }
 
     @Test

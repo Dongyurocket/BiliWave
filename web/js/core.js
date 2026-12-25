@@ -28,6 +28,10 @@
     return `${n}播放`;
   }
 
+  function isImeComposing(e) {
+    return Boolean(e?.isComposing || e?.keyCode === 229);
+  }
+
   function escapeHtml(str) {
     return String(str ?? "")
       .replace(/&/g, "&amp;")
@@ -103,6 +107,63 @@
     return `${full}${sep}token=${encodeURIComponent(bridge.token)}`;
   }
 
+  const mediaTokenCache = new Map();
+
+  function mediaTokenExpiryMs(token) {
+    const parts = String(token || "").split(".");
+    if (parts.length >= 2 && parts[0] === "m1") {
+      const exp = Number(parts[1]);
+      if (Number.isFinite(exp) && exp > 0) return exp * 1000;
+    }
+    return 0;
+  }
+
+  function getCachedMediaToken(pathKey) {
+    const entry = mediaTokenCache.get(pathKey);
+    if (!entry) return "";
+    if (entry.expiresAt && Date.now() >= entry.expiresAt - 15000) {
+      mediaTokenCache.delete(pathKey);
+      return "";
+    }
+    return entry.token;
+  }
+
+  async function issueMediaToken(path) {
+    const invoke = getTauriInvoke();
+    if (!invoke || !path) return "";
+    try {
+      const res = await invoke("issue_media_token", { path });
+      const token = typeof res === "string" ? res : String(res?.token || "");
+      if (!token) return "";
+      mediaTokenCache.set(path, { token, expiresAt: mediaTokenExpiryMs(token) });
+      return token;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  /**
+   * Resolve a media URL preferring a short-lived scoped `m1.` token issued by the
+   * Tauri runtime. Standalone browser mode keeps the legacy mediaUrl() behavior.
+   */
+  async function mediaUrlAsync(path) {
+    if (!path) return "";
+    const bridge = getDesktopBridge();
+    if (!bridge) return path;
+    const invoke = getTauriInvoke();
+    if (invoke) {
+      const cleanPath = String(path).split("?")[0];
+      let token = getCachedMediaToken(cleanPath);
+      if (!token) token = await issueMediaToken(cleanPath);
+      if (token) {
+        const full = apiUrl(path);
+        const sep = full.includes("?") ? "&" : "?";
+        return `${full}${sep}token=${encodeURIComponent(token)}`;
+      }
+    }
+    return mediaUrl(path);
+  }
+
   async function api(path, opts = {}) {
     const bridge = getDesktopBridge();
     const reqOpts = { ...opts };
@@ -131,7 +192,9 @@
   }
 
   async function openInUserBrowser(url) {
-    if (!url) return;
+    const raw = String(url ?? "").trim();
+    if (!raw || /[\u0000-\u001f\u007f]/.test(raw) || !/^https?:\/\//i.test(raw)) return false;
+    url = raw;
     const invoke = getTauriInvoke();
     if (invoke) {
       try {
@@ -209,6 +272,7 @@
     fmtTime,
     fmtBytes,
     fmtViews,
+    isImeComposing,
     escapeHtml,
     looksLikeVideoInput,
     isMacPlatform,
@@ -219,6 +283,8 @@
     getTauriInvoke,
     apiUrl,
     mediaUrl,
+    mediaUrlAsync,
+    issueMediaToken,
     api,
     fetchBackendHealth,
     openInUserBrowser,

@@ -762,9 +762,8 @@ async fn shutdown_cancels_background_cache_and_closes_listener() {
         TcpStream::connect(addr),
     )
     .await;
-    match connect_result {
-        Ok(Ok(_stream)) => panic!("关闭后仍可连接本地服务"),
-        Ok(Err(_)) | Err(_) => {}
+    if let Ok(Ok(_stream)) = connect_result {
+        panic!("关闭后仍可连接本地服务");
     }
     // 曲库已原子落盘。
     let disk_text = std::fs::read_to_string(env.library_file()).expect("读取退出后的 library.json");
@@ -1993,13 +1992,24 @@ async fn cd11_vip_hires_upgrade_failure_preserves_existing_m4a_cache() {
     std::fs::create_dir_all(env.audio_cache_dir()).unwrap();
     std::fs::write(&existing_m4a, vec![0x42u8; 6000]).unwrap();
 
-    // Hi-Res 上游 503 失败时，既有 .m4a 缓存文件必须完好无损。
+    // BW-028：本地 .m4a 缓存命中必须零阻塞立即返回 HIT（VIP 升级探测改后台异步）。
     let resp = env
         .auth(env.client.get(env.url(&format!("/api/stream/{tid}"))))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status().as_u16(), 502);
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.headers().get("x-biliwave-cache").unwrap(), "HIT");
+    assert_eq!(resp.bytes().await.unwrap().len(), 6000);
+    // 后台升级探测即使遇到 Hi-Res 上游 503 失败，既有 .m4a 缓存文件也必须完好无损。
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            mock.count_path("/x/player/wbi/playurl") >= 1
+        })
+        .await,
+        "BW-028: 缓存 HIT 后应异步发起一次 Hi-Res 升级探测"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
         existing_m4a.is_file(),
         "CD-11: Hi-Res 下载失败绝不能提前删除既有 .m4a 缓存"

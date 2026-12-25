@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.biliwave.android.BiliWaveApplication
@@ -25,6 +26,7 @@ import com.biliwave.android.core.LibraryCollectionItem
 import com.biliwave.android.core.LibraryDisplayEntry
 import com.biliwave.android.core.LibraryFilterTab
 import com.biliwave.android.core.LibraryCollectionKind
+import com.biliwave.android.core.LibraryImportMode
 import com.biliwave.android.core.LibraryMutationQueue
 import com.biliwave.android.core.LyricSearchResult
 import com.biliwave.android.core.PlayMode
@@ -81,8 +83,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -222,6 +222,7 @@ object LibraryBatchOps {
  */
 data class BatchSubscribedUiState(
     val visible: Boolean = false,
+    val isLoadingFolders: Boolean = false,
     val categoryFilter: FavCategoryFilter = FavCategoryFilter.COLLECTED,
     val searchQuery: String = "",
     val selectedKeys: Set<String> = emptySet(),
@@ -245,6 +246,8 @@ data class BiliWaveUiState(
     val cacheStats: CacheStatsData = CacheStatsData(),
     val cachedTrackKeys: Set<String> = emptySet(),
     val backendName: String = "",
+    val degradedFromCorrupt: Boolean = false,
+    val corruptBackupPath: String? = null,
     val favoritesOnly: Boolean = false,
     val cachedOnly: Boolean = false,
     val libraryFilterTab: LibraryFilterTab = LibraryFilterTab.ALL,
@@ -260,6 +263,7 @@ data class BiliWaveUiState(
     val isLoadingMoreDiscover: Boolean = false,
     val isAddingPriorityUp: Boolean = false,
     val priorityUpAddedCount: Long = 0,
+    val priorityUpError: String? = null,
     val hasMoreDiscover: Boolean = true,
     val discoverError: String? = null,
     val discoverLoadMoreError: String? = null,
@@ -304,6 +308,7 @@ data class BiliWaveUiState(
     val previewUseSeason: Boolean = false,
     val resolveSessionId: Long = 0L,
     val isResolving: Boolean = false,
+    val importErrorMessage: String? = null,
     // Lyrics search & custom editor
     val lyricSearchResults: List<LyricSearchResult> = emptyList(),
     val isSearchingLyrics: Boolean = false,
@@ -313,11 +318,13 @@ data class BiliWaveUiState(
     val showQrDialog: Boolean = false,
     val showCookieDialog: Boolean = false,
     val isSubmittingCookie: Boolean = false,
+    val cookieLoginError: String? = null,
     // Library JSON export/import modal
     val showExportImportDialog: Boolean = false,
     val exportedLibraryJson: String = "",
     val pendingBackup: BackupPreview? = null,
     val isImportingBackup: Boolean = false,
+    val backupImportError: String? = null,
     // Fullscreen player & shared queue sheet
     val showNowPlayingSheet: Boolean = false,
     val showQueueSheet: Boolean = false,
@@ -326,8 +333,6 @@ data class BiliWaveUiState(
     val isCheckingUpdate: Boolean = false,
     val availableUpdate: UpdateCheckInfo? = null,
     val showUpdateDialog: Boolean = false,
-    // Tiered liquid-glass toast feedback (replaces default dark Material 3 Snackbar)
-    val toastNotice: ToastNotice? = null,
 )
 
 /**
@@ -510,14 +515,31 @@ internal suspend fun LibrarySnapshot.syncImportedSettings(
     setMode(PlayMode.fromWire(settings.playMode))
 }
 
+internal fun BiliWaveUiState.withLibrarySnapshot(
+    snapshot: LibrarySnapshot,
+    cacheStats: CacheStatsData = snapshot.cacheStats,
+    backendName: String = this.backendName,
+): BiliWaveUiState =
+    withTracks(snapshot.tracks).copy(
+        playlists = snapshot.playlists,
+        settings = snapshot.settings,
+        cacheStats = cacheStats,
+        backendName = backendName,
+        degradedFromCorrupt = snapshot.degradedFromCorrupt,
+        corruptBackupPath = snapshot.corruptBackupPath,
+    )
+
 internal fun BiliWaveUiState.afterBackupImport(snapshot: LibrarySnapshot) =
     withTracks(snapshot.tracks).copy(
         playlists = snapshot.playlists,
         settings = snapshot.settings,
+        degradedFromCorrupt = snapshot.degradedFromCorrupt,
+        corruptBackupPath = snapshot.corruptBackupPath,
         showExportImportDialog = false,
         pendingBackup = null,
         exportedLibraryJson = "",
         isImportingBackup = false,
+        backupImportError = null,
     )
 
 @OptIn(FlowPreview::class)
@@ -540,8 +562,6 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     private val discoverPrefs by lazy {
         app.getSharedPreferences("biliwave_discover_prefs", Context.MODE_PRIVATE)
     }
-    /** Off-main-thread index builder (`F-01`): rebuilt only when `tracks` or order flags change. */
-    private val stateIndexScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile
     private var collectionMembershipByTrackId: Map<String, CollectionMembership> = emptyMap()
 
@@ -562,8 +582,17 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     private val undoActions = LinkedHashMap<Long, () -> Unit>()
     private var undoDismissJob: Job? = null
-    private val importGuardMutex = Mutex()
-    private val inFlightImportKeys = mutableSetOf<String>()
+    private val playlistReorderCoordinator by lazy {
+        PlaylistReorderCoordinator(
+            scope = viewModelScope,
+            commitOrder = { playlistId, trackIds ->
+                libraryMutations.updatePlaylistTracks(playlistId, trackIds).playlist
+            },
+        )
+    }
+    private val trackFavoriteCoordinator by lazy {
+        TrackFavoriteCoordinator(libraryMutations)
+    }
 
     val initState: StateFlow<CoreInitState> = app.initState
     val playbackState: StateFlow<PlaybackUiState> get() = playbackController.state
@@ -613,15 +642,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     private var accountGeneration = 0L
     val authGeneration: Long get() = accountGeneration
     private val toastActionByNoticeId = LinkedHashMap<Long, () -> Unit>()
-    private var lastObservedProgressTrackId: String? = null
-    private var lastObservedProgressPosMs: Long = 0L
-    private var lastObservedProgressDurMs: Long = 0L
-    private var cachedInitialSnapshot: LibrarySnapshot? = null
+    private var lastToastNotice: ToastNotice? = null
 
     init {
-        _uiState.update { it.copy(autoCheckUpdate = updateManager.isAutoCheckEnabled()) }
-        // F-03 / L-06: every SharedPreferences/JSON cold-start read happens on Dispatchers.IO.
+        // F-03 / L-06 / BW-085: every SharedPreferences/JSON cold-start read happens on Dispatchers.IO.
         viewModelScope.launch(Dispatchers.IO) {
+            val autoCheckUpdate = updateManager.isAutoCheckEnabled()
             val searchHistory = loadSearchHistory()
             val sortOrder = loadLibrarySortOrder()
             val reversedKeys = loadReversedCollectionKeys()
@@ -629,6 +655,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             withContext(Dispatchers.Main.immediate) {
                 _uiState.update {
                     it.copy(
+                        autoCheckUpdate = autoCheckUpdate,
                         searchHistory = searchHistory,
                         librarySortOrder = sortOrder,
                         reversedCollectionKeys = reversedKeys,
@@ -655,30 +682,34 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
         }
-        // F-01: 5s sampled, I/O-confined progress persistence (never re-seeds the root UI state).
+        // F-01: 5s sampled, I/O-confined periodic progress persistence (never re-seeds root UI state).
         viewModelScope.launch {
             playbackController.progressState
                 .sample(5_000L)
                 .flowOn(Dispatchers.Default)
                 .collect { progress ->
-                val pbState = playbackController.state.value
-                val track = pbState.currentTrack
-                if (track == null || track.isPreview) {
-                    lastObservedProgressTrackId = null
-                    lastObservedProgressPosMs = 0L
-                    lastObservedProgressDurMs = 0L
-                    return@collect
+                    val pbState = playbackController.state.value
+                    val track = pbState.currentTrack
+                    if (track == null || track.isPreview) return@collect
+                    val durMs = progress.durationMs.takeIf { it > 0L } ?: (track.duration * 1000L)
+                    recordProgressForTrack(
+                        track = track,
+                        positionMs = progress.currentPositionMs,
+                        durationMs = durMs,
+                        force = false,
+                    )
                 }
-                val durMs = progress.durationMs.takeIf { it > 0L } ?: (track.duration * 1000L)
-                lastObservedProgressTrackId = track.id
-                lastObservedProgressPosMs = progress.currentPositionMs
-                lastObservedProgressDurMs = durMs
-                recordProgressForTrack(
-                    track = track,
-                    positionMs = progress.currentPositionMs,
-                    durationMs = durMs,
-                    force = false,
-                )
+        }
+        // BW-041: explicit natural track completion advances collection progress immediately without 5s lag.
+        viewModelScope.launch {
+            playbackController.trackCompleted.collect { completedTrack ->
+                onTrackCompleted(completedTrack)
+            }
+        }
+        // BW-105: surface non-playback operation errors (e.g. lyric offset save failure) via toast.
+        viewModelScope.launch {
+            playbackController.operationErrors.collect { errorMsg ->
+                postError(errorMsg)
             }
         }
         viewModelScope.launch {
@@ -691,8 +722,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
         }
-        // AU-06: Independent play/pause & track-switch collector so pause/switch ALWAYS force-flushes
-        // progress even though `progressState` stops emitting when `!isPlaying`.
+        // AU-06 / BW-041: Independent play/pause & track-switch collector flushing from real-time
+        // progress state (never stale 5s sample caches) and skipping tracks already advanced via `trackCompleted`.
         viewModelScope.launch {
             var prevTrack: TrackItem? = null
             var prevIsPlaying = false
@@ -708,17 +739,19 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     if (prev != null && !prev.isPreview) {
                         val trackChanged = prev.id != curTrack?.id
                         val pausedNow = prevIsPlaying && !curIsPlaying && curTrack?.id == prev.id
-                        if (trackChanged || pausedNow) {
-                            val flushPosMs = if (lastObservedProgressTrackId == prev.id) {
-                                lastObservedProgressPosMs
+                        val naturallyCompleted = playbackController.lastNaturallyCompletedTrackId == prev.id
+                        if ((trackChanged || pausedNow) && !naturallyCompleted) {
+                            val (flushPosMs, flushDurMs) = if (pausedNow) {
+                                val live = playbackController.progressState.value
+                                val dur = live.durationMs.takeIf { it > 0L } ?: (prev.duration * 1000L)
+                                live.currentPositionMs to dur
                             } else {
-                                playbackController.progressState.value.currentPositionMs
-                            }
-                            val flushDurMs = if (lastObservedProgressTrackId == prev.id && lastObservedProgressDurMs > 0L) {
-                                lastObservedProgressDurMs
-                            } else {
-                                playbackController.progressState.value.durationMs.takeIf { it > 0L }
-                                    ?: (prev.duration * 1000L)
+                                val snap = playbackController.lastPositionForTrack(prev.id)
+                                if (snap != null) {
+                                    snap.positionMs to (snap.durationMs.takeIf { it > 0L } ?: (prev.duration * 1000L))
+                                } else {
+                                    0L to (prev.duration * 1000L)
+                                }
                             }
                             recordProgressForTrack(
                                 track = prev,
@@ -732,9 +765,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     prevIsPlaying = curIsPlaying
                 }
         }
-        // AU-07: Sync live playCount increments from PlaybackController into uiState.tracks.
+        // AU-07 / BW-010: Sync live playCount increments through `libraryMutations` and into `uiState.tracks`.
         viewModelScope.launch {
             playbackController.playCountIncremented.collect { updated ->
+                libraryMutations.applyExternalTrackUpdate(updated)
                 _uiState.update { st ->
                     if (st.tracks.none { it.id == updated.id }) st
                     else st.copy(tracks = st.tracks.map { if (it.id == updated.id) updated else it })
@@ -758,11 +792,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             app.initState.collect { state ->
                 if (state is CoreInitState.Ready && !hasLoadedInitialData) {
                     hasLoadedInitialData = true
-                    cachedInitialSnapshot = state.initialSnapshot
                     _uiState.update { it.copy(backendName = state.backendName) }
                     playbackController.connect()
-                    // F-03: consume the single cold-start snapshot instead of loading library.json twice.
-                    refreshAll(initialSnapshot = state.initialSnapshot)
+                    // BW-007: consume the one-shot cold-start snapshot so recreated ViewModels
+                    // (after Activity Back while playback service keeps process alive) reload fresh library.json.
+                    val coldSnapshot = app.consumeColdStartSnapshot()
+                    refreshAll(initialSnapshot = coldSnapshot)
                     scheduleAutoUpdateCheck()
                     pendingShareText?.let { pending ->
                         pendingShareText = null
@@ -779,17 +814,49 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
+     * Advances collection/long-audio resume progress immediately on natural track completion (`BW-041`),
+     * independent of the 5-second progress sampling interval.
+     */
+    fun onTrackCompleted(track: TrackItem) {
+        if (track.isPreview) return
+        if (playbackController.state.value.playMode == PlayMode.REPEAT_ONE) return
+        val membership = collectionMembershipByTrackId[track.id]
+        if (membership != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    collectionProgressStore.advanceOnTrackCompleted(
+                        collectionKey = membership.collectionKey,
+                        completedTrack = track,
+                        orderedTracks = membership.orderedTracks,
+                    )
+                }
+            }
+        } else if (CollectionProgressStore.shouldTrackLongAudioProgress(track.duration)) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    collectionProgressStore.advanceOnTrackCompleted(
+                        collectionKey = "track:${track.id}",
+                        completedTrack = track,
+                        orderedTracks = listOf(track),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
      * Lifecycle hook (`ON_STOP` / app backgrounding, `AU-06`) that immediately persists the
      * active track's playback progress with `force = true`.
      */
     fun flushPlaybackProgress() {
         val track = playbackController.state.value.currentTrack ?: return
         if (track.isPreview) return
+        if (playbackController.lastNaturallyCompletedTrackId == track.id) return
         val progress = playbackController.progressState.value
         // Real current position (including a user drag backwards); never `maxOf` the last tick.
         val posMs = progress.currentPositionMs
         val durMs = progress.durationMs.takeIf { it > 0L }
-            ?: lastObservedProgressDurMs.takeIf { lastObservedProgressTrackId == track.id && it > 0L }
+            ?: playbackController.lastPositionForTrack(track.id)?.durationMs?.takeIf { it > 0L }
             ?: (track.duration * 1000L)
         recordProgressForTrack(
             track = track,
@@ -805,13 +872,11 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             val startVersion = libraryMutations.mutationVersion
             var hasStoredCookie = false
             runCatchingNonCancellation {
-                val snapshot = initialSnapshot ?: run {
-                    // F-03/L-01: reject a background snapshot that raced a newer local mutation.
-                    libraryMutations.refreshIfCurrent(startVersion) ?: return@launch
-                }
-                if (initialSnapshot != null) {
-                    libraryMutations.prime(initialSnapshot)
-                }
+                val snapshot = loadLibraryForViewModelStart(
+                    coldStartSnapshot = initialSnapshot,
+                    libraryMutations = libraryMutations,
+                    startVersion = startVersion,
+                ) ?: return@launch
                 hasStoredCookie = snapshot.settings.hasCookie
                 withContext(Dispatchers.IO) {
                     mediaCacheManager.updateSettings(
@@ -849,9 +914,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 playbackController.syncLibraryTracks(snapshot.tracks)
                 _uiState.update {
-                    it.withTracks(snapshot.tracks).copy(
-                        playlists = snapshot.playlists,
-                        settings = snapshot.settings,
+                    it.withLibrarySnapshot(
+                        snapshot = snapshot,
                         cacheStats = realCacheStats,
                         backendName = gateway.backendName,
                     )
@@ -945,7 +1009,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     private fun saveReversedCollectionKeys(keys: Set<String>) {
         runCatching {
-            discoverPrefs.edit().putStringSet(KEY_REVERSED_COLLECTIONS, keys.toSet()).apply()
+            discoverPrefs.edit { putStringSet(KEY_REVERSED_COLLECTIONS, keys.toSet()) }
         }
     }
 
@@ -1016,7 +1080,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     private fun saveLibrarySortOrder(order: LibrarySortOrder) {
         runCatching {
-            discoverPrefs.edit().putString(KEY_LIBRARY_SORT, order.name).apply()
+            discoverPrefs.edit { putString(KEY_LIBRARY_SORT, order.name) }
         }
     }
 
@@ -1035,8 +1099,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun clearToast() {
-        val currentId = _uiState.value.toastNotice?.id
-        _uiState.update { it.copy(toastNotice = null) }
+        val currentId = lastToastNotice?.id
+        lastToastNotice = null
         if (currentId != null) {
             toastActionByNoticeId.remove(currentId)
         }
@@ -1044,9 +1108,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissToast(noticeId: Long) {
         toastActionByNoticeId.remove(noticeId)
-        _uiState.update { st ->
-            if (st.toastNotice?.id == noticeId) st.copy(toastNotice = null) else st
-        }
+        if (lastToastNotice?.id == noticeId) lastToastNotice = null
     }
 
     fun postMessage(message: String) {
@@ -1075,9 +1137,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     /** Executes the action associated with the active notice, then collapses the pill. */
     fun performToastAction(noticeId: Long) {
         val action = toastActionByNoticeId.remove(noticeId)
-        _uiState.update { st ->
-            if (st.toastNotice?.id == noticeId) st.copy(toastNotice = null) else st
-        }
+        if (lastToastNotice?.id == noticeId) lastToastNotice = null
         action?.invoke()
     }
 
@@ -1131,31 +1191,25 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         actionLabel: String?,
         action: (() -> Unit)?,
     ) {
-        var emittedNotice: ToastNotice? = null
-        _uiState.update { st ->
-            val previousId = st.toastNotice?.id
-            val replacement = ToastNoticePolicy.createReplacement(
-                previous = st.toastNotice,
-                message = message,
-                tone = tone,
-                actionLabel = actionLabel,
-            )
-                ?: return@update st
-            if (previousId != null && previousId != replacement.id) {
-                toastActionByNoticeId.remove(previousId)
-            }
-            if (action != null && replacement.actionLabel != null) {
-                toastActionByNoticeId[replacement.id] = action
-            } else {
-                toastActionByNoticeId.remove(replacement.id)
-            }
-            emittedNotice = replacement
-            st.copy(toastNotice = replacement)
+        val previous = lastToastNotice
+        val replacement = ToastNoticePolicy.createReplacement(
+            previous = previous,
+            message = message,
+            tone = tone,
+            actionLabel = actionLabel,
+        ) ?: return
+        val previousId = previous?.id
+        if (previousId != null && previousId != replacement.id) {
+            toastActionByNoticeId.remove(previousId)
         }
-        emittedNotice?.let { notice ->
-            // Monotonic seq so two identical messages are never conflated by collectors.
-            _uiEvents.tryEmit(UiEvent(seq = noticeSeq.incrementAndGet(), notice = notice))
+        if (action != null && replacement.actionLabel != null) {
+            toastActionByNoticeId[replacement.id] = action
+        } else {
+            toastActionByNoticeId.remove(replacement.id)
         }
+        lastToastNotice = replacement
+        // Single monotonic uiEvents stream (BW-084): avoids mutating BiliWaveUiState on every toast.
+        _uiEvents.tryEmit(UiEvent(seq = noticeSeq.incrementAndGet(), notice = replacement))
     }
 
     fun postSuccess(message: String) = postMessage(message, NoticeTone.SUCCESS)
@@ -1165,13 +1219,23 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     // --- Share Intent & Bilibili URL Import ---
 
     fun handleIncomingShareText(sharedText: String?) {
-        val extracted = ShareUrlExtractor.extractInputForResolve(sharedText) ?: return
-        if (app.initState.value !is CoreInitState.Ready) {
-            pendingShareText = extracted
-            return
+        when (val resolution = resolveIncomingShareText(sharedText)) {
+            IncomingShareResolution.Blank -> return
+            IncomingShareResolution.Invalid -> {
+                // BW-085: surface explicit feedback when shared text contains no Bilibili link/BV.
+                postError(INVALID_SHARE_TEXT_MESSAGE)
+                return
+            }
+            is IncomingShareResolution.Valid -> {
+                val extracted = resolution.extractedInput
+                if (app.initState.value !is CoreInitState.Ready) {
+                    pendingShareText = extracted
+                    return
+                }
+                openImportDialog(prefill = extracted, selectLibrary = true)
+                resolveBilibiliInput(extracted)
+            }
         }
-        openImportDialog(prefill = extracted, selectLibrary = true)
-        resolveBilibiliInput(extracted)
     }
 
     fun openImportDialog(
@@ -1203,12 +1267,13 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 resolveInputOutcome = null,
                 previewUseSeason = false,
                 isResolving = false,
+                importErrorMessage = null,
             )
         }
     }
 
     fun updateImportInput(text: String) {
-        _uiState.update { it.copy(importInputText = text) }
+        _uiState.update { it.copy(importInputText = text, importErrorMessage = null) }
     }
 
     /**
@@ -1218,19 +1283,22 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun resolveBilibiliInput(rawInput: String = _uiState.value.importInputText) {
         val query = rawInput.trim()
         if (query.isEmpty()) {
-            postError("请粘贴 B 站视频链接、合集链接或 BV 号")
+            val msg = "请粘贴 B 站视频链接、合集链接或 BV 号"
+            _uiState.update { it.copy(importErrorMessage = msg) }
+            postError(msg)
             return
         }
         resolveJob?.cancel()
         val reqId = resolveRequestId.incrementAndGet()
         resolveJob = viewModelScope.launch {
-            _uiState.update { it.copy(isResolving = true) }
+            _uiState.update { it.copy(isResolving = true, importErrorMessage = null) }
             runCatchingNonCancellation { gateway.resolveBilibiliInputV2(query) }
                 .onSuccess { outcome ->
                     if (resolveRequestId.get() != reqId) return@launch
                     _uiState.update {
                         it.copy(
                             isResolving = false,
+                            importErrorMessage = null,
                             resolveInputOutcome = outcome,
                             previewUseSeason = false,
                             resolvedCandidates = outcome.items,
@@ -1240,8 +1308,11 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     if (resolveRequestId.get() != reqId) return@launch
-                    _uiState.update { it.copy(isResolving = false) }
-                    postError("解析失败：${err.message ?: "未知错误"}")
+                    val msg = formatUserError("解析失败", err.message, "未知错误")
+                    _uiState.update { it.copy(isResolving = false, importErrorMessage = msg) }
+                    if (!_uiState.value.showImportDialog) {
+                        postError(msg)
+                    }
                 }
         }
     }
@@ -1298,6 +1369,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         resolvedCandidates = emptyList(),
                         resolveInputOutcome = null,
                         previewUseSeason = false,
+                        importErrorMessage = null,
                     )
                 }
                 if (autoPlay && added.isNotEmpty() && playbackController.state.value.currentTrack == null) {
@@ -1354,7 +1426,11 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     postSuccess(toastSpec.message)
                 }
             }.onFailure { err ->
-                postError("导入失败：${err.message ?: "未知错误"}")
+                val msg = formatUserError("导入失败", err.message, "未知错误")
+                _uiState.update { it.copy(importErrorMessage = msg) }
+                if (!_uiState.value.showImportDialog) {
+                    postError(msg)
+                }
             }
         }
     }
@@ -1631,20 +1707,32 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     val existing = _uiState.value.tracks.findLibraryTrackFor(item)
                     if (existing != null) {
                         val optimisticFavorite = !existing.favorite
+                        val optimisticTrack = existing.copy(favorite = optimisticFavorite)
+                        val seq = trackFavoriteCoordinator.nextSequence(existing.id)
+                        playbackController.onTrackUpdated(optimisticTrack)
                         _uiState.update { st ->
-                            st.copy(
-                                tracks = st.tracks.map {
-                                    if (it.id == existing.id) it.copy(favorite = optimisticFavorite) else it
-                                },
-                            )
+                            st.copy(tracks = st.tracks.map { if (it.id == existing.id) optimisticTrack else it })
                         }
-                        val updated = libraryMutations.toggleFavorite(existing.id)
-                        playbackController.onTrackUpdated(updated)
-                        playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), updated)
-                        _uiState.update { st ->
-                            st.copy(tracks = st.tracks.map { if (it.id == updated.id) updated else it })
+                        when (val outcome = trackFavoriteCoordinator.commit(existing.id, optimisticFavorite, seq)) {
+                            is TrackFavoriteCoordinator.Outcome.Applied -> {
+                                val updated = outcome.track
+                                playbackController.onTrackUpdated(updated)
+                                playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), updated)
+                                _uiState.update { st ->
+                                    st.copy(tracks = st.tracks.map { if (it.id == updated.id) updated else it })
+                                }
+                                postSuccess(if (updated.favorite) "已收藏" else "已取消收藏")
+                            }
+                            TrackFavoriteCoordinator.Outcome.Stale -> Unit
+                            is TrackFavoriteCoordinator.Outcome.Failed -> {
+                                val rollback = outcome.authoritativeTrack ?: existing
+                                playbackController.onTrackUpdated(rollback)
+                                _uiState.update { st ->
+                                    st.copy(tracks = st.tracks.map { if (it.id == existing.id) rollback else it })
+                                }
+                                postError("收藏失败：${outcome.error.message ?: "未知错误"}")
+                            }
                         }
-                        postSuccess(if (updated.favorite) "已收藏" else "已取消收藏")
                     } else {
                         importDiscoverItems(listOf(item), favorite = true)
                         postSuccess("已加入曲库并收藏")
@@ -1659,30 +1747,37 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    /** DEC-1: Adding an unimported discover item to a playlist auto-imports it first. */
+    /** DEC-1 / BW-085: Adding an unimported discover item to a playlist auto-imports it with double-tap guard. */
     fun addDiscoverItemToPlaylist(item: DiscoverItem, playlist: PlaylistItem) {
+        val importKey = "discover_playlist:${playlist.id}:${item.identityKey()}"
         viewModelScope.launch {
-            runCatching {
-                val existing = _uiState.value.tracks.findLibraryTrackFor(item)
-                if (existing != null) {
-                    val currentPlaylist = _uiState.value.playlists.firstOrNull { it.id == playlist.id } ?: playlist
-                    val alreadyInPlaylist = existing.id in currentPlaylist.trackIds
-                    val mutation = libraryMutations.addTrackToPlaylist(currentPlaylist.id, existing.id)
-                    playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), existing)
-                    _uiState.update { st ->
-                        st.copy(playlists = st.playlists.withPlaylistMutation(mutation.playlist))
-                    }
-                    if (alreadyInPlaylist) {
-                        postMessage("已在歌单「${playlist.name}」中", NoticeTone.INFO)
+            if (!beginImportKey(importKey)) return@launch
+            try {
+                runCatching {
+                    val existing = _uiState.value.tracks.findLibraryTrackFor(item)
+                    if (existing != null) {
+                        playlistReorderCoordinator.invalidate(playlist.id)
+                        val currentPlaylist = _uiState.value.playlists.firstOrNull { it.id == playlist.id } ?: playlist
+                        val alreadyInPlaylist = existing.id in currentPlaylist.trackIds
+                        val mutation = libraryMutations.addTrackToPlaylist(currentPlaylist.id, existing.id)
+                        playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), existing)
+                        _uiState.update { st ->
+                            st.copy(playlists = st.playlists.withPlaylistMutation(mutation.playlist))
+                        }
+                        if (alreadyInPlaylist) {
+                            postMessage("已在歌单「${playlist.name}」中", NoticeTone.INFO)
+                        } else {
+                            postSuccess("已加入歌单「${playlist.name}」")
+                        }
                     } else {
-                        postSuccess("已加入歌单「${playlist.name}」")
+                        importDiscoverItems(listOf(item), playlistId = playlist.id)
+                        postSuccess("已加入曲库并添加到歌单「${playlist.name}」")
                     }
-                } else {
-                    importDiscoverItems(listOf(item), playlistId = playlist.id)
-                    postSuccess("已加入曲库并添加到歌单「${playlist.name}」")
+                }.onFailure { err ->
+                    postError("加入歌单失败：${err.message ?: "未知错误"}")
                 }
-            }.onFailure { err ->
-                postError("加入歌单失败：${err.message ?: "未知错误"}")
+            } finally {
+                endImportKey(importKey)
             }
         }
     }
@@ -1693,20 +1788,26 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             postError("歌单名称不能为空")
             return
         }
+        val importKey = "discover_new_playlist:$clean:${item.identityKey()}"
         viewModelScope.launch {
-            runCatching {
-                val existing = _uiState.value.tracks.findLibraryTrackFor(item)
-                if (existing != null) {
-                    val created = libraryMutations.createPlaylist(clean, listOf(existing.id))
-                    playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), existing)
-                    _uiState.update { it.copy(playlists = listOf(created) + it.playlists) }
-                    postSuccess("已加入歌单「$clean」")
-                } else {
-                    importDiscoverItems(listOf(item), newPlaylistName = clean)
-                    postSuccess("已加入曲库并添加到歌单「$clean」")
+            if (!beginImportKey(importKey)) return@launch
+            try {
+                runCatching {
+                    val existing = _uiState.value.tracks.findLibraryTrackFor(item)
+                    if (existing != null) {
+                        val created = libraryMutations.createPlaylist(clean, listOf(existing.id))
+                        playbackController.promotePreviewTrack(previewTrackId(item.bvid, item.cid), existing)
+                        _uiState.update { it.copy(playlists = listOf(created) + it.playlists) }
+                        postSuccess("已加入歌单「$clean」")
+                    } else {
+                        importDiscoverItems(listOf(item), newPlaylistName = clean)
+                        postSuccess("已加入曲库并添加到歌单「$clean」")
+                    }
+                }.onFailure { err ->
+                    postError("创建歌单失败：${err.message ?: "未知错误"}")
                 }
-            }.onFailure { err ->
-                postError("创建歌单失败：${err.message ?: "未知错误"}")
+            } finally {
+                endImportKey(importKey)
             }
         }
     }
@@ -2168,13 +2269,11 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             message = "已移出播放队列：${removed.title}",
         ) {
             if (queue.items.size == 1 && playbackState.value.queue.isEmpty()) {
-                playbackController.playQueue(
-                    queue.items,
-                    source = queue.source,
-                    playModeOverride = queue.playMode,
+                playbackController.restoreQueueSnapshot(
+                    queue = queue,
                     modeOverride = savedOverride,
                     initialPositionMs = removedPositionMs,
-                    startPaused = !wasPlaying,
+                    autoPlay = wasPlaying,
                 )
             } else {
                 playbackController.restoreQueueTrackAt(
@@ -2201,16 +2300,13 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         playbackController.clearQueue()
         playbackController.setPlayMode(PlayMode.fromWire(_uiState.value.settings.playMode))
         _uiState.update { it.copy(showQueueSheet = false, showNowPlayingSheet = false) }
-        // D-05: full queue snapshot undo, independent from normal toasts.
+        // D-05 / BW-048: full queue snapshot undo restoring exact shuffled items/originalItems/currentIndex.
         postUndoBanner(message = "已清空播放队列（${queue.items.size} 首）") {
-            playbackController.playQueue(
-                tracks = queue.items,
-                startIndex = queue.currentIndex.coerceAtLeast(0),
-                source = queue.source,
-                playModeOverride = queue.playMode,
+            playbackController.restoreQueueSnapshot(
+                queue = queue,
                 modeOverride = savedOverride,
                 initialPositionMs = savedPositionMs,
-                startPaused = !wasPlaying,
+                autoPlay = wasPlaying,
             )
         }
     }
@@ -2231,7 +2327,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 val previews = queueItems.filter { it.isPreview }.distinctBy { it.id }
                 var importedByPreviewId: Map<String, TrackItem> = emptyMap()
                 if (previews.isNotEmpty()) {
-                    val imported = gateway.importTracks(previews.map { it.toImportInput() })
+                    // BW-085: route preview track imports through `libraryMutations` instead of bypassing it.
+                    val imported = libraryMutations.importTracks(previews.map { it.toImportInput() })
                     val mapping = mutableMapOf<String, TrackItem>()
                     previews.forEachIndexed { index, preview ->
                         val real = imported.getOrNull(index) ?: imported.firstOrNull {
@@ -2243,7 +2340,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         }
                     }
                     importedByPreviewId = mapping
-                    val snapshot = libraryMutations.reload()
+                    val snapshot = libraryMutations.cachedSnapshot() ?: libraryMutations.reload()
                     playbackController.syncLibraryTracks(snapshot.tracks)
                     _uiState.update {
                         it.withTracks(snapshot.tracks).copy(playlists = snapshot.playlists)
@@ -2301,24 +2398,33 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
-        // L-01: optimistic heart flips instantly; the authoritative write runs serialized.
-        val optimisticFavorite = !track.favorite
+        // L-01 / BW-078: flip heart optimistically in BOTH library UI and active playbackController,
+        // guarded by a per-track monotonic sequence token so rapid taps never bounce back on stale results.
+        val currentTrack = _uiState.value.tracks.firstOrNull { it.id == track.id } ?: track
+        val optimisticFavorite = !currentTrack.favorite
+        val optimisticTrack = currentTrack.copy(favorite = optimisticFavorite)
+        val seq = trackFavoriteCoordinator.nextSequence(currentTrack.id)
+        playbackController.onTrackUpdated(optimisticTrack)
         _uiState.update { st ->
-            st.copy(tracks = st.tracks.map { if (it.id == track.id) it.copy(favorite = optimisticFavorite) else it })
+            st.copy(tracks = st.tracks.map { if (it.id == currentTrack.id) optimisticTrack else it })
         }
         viewModelScope.launch {
-            runCatching {
-                val updated = libraryMutations.toggleFavorite(track.id)
-                playbackController.onTrackUpdated(updated)
-                _uiState.update { st ->
-                    st.copy(tracks = st.tracks.map { if (it.id == updated.id) updated else it })
+            when (val outcome = trackFavoriteCoordinator.commit(currentTrack.id, optimisticFavorite, seq)) {
+                is TrackFavoriteCoordinator.Outcome.Applied -> {
+                    playbackController.onTrackUpdated(outcome.track)
+                    _uiState.update { st ->
+                        st.copy(tracks = st.tracks.map { if (it.id == outcome.track.id) outcome.track else it })
+                    }
                 }
-            }.onFailure { err ->
-                // Precise rollback to the authoritative value, never leave a false heart.
-                _uiState.update { st ->
-                    st.copy(tracks = st.tracks.map { if (it.id == track.id) track else it })
+                TrackFavoriteCoordinator.Outcome.Stale -> Unit
+                is TrackFavoriteCoordinator.Outcome.Failed -> {
+                    val rollback = outcome.authoritativeTrack ?: currentTrack
+                    playbackController.onTrackUpdated(rollback)
+                    _uiState.update { st ->
+                        st.copy(tracks = st.tracks.map { if (it.id == currentTrack.id) rollback else it })
+                    }
+                    postError("更新收藏状态失败：${outcome.error.message ?: "未知错误"}")
                 }
-                postError("更新收藏状态失败：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -2396,6 +2502,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun addTracksToPlaylist(playlistId: String, trackIds: List<String>) {
         val cleanIds = trackIds.filter { it.isNotBlank() }.distinct()
         if (playlistId.isBlank() || cleanIds.isEmpty()) return
+        playlistReorderCoordinator.invalidate(playlistId)
         val beforeCount = _uiState.value.playlists
             .firstOrNull { it.id == playlistId }
             ?.trackIds
@@ -2423,8 +2530,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Serializes playlist track reordering through [LibraryMutationQueue] with optimistic in-memory
-     * update and precise rollback on persistence failure.
+     * Serializes & debounces (300ms) per-playlist track reordering through [PlaylistReorderCoordinator]
+     * with a monotonic version token so stale persistence responses can never snap the list back (`BW-045`).
      */
     fun reorderPlaylistTrack(playlistId: String, fromIndex: Int, toIndex: Int) {
         if (playlistId.isBlank() || fromIndex == toIndex) return
@@ -2435,19 +2542,22 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { st ->
             st.copy(playlists = st.playlists.withPlaylistMutation(optimistic))
         }
-        viewModelScope.launch {
-            runCatching {
-                val mutation = libraryMutations.updatePlaylistTracks(playlistId, nextIds)
+        playlistReorderCoordinator.submit(
+            playlistId = playlistId,
+            baselinePlaylist = previousPlaylist,
+            nextTrackIds = nextIds,
+            onCommitted = { committed ->
                 _uiState.update { st ->
-                    st.copy(playlists = st.playlists.withPlaylistMutation(mutation.playlist))
+                    st.copy(playlists = st.playlists.withPlaylistMutation(committed))
                 }
-            }.onFailure { err ->
+            },
+            onFailed = { rollback, err ->
                 _uiState.update { st ->
-                    st.copy(playlists = st.playlists.withPlaylistMutation(previousPlaylist))
+                    st.copy(playlists = st.playlists.withPlaylistMutation(rollback))
                 }
                 postError("调整歌单顺序失败：${err.message ?: "未知错误"}")
-            }
-        }
+            },
+        )
     }
 
     fun createPlaylistAndAddTracks(name: String, trackIds: List<String>) {
@@ -2569,7 +2679,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         val mode = playbackController.cyclePlayMode()
         viewModelScope.launch {
             runCatching {
-                val updated = gateway.patchSettings(SettingsPatch(playMode = mode.wireValue))
+                val updated = libraryMutations.patchSettings(SettingsPatch(playMode = mode.wireValue))
                 _uiState.update { it.copy(settings = updated) }
             }.onFailure { err ->
                 postError("保存播放模式失败：${err.message ?: "未知错误"}")
@@ -2694,11 +2804,16 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     // --- Playlists ---
 
     fun createPlaylist(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) {
+            postError("歌单名称不能为空")
+            return
+        }
         viewModelScope.launch {
             runCatching {
-                val created = libraryMutations.createPlaylist(name)
+                val created = libraryMutations.createPlaylist(clean)
                 _uiState.update { it.copy(playlists = listOf(created) + it.playlists) }
-                postSuccess("已创建歌单「$name」")
+                postSuccess("已创建歌单「$clean」")
             }.onFailure { err ->
                 postError("创建歌单失败：${err.message ?: "未知错误"}")
             }
@@ -2711,6 +2826,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             postError("歌单名称不能为空")
             return
         }
+        playlistReorderCoordinator.invalidate(playlistId)
         viewModelScope.launch {
             runCatching {
                 val updated = libraryMutations.renamePlaylist(playlistId, clean)
@@ -2723,6 +2839,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun addTrackToPlaylist(playlistId: String, trackId: String) {
+        playlistReorderCoordinator.invalidate(playlistId)
         viewModelScope.launch {
             runCatching {
                 val mutation = libraryMutations.addTrackToPlaylist(playlistId, trackId)
@@ -2739,6 +2856,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        playlistReorderCoordinator.invalidate(playlistId)
         viewModelScope.launch {
             val playlist = _uiState.value.playlists.firstOrNull { it.id == playlistId } ?: return@launch
             val removedIndex = playlist.trackIds.indexOf(trackId)
@@ -2772,6 +2890,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun removeTracksFromPlaylist(playlistId: String, trackIds: List<String>) {
         if (trackIds.isEmpty()) return
+        playlistReorderCoordinator.invalidate(playlistId)
         viewModelScope.launch {
             val playlist = _uiState.value.playlists.firstOrNull { it.id == playlistId } ?: return@launch
             val removeSet = trackIds.toSet()
@@ -2812,6 +2931,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun deletePlaylist(playlist: PlaylistItem) {
+        playlistReorderCoordinator.invalidate(playlist.id)
         viewModelScope.launch {
             runCatching {
                 libraryMutations.deletePlaylist(playlist.id)
@@ -2959,7 +3079,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     if (discoverRequestId.get() != reqId) return@launch
-                    val detail = err.message ?: "网络连接失败，请稍后重试"
+                    val detail = normalizeErrorDetail(err.message, "网络连接失败，请稍后重试")
+                    val hadItems = _uiState.value.discoverItems.isNotEmpty()
                     _uiState.update {
                         it.copy(
                             isLoadingDiscover = false,
@@ -2967,7 +3088,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             discoverLoadMoreError = null,
                         )
                     }
-                    if (!silent) postError("刷新推荐失败：$detail")
+                    // BW-091: suppress duplicate global Toast when full-screen error card is already shown on empty list.
+                    if (!silent && hadItems) {
+                        postError(formatUserError("刷新推荐失败", detail, "网络连接失败，请稍后重试"))
+                    }
                 }
         }
     }
@@ -3017,14 +3141,17 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     if (discoverRequestId.get() != reqId) return@launch
-                    val detail = err.message ?: "换一批失败，请稍后重试"
+                    val detail = normalizeErrorDetail(err.message, "换一批失败，请稍后重试")
+                    val hadItems = _uiState.value.discoverItems.isNotEmpty()
                     _uiState.update { st ->
                         st.copy(
                             isLoadingDiscover = false,
                             discoverError = if (st.discoverItems.isEmpty()) detail else st.discoverError,
                         )
                     }
-                    postError("换一批失败：$detail")
+                    if (hadItems) {
+                        postError(formatUserError("换一批失败", detail, "请稍后重试"))
+                    }
                 }
         }
     }
@@ -3145,7 +3272,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     if (searchRequestId.get() != reqId) return@launch
-                    val detail = err.message ?: "网络请求失败，请检查网络后重试"
+                    val detail = normalizeErrorDetail(err.message, "网络请求失败，请检查网络后重试")
                     _uiState.update {
                         it.copy(
                             isSearching = false,
@@ -3154,7 +3281,6 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             searchError = detail,
                         )
                     }
-                    postError("搜索失败：$detail")
                 }
         }
     }
@@ -3273,9 +3399,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
-                    val detail = err.message ?: "网络连接失败，请稍后重试"
+                    val detail = normalizeErrorDetail(err.message, "网络连接失败，请稍后重试")
+                    val hadItems = _uiState.value.favItems.isNotEmpty()
                     _uiState.update { it.copy(isLoadingFav = false, favError = if (silent && !it.settings.hasCookie) null else detail) }
-                    if (!silent) postError("加载收藏夹失败：$detail")
+                    if (!silent && hadItems) {
+                        postError(formatUserError("加载收藏夹失败", detail, "网络连接失败，请稍后重试"))
+                    }
                 }
         }
     }
@@ -3651,8 +3780,11 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshBatchSubscribedFolders() {
         val st = _uiState.value
-        if (st.batchSubscribed.running || !st.settings.hasCookie) return
+        if (st.batchSubscribed.running || st.batchSubscribed.isLoadingFolders || !st.settings.hasCookie) return
         val generation = accountGeneration
+        _uiState.update { current ->
+            current.copy(batchSubscribed = current.batchSubscribed.copy(isLoadingFolders = true))
+        }
         viewModelScope.launch {
             runCatchingNonCancellation { gateway.getFavoriteFoldersV2(includeCollected = true) }
                 .onSuccess { bundle ->
@@ -3675,6 +3807,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         current.copy(
                             favFolders = merged,
                             batchSubscribed = bs.copy(
+                                isLoadingFolders = false,
                                 categoryFilter = nextCategory,
                                 selectedKeys = bs.selectedKeys.intersect(validKeys),
                             ),
@@ -3683,7 +3816,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 }
                 .onFailure { err ->
                     if (generation == accountGeneration) {
-                        postError("刷新合集目录失败：${err.message ?: "未知错误"}")
+                        _uiState.update { current ->
+                            current.copy(
+                                batchSubscribed = current.batchSubscribed.copy(isLoadingFolders = false),
+                            )
+                        }
+                        postError(formatUserError("刷新合集目录失败", err.message, "未知错误"))
                     }
                 }
         }
@@ -3801,14 +3939,20 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             }
     }
 
+    fun clearPriorityUpError() {
+        if (_uiState.value.priorityUpError != null) {
+            _uiState.update { it.copy(priorityUpError = null) }
+        }
+    }
+
     fun addPriorityUp(input: String) {
         val clean = input.trim()
         if (clean.isEmpty()) {
-            postError("请粘贴 B 站 UP 主空间链接或数字 UID")
+            _uiState.update { it.copy(priorityUpError = "请粘贴 B 站 UP 主空间链接或数字 UID") }
             return
         }
         if (_uiState.value.isAddingPriorityUp) return
-        _uiState.update { it.copy(isAddingPriorityUp = true) }
+        _uiState.update { it.copy(isAddingPriorityUp = true, priorityUpError = null) }
         viewModelScope.launch {
             runCatchingNonCancellation {
                 val result = gateway.addPriorityUp(clean)
@@ -3817,6 +3961,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.withTracks(snapshot.tracks).copy(
                         priorityUpAddedCount = it.priorityUpAddedCount + if (result.added) 1 else 0,
+                        priorityUpError = null,
                         settings = snapshot.settings,
                         playlists = snapshot.playlists,
                     )
@@ -3830,13 +3975,15 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     refreshDiscover()
                 }
             }.onFailure { err ->
-                postError("添加 UP 失败：${err.message ?: "未知错误"}")
+                val msg = formatUserError("添加 UP 失败", err.message, "未知错误")
+                _uiState.update { it.copy(priorityUpError = msg) }
             }
             _uiState.update { it.copy(isAddingPriorityUp = false) }
         }
     }
 
     fun deletePriorityUp(mid: Long) {
+        _uiState.update { it.copy(priorityUpError = null) }
         viewModelScope.launch {
             runCatchingNonCancellation { gateway.deletePriorityUp(mid) }
                 .onSuccess {
@@ -3858,7 +4005,8 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 .onFailure { err ->
-                    postError("移除 UP 失败：${err.message ?: "未知错误"}")
+                    val msg = formatUserError("移除 UP 失败", err.message, "未知错误")
+                    _uiState.update { it.copy(priorityUpError = msg) }
                 }
         }
     }
@@ -3876,7 +4024,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
 
     private fun saveSearchHistory(history: List<String>) {
         runCatching {
-            discoverPrefs.edit().putString(KEY_SEARCH_HISTORY, Json.encodeToString(history)).apply()
+            discoverPrefs.edit { putString(KEY_SEARCH_HISTORY, Json.encodeToString(history)) }
         }
     }
 
@@ -3888,12 +4036,29 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(searchHistory = next) }
     }
 
+    /**
+     * User-confirmed unlock after corrupt `library.json` read-only fallback (`BW-002`).
+     * Preserves the `.corrupt.*` backup on disk, clears degraded protection, and primes the mutation queue.
+     */
+    fun acknowledgeCorruptReset() {
+        viewModelScope.launch {
+            runCatchingNonCancellation {
+                val snapshot = libraryMutations.acknowledgeCorruptReset()
+                playbackController.syncLibraryTracks(snapshot.tracks)
+                _uiState.update { it.withLibrarySnapshot(snapshot = snapshot) }
+                postSuccess("已解锁曲库保存，原损坏文件备份已保留")
+            }.onFailure { err ->
+                postError(formatUserError("解锁曲库保存失败", err.message, "请重试"))
+            }
+        }
+    }
+
     // --- Settings, Cache, Auth & SAF Backup Export/Import ---
 
     fun setEnableHiRes(enabled: Boolean) {
         viewModelScope.launch {
             runCatching {
-                val updated = gateway.patchSettings(SettingsPatch(enableHiRes = enabled))
+                val updated = libraryMutations.patchSettings(SettingsPatch(enableHiRes = enabled))
                 StreamResolutionRegistry.clear()
                 _uiState.update { it.copy(settings = updated) }
             }.onFailure { err ->
@@ -3902,10 +4067,22 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setPreferredQn(qn: Int) {
+        viewModelScope.launch {
+            runCatching {
+                val updated = libraryMutations.patchSettings(SettingsPatch(preferredQn = qn))
+                StreamResolutionRegistry.clear()
+                _uiState.update { it.copy(settings = updated) }
+            }.onFailure { err ->
+                postError("更新音质档位失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
     fun setAutoCache(enabled: Boolean) {
         viewModelScope.launch {
             runCatching {
-                val updated = gateway.patchSettings(SettingsPatch(autoCache = enabled))
+                val updated = libraryMutations.patchSettings(SettingsPatch(autoCache = enabled))
                 withContext(Dispatchers.IO) {
                     mediaCacheManager.updateSettings(autoCache = updated.autoCache, maxCacheMB = updated.maxCacheMB)
                 }
@@ -3919,7 +4096,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun setMaxCacheMB(limitMb: Long) {
         viewModelScope.launch {
             runCatching {
-                val updated = gateway.patchSettings(SettingsPatch(maxCacheMB = limitMb))
+                val updated = libraryMutations.patchSettings(SettingsPatch(maxCacheMB = limitMb))
                 val stats = withContext(Dispatchers.IO) {
                     mediaCacheManager.updateSettings(autoCache = updated.autoCache, maxCacheMB = updated.maxCacheMB)
                     mediaCacheManager.refreshStats()
@@ -4136,12 +4313,18 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openCookieDialog(open: Boolean) {
-        _uiState.update { it.copy(showCookieDialog = open) }
+        _uiState.update { it.copy(showCookieDialog = open, cookieLoginError = null) }
+    }
+
+    fun clearCookieLoginError() {
+        if (_uiState.value.cookieLoginError != null) {
+            _uiState.update { it.copy(cookieLoginError = null) }
+        }
     }
 
     fun submitCookieLogin(sessdata: String, biliJct: String, dedeUserId: String) {
         if (_uiState.value.isSubmittingCookie) return
-        _uiState.update { it.copy(isSubmittingCookie = true) }
+        _uiState.update { it.copy(isSubmittingCookie = true, cookieLoginError = null) }
         authJob?.cancel()
         val generation = accountGeneration
         cookieJob = viewModelScope.launch {
@@ -4149,14 +4332,18 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 val updated = authMutex.withLock { gateway.loginWithCookie(sessdata, biliJct, dedeUserId) }
                 if (generation != accountGeneration) return@launch
                 resetAccountContent()
-                _uiState.update { it.copy(settings = updated, showCookieDialog = false) }
+                _uiState.update { it.copy(settings = updated, showCookieDialog = false, cookieLoginError = null) }
                 libraryMutations.updateSettings(updated)
                 // LD-06(a): Refresh both favorites and discover after login so risk-blocked feeds recover.
                 refreshFavorites(silent = true)
                 refreshDiscover(silent = true)
                 postSuccess("登录成功")
             }.onFailure { err ->
-                postError("登录失败：${err.message ?: "Cookie 无效或已过期"}")
+                val msg = formatUserError("登录失败", err.message, "Cookie 无效或已过期")
+                _uiState.update { it.copy(cookieLoginError = msg) }
+                if (!_uiState.value.showCookieDialog) {
+                    postError(msg)
+                }
             }
             _uiState.update { it.copy(isSubmittingCookie = false) }
         }
@@ -4244,11 +4431,15 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
             runCatching { gateway.exportSanitizedLibraryJson() }
                 .onSuccess { json ->
                     _uiState.update {
-                        it.copy(showExportImportDialog = true, exportedLibraryJson = json)
+                        it.copy(
+                            showExportImportDialog = true,
+                            exportedLibraryJson = json,
+                            backupImportError = null,
+                        )
                     }
                 }
                 .onFailure { err ->
-                    postError("导出失败：${err.message ?: "未知错误"}")
+                    postError(formatUserError("导出失败", err.message, "未知错误"))
                 }
         }
     }
@@ -4256,7 +4447,20 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     fun closeExportImportDialog() {
         if (_uiState.value.isImportingBackup) return
         backupReadJob?.cancel()
-        _uiState.update { it.copy(showExportImportDialog = false, exportedLibraryJson = "", pendingBackup = null) }
+        _uiState.update {
+            it.copy(
+                showExportImportDialog = false,
+                exportedLibraryJson = "",
+                pendingBackup = null,
+                backupImportError = null,
+            )
+        }
+    }
+
+    fun clearBackupImportError() {
+        if (_uiState.value.backupImportError != null) {
+            _uiState.update { it.copy(backupImportError = null) }
+        }
     }
 
     fun importSanitizedLibraryJson(rawJson: String) = prepareBackup { rawJson }
@@ -4264,24 +4468,36 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     private fun prepareBackup(read: () -> String) {
         if (_uiState.value.isImportingBackup) return
         backupReadJob?.cancel()
+        _uiState.update { it.copy(backupImportError = null) }
         backupReadJob = viewModelScope.launch {
             runCatchingNonCancellation { withContext(Dispatchers.IO) { BackupPreview.parse(read()) } }
-                .onSuccess { preview -> _uiState.update { it.copy(pendingBackup = preview) } }
-                .onFailure { postError("无法读取备份，请检查文件和曲库格式") }
+                .onSuccess { preview -> _uiState.update { it.copy(pendingBackup = preview, backupImportError = null) } }
+                .onFailure {
+                    val msg = "无法读取备份，请检查文件和曲库格式"
+                    _uiState.update { it.copy(backupImportError = msg) }
+                    if (!_uiState.value.showExportImportDialog) {
+                        postError(msg)
+                    }
+                }
         }
     }
 
     fun cancelBackupImport() {
-        if (!_uiState.value.isImportingBackup) _uiState.update { it.copy(pendingBackup = null) }
+        if (!_uiState.value.isImportingBackup) {
+            _uiState.update { it.copy(pendingBackup = null, backupImportError = null) }
+        }
     }
 
-    fun confirmBackupImport() {
+    fun confirmBackupImport(mode: LibraryImportMode = LibraryImportMode.REPLACE) {
         val preview = _uiState.value.pendingBackup ?: return
         if (_uiState.value.isImportingBackup) return
-        _uiState.update { it.copy(isImportingBackup = true) }
+        _uiState.update { it.copy(isImportingBackup = true, backupImportError = null) }
+        playlistReorderCoordinator.cancelAll()
         viewModelScope.launch {
             runCatchingNonCancellation {
-                val snapshot = gateway.importSanitizedLibraryJson(preview.json)
+                // BW-010 / BW-019: route v2 backup import (replace or merge) through `libraryMutations`
+                // inside its Mutex so `cached` & `mutationVersion` stay authoritative.
+                val snapshot = libraryMutations.importSanitizedLibraryJson(preview.json, mode)
                 snapshot.syncImportedSettings(
                     updateCache = { autoCache, maxCacheMB ->
                         withContext(Dispatchers.IO) { mediaCacheManager.updateSettings(autoCache, maxCacheMB) }
@@ -4290,10 +4506,13 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     setMode = { playbackController.setPlayMode(it) },
                 )
                 _uiState.update { it.afterBackupImport(snapshot) }
-                postSuccess("已导入曲库（共 ${snapshot.tracks.size} 首）")
+                postSuccess(formatBackupImportSummary(snapshot, mode))
             }.onFailure {
-                _uiState.update { it.copy(isImportingBackup = false) }
-                postError("导入失败，请检查备份和存储空间")
+                val msg = "导入失败，请检查备份和存储空间"
+                _uiState.update { it.copy(isImportingBackup = false, backupImportError = msg) }
+                if (!_uiState.value.showExportImportDialog) {
+                    postError(msg)
+                }
             }
         }
     }
@@ -4529,7 +4748,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         autoUpdateJob?.cancel()
         updateDownloadJob?.cancel()
         undoDismissJob?.cancel()
-        stateIndexScope.cancel()
+        playlistReorderCoordinator.cancelAll()
         // NOTE (A-02): Do NOT release `playbackController` here — it is process-scoped in BiliWaveApplication!
         super.onCleared()
     }
@@ -4553,12 +4772,224 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         val order: SearchSortOrder,
     )
 
+    sealed interface IncomingShareResolution {
+        data object Blank : IncomingShareResolution
+        data object Invalid : IncomingShareResolution
+        data class Valid(val extractedInput: String) : IncomingShareResolution
+    }
+
+    /**
+     * Per-playlist debounced (300ms) reorder coordinator with monotonic version tokens (`BW-045`)
+     * so rapid drag steps collapse into one write and stale responses never snap order backward.
+     */
+    internal class PlaylistReorderCoordinator(
+        private val scope: CoroutineScope,
+        private val commitOrder: suspend (playlistId: String, trackIds: List<String>) -> PlaylistItem,
+        private val debounceMs: Long = REORDER_DEBOUNCE_MS,
+    ) {
+        private data class Slot(
+            var version: Long = 0L,
+            var job: Job? = null,
+            var baseline: PlaylistItem? = null,
+        )
+
+        private val slots = HashMap<String, Slot>()
+
+        fun submit(
+            playlistId: String,
+            baselinePlaylist: PlaylistItem,
+            nextTrackIds: List<String>,
+            onCommitted: (PlaylistItem) -> Unit,
+            onFailed: (rollbackPlaylist: PlaylistItem, error: Throwable) -> Unit,
+        ) {
+            val slot = slots.getOrPut(playlistId) { Slot() }
+            if (slot.baseline == null) {
+                slot.baseline = baselinePlaylist
+            }
+            val expectedVersion = ++slot.version
+            slot.job?.cancel()
+            slot.job = scope.launch {
+                if (debounceMs > 0L) delay(debounceMs)
+                if (slots[playlistId]?.version != expectedVersion) return@launch
+                val result = runCatchingNonCancellation {
+                    commitOrder(playlistId, nextTrackIds)
+                }
+                val liveSlot = slots[playlistId]
+                if (liveSlot == null || liveSlot.version != expectedVersion) return@launch
+                val rollback = liveSlot.baseline ?: baselinePlaylist
+                liveSlot.baseline = null
+                result.onSuccess { committed ->
+                    onCommitted(committed)
+                }.onFailure { err ->
+                    onFailed(rollback, err)
+                }
+            }
+        }
+
+        fun invalidate(playlistId: String) {
+            val slot = slots[playlistId] ?: return
+            slot.version++
+            slot.job?.cancel()
+            slot.job = null
+            slot.baseline = null
+        }
+
+        fun cancelAll() {
+            slots.values.forEach { slot ->
+                slot.version++
+                slot.job?.cancel()
+                slot.job = null
+                slot.baseline = null
+            }
+            slots.clear()
+        }
+
+        companion object {
+            const val REORDER_DEBOUNCE_MS = 300L
+        }
+    }
+
+    /**
+     * Per-track sequence guard for optimistic favorite toggles (`BW-078`) preventing stale
+     * responses or failures from rolling back a newer user tap.
+     */
+    internal class TrackFavoriteCoordinator(
+        private val libraryMutations: LibraryMutationQueue,
+    ) {
+        sealed interface Outcome {
+            data class Applied(val track: TrackItem) : Outcome
+            data object Stale : Outcome
+            data class Failed(val error: Throwable, val authoritativeTrack: TrackItem?) : Outcome
+        }
+
+        private val sequenceByTrack = HashMap<String, Long>()
+        private val lock = Any()
+
+        fun nextSequence(trackId: String): Long = synchronized(lock) {
+            val next = (sequenceByTrack[trackId] ?: 0L) + 1L
+            sequenceByTrack[trackId] = next
+            next
+        }
+
+        fun currentSequence(trackId: String): Long = synchronized(lock) {
+            sequenceByTrack[trackId] ?: 0L
+        }
+
+        suspend fun commit(trackId: String, targetFavorite: Boolean, seq: Long): Outcome {
+            val result = runCatchingNonCancellation {
+                libraryMutations.setFavorite(trackId, targetFavorite)
+            }
+            if (currentSequence(trackId) != seq) {
+                return Outcome.Stale
+            }
+            return result.fold(
+                onSuccess = { Outcome.Applied(it) },
+                onFailure = { err ->
+                    val authoritative = libraryMutations.cachedSnapshot()
+                        ?.tracks
+                        ?.firstOrNull { it.id == trackId }
+                    Outcome.Failed(err, authoritative)
+                },
+            )
+        }
+    }
+
     companion object {
         private const val QR_POLL_INTERVAL_MS = 2_000L
         private const val KEY_SEARCH_HISTORY = "discover_search_history"
         private const val KEY_LIBRARY_SORT = "library_sort_order"
         private const val KEY_REVERSED_COLLECTIONS = "reversed_collection_keys"
         private const val MAX_SEARCH_HISTORY = 10
+        internal const val INVALID_SHARE_TEXT_MESSAGE = "未在分享内容中识别到有效的 B 站链接或 BV 号"
+
+        /**
+         * Formats the user-facing toast summary for v2 sanitized backup restore (`BW-019`),
+         * surfacing filtered dead local tracks and cleaned orphan local audio counts when present.
+         */
+        internal fun formatBackupImportSummary(
+            snapshot: LibrarySnapshot,
+            mode: LibraryImportMode,
+        ): String {
+            val report = snapshot.importReport
+            return buildString {
+                if (mode == LibraryImportMode.MERGE) {
+                    val added = report?.importedTracks ?: snapshot.tracks.size
+                    append("已合并导入 $added 首新曲目")
+                    val playlists = report?.importedPlaylists ?: 0
+                    if (playlists > 0) append("、$playlists 个歌单")
+                    append("（当前共 ${snapshot.tracks.size} 首）")
+                } else {
+                    append("已覆盖恢复曲库（共 ${report?.importedTracks ?: snapshot.tracks.size} 首）")
+                }
+                val skippedDead = report?.skippedDeadLocalTracks ?: 0
+                if (skippedDead > 0) {
+                    append("，已过滤 $skippedDead 首失效本地曲目")
+                }
+                val cleanedOrphans = report?.cleanedOrphanLocalFiles ?: 0
+                if (cleanedOrphans > 0) {
+                    append("，已清理 $cleanedOrphans 个孤儿本地音频")
+                }
+            }
+        }
+
+        /**
+         * Loads the library for a ViewModel startup (`BW-007`): consumes [coldStartSnapshot] once
+         * on cold start, and always queries `libraryMutations.refreshIfCurrent` (calling fresh
+         * `gateway.loadLibrary()`) when [coldStartSnapshot] is `null` on Activity/ViewModel recreation.
+         */
+        internal suspend fun loadLibraryForViewModelStart(
+            coldStartSnapshot: LibrarySnapshot?,
+            libraryMutations: LibraryMutationQueue,
+            startVersion: Long = libraryMutations.mutationVersion,
+        ): LibrarySnapshot? {
+            if (coldStartSnapshot != null) {
+                libraryMutations.prime(coldStartSnapshot)
+                return coldStartSnapshot
+            }
+            return libraryMutations.refreshIfCurrent(startVersion)
+        }
+
+        /** Classifies incoming `ACTION_SEND` shared text (`BW-085`). */
+        fun resolveIncomingShareText(sharedText: String?): IncomingShareResolution {
+            val raw = sharedText?.trim().orEmpty()
+            if (raw.isEmpty()) return IncomingShareResolution.Blank
+            val extracted = ShareUrlExtractor.extractInputForResolve(raw)
+                ?: return IncomingShareResolution.Invalid
+            return IncomingShareResolution.Valid(extracted)
+        }
+
+        /**
+         * Checks whether a resolved candidate is already present in [tracks] via [DiscoverLibraryLookup],
+         * covering both exact `(bvid, cid)` multi-P entries and wildcard `cid == 0L` matches (`BW-085`).
+         */
+        fun isCandidateInLibrary(
+            candidate: ResolvedBiliCandidate,
+            tracks: List<TrackItem>,
+        ): Boolean = isCandidateInLibrary(candidate, DiscoverLibraryLookup(tracks))
+
+        internal fun isCandidateInLibrary(
+            candidate: ResolvedBiliCandidate,
+            lookup: DiscoverLibraryLookup,
+        ): Boolean = lookup[
+            DiscoverItem(
+                bvid = candidate.bvid,
+                cid = candidate.cid,
+                title = candidate.title,
+                artist = candidate.artist,
+            ),
+        ] != null
+
+        /**
+         * Returns candidate indices not yet present in [tracks] via [DiscoverLibraryLookup],
+         * covering `cid == 0L` wildcard entries (`BW-085`, ready for Wave 2 `LibraryScreen`).
+         */
+        fun findMissingCandidateIndices(
+            candidates: List<ResolvedBiliCandidate>,
+            tracks: List<TrackItem>,
+        ): List<Int> {
+            val lookup = DiscoverLibraryLookup(tracks)
+            return candidates.indices.filter { idx -> !isCandidateInLibrary(candidates[idx], lookup) }
+        }
 
         /**
          * Precomputes `trackId -> collection membership` (`F-01`) so playback progress persistence
@@ -4771,6 +5202,37 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 current.copy(selectedTab = tab)
             }
 
+        /**
+         * Strips duplicated nested upstream error prefixes such as
+         * `上游请求失败：上游请求失败：...` or repeated `刷新推荐失败：...` (`BW-091`).
+         */
+        fun normalizeErrorDetail(raw: String?, fallback: String = "网络连接失败，请稍后重试"): String {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return fallback
+            val segments = cleaned
+                .split('：', ':')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            if (segments.size <= 1) return cleaned
+            val deduped = ArrayList<String>(segments.size)
+            for (seg in segments) {
+                if (deduped.lastOrNull() != seg) {
+                    deduped.add(seg)
+                }
+            }
+            return deduped.joinToString("：").ifBlank { fallback }
+        }
+
+        fun formatUserError(prefix: String, rawDetail: String?, fallback: String = "未知错误"): String {
+            val cleanPrefix = prefix.trim().trimEnd('：', ':')
+            val detail = normalizeErrorDetail(rawDetail, fallback)
+            if (cleanPrefix.isEmpty()) return detail
+            if (detail == cleanPrefix || detail.startsWith("$cleanPrefix：") || detail.startsWith("$cleanPrefix:")) {
+                return detail
+            }
+            return "$cleanPrefix：$detail"
+        }
+
         /** Pure state transition opening the root import dialog (`D-01=A`, `D-02=A`). */
         internal fun stateAfterOpenImportDialog(
             current: BiliWaveUiState,
@@ -4788,6 +5250,7 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 resolveInputOutcome = null,
                 previewUseSeason = false,
                 isResolving = false,
+                importErrorMessage = null,
                 resolveSessionId = current.resolveSessionId + 1L,
             )
         }

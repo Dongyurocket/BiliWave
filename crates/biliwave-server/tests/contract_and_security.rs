@@ -822,7 +822,18 @@ async fn baseline_settings_and_cache_clear_parity() {
     assert_eq!(status, 200);
     assert_eq!(cleared, json!({"ok": true, "cache": {"cachedCount": 0, "cachedBytes": 0}}));
     assert!(!cache_file.exists());
-    assert!(!part_file.exists());
+    // BW-023：近 5 分钟内的活跃 .part 必须保留；陈旧（>5 分钟）的 .part 才被清理。
+    assert!(part_file.exists(), "fresh .part must be preserved by clear_audio_cache");
+    let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&part_file)
+        .unwrap()
+        .set_modified(stale_time)
+        .unwrap();
+    let (status, _) = env.post_json("/api/cache/clear", json!({})).await;
+    assert_eq!(status, 200);
+    assert!(!part_file.exists(), "stale .part must be cleaned by clear_audio_cache");
 
     let disk: Value = serde_json::from_str(&std::fs::read_to_string(env.library_file()).unwrap()).unwrap();
     assert_eq!(disk["settings"]["volume"], 0.5);
