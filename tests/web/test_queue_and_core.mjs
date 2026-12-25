@@ -180,6 +180,76 @@ function loadModalsWithFakeDom() {
 
 const Q = loadQueueEngine();
 
+function interruptedPlayback(position, track = {}, buildUrl = async () => "retry") {
+  const source = fs.readFileSync(APP_JS, "utf8");
+  const audio = Object.assign(new EventTarget(), {
+    currentTime: position, duration: 180, playbackRate: 1.5,
+    load() { this.currentTime = 0; this.playbackRate = 1; },
+    async play() {},
+  });
+  const context = vm.createContext({
+    audio, state: { settings: {}, playbackRate: 1.5 },
+    playToken: 1, handledErrorToken: -1, retriedPlayToken: -1,
+    retryPendingToken: -1, retryTimer: null,
+    pendingAudioMetaHandler: null, getTrackClipRange: Q.getTrackClipRange,
+    buildTrackStreamUrlScoped: buildUrl,
+    setTimeout(callback) { context.retry = callback; return 1; },
+    clearTimeout() {},
+  });
+  for (const name of ["setAudioMetadataOnce", "handlePlaybackFailure"]) {
+    const match = source.match(new RegExp(`^  function ${name}\\([^]*?^  }`, "m"));
+    vm.runInContext(match[0], context);
+  }
+  context.handlePlaybackFailure({ source: "bilibili", ...track }, 1, "network");
+  return context;
+}
+
+test("断流重试：恢复绝对秒数与倍速，只定位一次", async () => {
+  const { audio, retry } = interruptedPlayback(14.304);
+  await retry();
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(audio.currentTime, 14.304);
+  assert.equal(audio.playbackRate, 1.5);
+  audio.currentTime = 27;
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(audio.currentTime, 27);
+});
+
+test("断流重试：章节不重复叠加起点，避开提前切歌区间", async () => {
+  const chapter = { isChapter: true, trimStart: 30, trimEnd: 60 };
+  for (const [position, expected] of [[42, 42], [63, 59.7]]) {
+    const { audio, retry } = interruptedPlayback(position, chapter);
+    await retry();
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(audio.currentTime, expected);
+  }
+});
+
+test("断流重试：切歌后旧定时器、异步等待与旧元数据回调不干扰新曲目", async () => {
+  const before = interruptedPlayback(14);
+  before.playToken++;
+  await before.retry();
+  assert.equal(before.audio.src, undefined);
+
+  let resolveUrl;
+  const duringAwait = interruptedPlayback(14, {}, () => new Promise((r) => { resolveUrl = r; }));
+  const pendingRetry = duringAwait.retry();
+  duringAwait.playToken++;
+  resolveUrl("stale-retry");
+  await pendingRetry;
+  assert.equal(duringAwait.audio.src, undefined);
+  duringAwait.audio.currentTime = 5;
+  duringAwait.audio.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(duringAwait.audio.currentTime, 5);
+
+  const after = interruptedPlayback(14);
+  await after.retry();
+  after.playToken++;
+  after.audio.currentTime = 5;
+  after.audio.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(after.audio.currentTime, 5);
+});
+
 function mkTrack(id, extra = {}) {
   return { id, title: `Track ${id}`, duration: 200, trimStart: 0, trimEnd: 0, ...extra };
 }
