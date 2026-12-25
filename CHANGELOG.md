@@ -6,6 +6,15 @@
 
 ---
 
+## [3.3.1] - 2026-12-25
+
+### Fixed
+- **修复桌面端媒体流中断重试后从头播放的问题**（感谢 [@Rothchildd](https://github.com/Rothchildd) 在 [#1](https://github.com/Dongyurocket/BiliWave/pull/1) 中的贡献）：
+  - 在 `handlePlaybackFailure` 触发流刷新重试前记录当前绝对播放位置 `audio.currentTime`，于异步签发作用域流地址并通过 `playToken` 校验后，复用 `setAudioMetadataOnce` 在 `loadedmetadata` 就绪时按 `getTrackClipRange` 一次性恢复播放位置（章节不重复叠加起点，并在区间末尾保留 `0.3s` 余量避开裁剪提前切歌阈值），保留倍速、280ms 防重入窗口与既有重试/自动切歌策略。
+  - 在 `tests/web/test_queue_and_core.mjs` 新增 3 项离线单测覆盖绝对秒数与倍速恢复、章节区间边界及切歌/异步等待竞态隔离（Web 离线测试增至 91 项全绿）。
+
+---
+
 ## [3.3.0] - 2026-12-25
 
 基于 [BiliWave v3.2.1 跨平台全栈深度审计与系统性优化总计划](doc/plan/2026-12-25-cross-platform-deep-audit-and-optimization-plan.md)（`D-01`–`D-08` 全选推荐方案 A），完成 Batch O1–O6 全部 **107 项问题**治理、双端未登录+已登录态 175 张实机/模拟器高清复拍验收及全仓自动化门禁升级：

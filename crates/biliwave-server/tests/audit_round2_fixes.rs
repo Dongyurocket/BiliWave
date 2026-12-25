@@ -364,6 +364,9 @@ async fn bw029_retry_query_forces_stream_url_refresh_on_stream_and_preview() {
     let env = TestLayout::new("bw029-retry")
         .start(|config| config.with_endpoints(endpoints))
         .await;
+    // 关闭后台落盘缓存，避免快速环境下首次拉流落盘导致第三次 ?retry=1 命中本地文件跳过上游重解析。
+    let (status, _) = env.patch_json("/api/settings", json!({"autoCache": false})).await;
+    assert_eq!(status, 200);
     let (_, imported) = env
         .post_json(
             "/api/tracks/import",

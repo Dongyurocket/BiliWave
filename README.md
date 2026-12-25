@@ -85,4 +85,5 @@ cargo test --workspace        # 运行 Rust 根 Workspace 单元测试
 
 - **原作者**：本项目基于 **sunyiming122-ai**（B 站：[极其极其极其Cat](https://space.bilibili.com/512412890)）的 BiliWave v1.0.0 重构与演进。
 - **当前维护者**：v2.0+ 跨平台版本由 [@Dongyurocket](https://github.com/Dongyurocket) 在 [Dongyurocket/BiliWave](https://github.com/Dongyurocket/BiliWave) 维护；问题反馈与功能建议请提交至 [GitHub Issues](https://github.com/Dongyurocket/BiliWave/issues)。
+- **社区贡献者**：感谢 [@Rothchildd](https://github.com/Rothchildd)（[#1](https://github.com/Dongyurocket/BiliWave/pull/1)）修复桌面端媒体流中断重试后播放位置重置回起点的问题，并补充离线自动化回归测试。
 - **开源协议**：基于 [MIT License](LICENSE) 开源，完整版权与第三方声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。仅供个人学习与本地听歌使用，请尊重创作者版权。

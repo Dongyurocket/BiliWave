@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "biliwave-core"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "md5",
  "qrcode",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "biliwave-ffi"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "biliwave-core",
  "serde",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "biliwave-server"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "axum",
  "biliwave-core",
