@@ -7,11 +7,15 @@ import com.biliwave.android.core.FavFolderItem
 import com.biliwave.android.core.FavFolderKind
 import com.biliwave.android.core.FavFoldersBundle
 import com.biliwave.android.core.FavItemsPage
+import com.biliwave.android.core.LibraryCollectionGrouper
 import com.biliwave.android.core.LibraryMutationQueue
 import com.biliwave.android.core.LocalDemoCoreGateway
 import com.biliwave.android.core.ResolveInputOutcome
 import com.biliwave.android.core.ResolvedBiliCandidate
 import com.biliwave.android.core.ResolvedSeasonData
+import com.biliwave.android.core.ShareUrlExtractor
+import com.biliwave.android.core.TrackImportInput
+import com.biliwave.android.core.TrackItem
 import com.biliwave.android.security.AndroidKeystoreCredentialStore
 import com.biliwave.android.security.InMemoryAesGcmCipherBackend
 import com.biliwave.android.security.InMemoryEncryptedStorage
@@ -613,5 +617,269 @@ class SubscribedCollectionsAndBatchImportTest {
         assertEquals(listOf(1, 3), multiPInputs.map { it.page })
         assertEquals(listOf("重命名专辑", "重命名专辑"), multiPInputs.map { it.album })
         assertTrue(multiPInputs.all { it.collectionId == null })
+    }
+
+    @Test
+    fun switchingToAllInvalidCollectedCategoryClearsStaleFavItemsAndTargetsInvalidFolder() {
+        val createdValid = FavFolderItem(id = 1001L, title = "自建常听", mediaCount = 6, kind = "created")
+        val invalidSeason1 = FavFolderItem(
+            id = 2099L,
+            title = "已失效合集 A",
+            mediaCount = 0,
+            kind = "season",
+            upperName = "已注销UP",
+            invalid = true,
+        )
+        val invalidSeason2 = FavFolderItem(
+            id = 2100L,
+            title = "已失效合集 B",
+            mediaCount = 0,
+            kind = "collected_folder",
+            invalid = true,
+        )
+        val staleItem = DiscoverItem(bvid = "BV1STALE0001", cid = 99L, title = "上一分类曲目", artist = "UP")
+        val initial = BiliWaveUiState(
+            discoverSubTab = DiscoverSubTab.FAVORITES,
+            favFolders = listOf(createdValid, invalidSeason1, invalidSeason2),
+            favCategoryFilter = FavCategoryFilter.CREATED,
+            selectedFavFolderId = createdValid.id,
+            selectedFavFolderKey = createdValid.compositeKey,
+            favItems = listOf(staleItem),
+            favPage = 2,
+            hasMoreFav = true,
+            isLoadingFav = true,
+            isLoadingMoreFav = true,
+            favError = "stale err",
+            favLoadMoreError = "stale load more err",
+            favSelectionMode = true,
+            favSelectedKeys = setOf("BV1STALE0001_99"),
+        )
+
+        val toCollected = BiliWaveViewModel.resolveFavCategoryFilterTransition(initial, FavCategoryFilter.COLLECTED)
+        assertTrue(toCollected.cancelInFlightLoad)
+        assertNull(toCollected.folderToLoad)
+        assertEquals(FavCategoryFilter.COLLECTED, toCollected.nextState.favCategoryFilter)
+        assertTrue(toCollected.nextState.favItems.isEmpty())
+        assertEquals(invalidSeason1.id, toCollected.nextState.selectedFavFolderId)
+        assertEquals("season:2099", toCollected.nextState.selectedFavFolderKey)
+        assertEquals(1, toCollected.nextState.favPage)
+        assertFalse(toCollected.nextState.hasMoreFav)
+        assertFalse(toCollected.nextState.isLoadingFav)
+        assertFalse(toCollected.nextState.isLoadingMoreFav)
+        assertNull(toCollected.nextState.favError)
+        assertNull(toCollected.nextState.favLoadMoreError)
+        assertFalse(toCollected.nextState.favSelectionMode)
+        assertTrue(toCollected.nextState.favSelectedKeys.isEmpty())
+
+        // Refreshing while stayed on an all-invalid COLLECTED category must stay in COLLECTED
+        // and never fall back to the CREATED folder outside the active category.
+        val refreshedCategory = BiliWaveViewModel.resolveFavCategoryForRefresh(
+            currentFilter = toCollected.nextState.favCategoryFilter,
+            folders = initial.favFolders,
+        )
+        assertEquals(FavCategoryFilter.COLLECTED, refreshedCategory)
+        val visibleOnRefresh = BiliWaveViewModel.filterFavFolders(initial.favFolders, refreshedCategory)
+        val refreshTarget = BiliWaveViewModel.resolveFavTargetFolderForRefresh(
+            visibleFolders = visibleOnRefresh,
+            preferredKey = toCollected.nextState.selectedFavFolderKey,
+            preferredId = toCollected.nextState.selectedFavFolderId,
+        )
+        assertEquals(invalidSeason1, refreshTarget)
+
+        // Switching back to CREATED reloads the valid created folder.
+        val backToCreated = BiliWaveViewModel.resolveFavCategoryFilterTransition(
+            toCollected.nextState,
+            FavCategoryFilter.CREATED,
+        )
+        assertFalse(backToCreated.cancelInFlightLoad)
+        assertEquals(createdValid, backToCreated.folderToLoad)
+        assertEquals(FavCategoryFilter.CREATED, backToCreated.nextState.favCategoryFilter)
+    }
+
+    @Test
+    fun openImportDialogStaysOnDiscoverWhileIncomingShareStillSelectsLibrary() {
+        val discoverState = BiliWaveUiState(
+            selectedTab = MainTab.DISCOVER,
+            discoverSubTab = DiscoverSubTab.FAVORITES,
+            favSelectionMode = true,
+            resolveSessionId = 4L,
+        )
+
+        // D-01=A: clicking Discover's Link button keeps MainTab.DISCOVER and opens root sheet in place.
+        val inPlace = BiliWaveViewModel.stateAfterOpenImportDialog(
+            current = discoverState,
+            prefill = "",
+            selectLibrary = false,
+        )
+        assertEquals(MainTab.DISCOVER, inPlace.selectedTab)
+        assertTrue(inPlace.showImportDialog)
+        assertEquals("", inPlace.importInputText)
+        assertEquals(5L, inPlace.resolveSessionId)
+        assertTrue(inPlace.favSelectionMode)
+
+        // D-02=A: external ACTION_SEND share (`handleIncomingShareText`) keeps `selectLibrary = true`.
+        val fromShare = BiliWaveViewModel.stateAfterOpenImportDialog(
+            current = discoverState,
+            prefill = "https://www.bilibili.com/video/BV1GJ411x7h7",
+            selectLibrary = true,
+        )
+        assertEquals(MainTab.LIBRARY, fromShare.selectedTab)
+        assertTrue(fromShare.showImportDialog)
+        assertEquals("https://www.bilibili.com/video/BV1GJ411x7h7", fromShare.importInputText)
+        assertFalse(fromShare.favSelectionMode)
+    }
+
+    @Test
+    fun importToastActionOffLibraryGuidesUserToLibraryOrExpandedCollection() {
+        val singleInput = TrackImportInput(
+            source = "bilibili",
+            bvid = "BV1ONE00001",
+            cid = 101L,
+            page = 1,
+            title = "单曲导入",
+            artist = "UP",
+        )
+        val singleTrack = TrackItem(
+            id = "t_single",
+            source = "bilibili",
+            bvid = "BV1ONE00001",
+            cid = 101L,
+            page = 1,
+            title = "单曲导入",
+            artist = "UP",
+        )
+
+        // Single track imported from Discover -> "去曲库" action switches to MainTab.LIBRARY.
+        val singleSpec = BiliWaveViewModel.resolveImportSuccessToastSpec(
+            selectedTab = MainTab.DISCOVER,
+            inputs = listOf(singleInput),
+            added = listOf(singleTrack),
+            allTracks = listOf(singleTrack),
+            cleanPlaylistName = null,
+        )
+        assertEquals("已导入 1 首曲目", singleSpec.message)
+        assertEquals("去曲库", singleSpec.actionLabel)
+        assertNull(singleSpec.targetCollectionKey)
+        val afterSingleAction = BiliWaveViewModel.stateAfterNavigateToLibrary(
+            current = BiliWaveUiState(selectedTab = MainTab.DISCOVER),
+            expandCollectionKey = singleSpec.targetCollectionKey,
+        )
+        assertEquals(MainTab.LIBRARY, afterSingleAction.selectedTab)
+        assertNull(afterSingleAction.pendingExpandCollectionKey)
+
+        // Multi-track imported into a new playlist from Discover -> "去曲库" (not collection expand).
+        val colInputs = listOf(
+            TrackImportInput(
+                source = "bilibili",
+                bvid = "BV1COL00001",
+                cid = 201L,
+                page = 1,
+                title = "合集一",
+                artist = "UP",
+                collectionId = "bili_season_888",
+                collectionTitle = "精选合集",
+            ),
+            TrackImportInput(
+                source = "bilibili",
+                bvid = "BV1COL00002",
+                cid = 202L,
+                page = 2,
+                title = "合集二",
+                artist = "UP",
+                collectionId = "bili_season_888",
+                collectionTitle = "精选合集",
+            ),
+        )
+        val colTracks = listOf(
+            TrackItem(
+                id = "t_col_1",
+                source = "bilibili",
+                bvid = "BV1COL00001",
+                cid = 201L,
+                page = 1,
+                title = "合集一",
+                artist = "UP",
+                collectionId = "bili_season_888",
+                collectionTitle = "精选合集",
+            ),
+            TrackItem(
+                id = "t_col_2",
+                source = "bilibili",
+                bvid = "BV1COL00002",
+                cid = 202L,
+                page = 2,
+                title = "合集二",
+                artist = "UP",
+                collectionId = "bili_season_888",
+                collectionTitle = "精选合集",
+            ),
+        )
+        val playlistSpec = BiliWaveViewModel.resolveImportSuccessToastSpec(
+            selectedTab = MainTab.DISCOVER,
+            inputs = colInputs,
+            added = colTracks,
+            allTracks = colTracks,
+            cleanPlaylistName = "自建新歌单",
+        )
+        assertEquals("已导入 2 首曲目并创建歌单「自建新歌单」", playlistSpec.message)
+        assertEquals("去曲库", playlistSpec.actionLabel)
+        assertNull(playlistSpec.targetCollectionKey)
+
+        // Collection imported from Discover without custom playlist -> "查看合集" + pendingExpandCollectionKey.
+        val expectedCollectionKey = LibraryCollectionGrouper.findCollectionForTrack(colTracks, colTracks.first())?.key
+        val collectionSpec = BiliWaveViewModel.resolveImportSuccessToastSpec(
+            selectedTab = MainTab.DISCOVER,
+            inputs = colInputs,
+            added = colTracks,
+            allTracks = colTracks,
+            cleanPlaylistName = null,
+        )
+        assertEquals("已导入 2 首曲目，已归入曲库合集", collectionSpec.message)
+        assertEquals("查看合集", collectionSpec.actionLabel)
+        assertEquals(expectedCollectionKey, collectionSpec.targetCollectionKey)
+        assertTrue(!expectedCollectionKey.isNullOrBlank())
+        val afterCollectionAction = BiliWaveViewModel.stateAfterNavigateToLibrary(
+            current = BiliWaveUiState(selectedTab = MainTab.DISCOVER),
+            expandCollectionKey = collectionSpec.targetCollectionKey,
+        )
+        assertEquals(MainTab.LIBRARY, afterCollectionAction.selectedTab)
+        assertEquals(expectedCollectionKey, afterCollectionAction.pendingExpandCollectionKey)
+
+        // Already on Library -> plain success toast with no redundant jump action.
+        val onLibrarySpec = BiliWaveViewModel.resolveImportSuccessToastSpec(
+            selectedTab = MainTab.LIBRARY,
+            inputs = colInputs,
+            added = colTracks,
+            allTracks = colTracks,
+            cleanPlaylistName = null,
+        )
+        assertNull(onLibrarySpec.actionLabel)
+        assertNull(onLibrarySpec.targetCollectionKey)
+    }
+
+    @Test
+    fun shareUrlExtractorForResolvePreservesMultiLineBatchAndCollectionLinks() {
+        val multiLineClipboard = """
+            深夜单曲 https://www.bilibili.com/video/BV1GJ411x7h7?p=1
+            纯 BV 号 BV17x411w7KC
+            短链分享 https://b23.tv/AbCd_12-3】
+        """.trimIndent()
+
+        val extractedBatch = ShareUrlExtractor.extractInputForResolve(multiLineClipboard)
+        assertEquals(
+            listOf(
+                "https://www.bilibili.com/video/BV1GJ411x7h7?p=1",
+                "BV17x411w7KC",
+                "https://b23.tv/AbCd_12-3",
+            ).joinToString("\n"),
+            extractedBatch,
+        )
+
+        val collectionClipboard =
+            "收藏合集 https://space.bilibili.com/9666167/channel/collectiondetail?sid=67890）"
+        assertEquals(
+            "https://space.bilibili.com/9666167/channel/collectiondetail?sid=67890",
+            ShareUrlExtractor.extractInputForResolve(collectionClipboard),
+        )
     }
 }

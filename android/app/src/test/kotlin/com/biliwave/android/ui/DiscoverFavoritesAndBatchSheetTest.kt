@@ -13,12 +13,17 @@ import com.biliwave.android.ui.components.batchSheetCategoryOptions
 import com.biliwave.android.ui.components.favFolderBadgeLabel
 import com.biliwave.android.ui.components.favFolderSubtitle
 import com.biliwave.android.ui.components.isBatchFolderSelectable
+import com.biliwave.android.ui.screens.FavBatchEntryPlacement
+import com.biliwave.android.ui.screens.FavEmptyStateCopy
 import com.biliwave.android.ui.screens.canImportCurrentFavFolderAll
 import com.biliwave.android.ui.screens.favCategoryOptions
+import com.biliwave.android.ui.screens.favEmptyStateCopy
 import com.biliwave.android.ui.screens.favFolderLazyKey
+import com.biliwave.android.ui.screens.favFolderScrollTargetIndex
 import com.biliwave.android.ui.screens.favImportAllCount
 import com.biliwave.android.ui.screens.favImportAllMenuLabel
 import com.biliwave.android.ui.screens.isFavFolderSelected
+import com.biliwave.android.ui.screens.resolveFavBatchEntryPlacement
 import com.biliwave.android.ui.screens.shouldShowFavCategoryControl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -159,5 +164,143 @@ class DiscoverFavoritesAndBatchSheetTest {
         assertEquals("导入中…", batchPrimaryButtonLabel(running, 2))
         assertEquals(0.5f, batchProgressFraction(running), 0.001f)
         assertEquals("正在拉取并导入 (2 / 4)：《百万录音棚合集》…", batchProgressLabel(running))
+    }
+
+    @Test
+    fun batchEntryPlacementFollowsDecisionD03A2WithoutSqueezingSegmentedControl() {
+        // Hidden when no folders, in selection mode, or no batch callback wired.
+        assertEquals(
+            FavBatchEntryPlacement.NONE,
+            resolveFavBatchEntryPlacement(
+                hasFolders = false,
+                hasSubscribedFolders = true,
+                hasItems = true,
+                selectionMode = false,
+                hasBatchAction = true,
+            ),
+        )
+        assertEquals(
+            FavBatchEntryPlacement.NONE,
+            resolveFavBatchEntryPlacement(
+                hasFolders = true,
+                hasSubscribedFolders = true,
+                hasItems = true,
+                selectionMode = true,
+                hasBatchAction = true,
+            ),
+        )
+        assertEquals(
+            FavBatchEntryPlacement.NONE,
+            resolveFavBatchEntryPlacement(
+                hasFolders = true,
+                hasSubscribedFolders = true,
+                hasItems = true,
+                selectionMode = false,
+                hasBatchAction = false,
+            ),
+        )
+
+        // When current folder has items,「批量导合集」sits right-aligned in FavContentActionBar.
+        assertEquals(
+            FavBatchEntryPlacement.CONTENT_ACTION_BAR,
+            resolveFavBatchEntryPlacement(
+                hasFolders = true,
+                hasSubscribedFolders = true,
+                hasItems = true,
+                selectionMode = false,
+                hasBatchAction = true,
+            ),
+        )
+        assertEquals(
+            FavBatchEntryPlacement.CONTENT_ACTION_BAR,
+            resolveFavBatchEntryPlacement(
+                hasFolders = true,
+                hasSubscribedFolders = false,
+                hasItems = true,
+                selectionMode = false,
+                hasBatchAction = true,
+            ),
+        )
+
+        // When selected folder is empty/invalid and subscribed folders exist, use dedicated fallback row
+        // so BiliWaveSegmentedControl stays full-width with zero sibling competition.
+        assertEquals(
+            FavBatchEntryPlacement.EMPTY_FALLBACK_ROW,
+            resolveFavBatchEntryPlacement(
+                hasFolders = true,
+                hasSubscribedFolders = true,
+                hasItems = false,
+                selectionMode = false,
+                hasBatchAction = true,
+            ),
+        )
+
+        // When no subscribed folders exist and current folder is empty, place trailing in「我的收藏夹」header.
+        assertEquals(
+            FavBatchEntryPlacement.CATEGORY_HEADER_TRAILING,
+            resolveFavBatchEntryPlacement(
+                hasFolders = true,
+                hasSubscribedFolders = false,
+                hasItems = false,
+                selectionMode = false,
+                hasBatchAction = true,
+            ),
+        )
+    }
+
+    @Test
+    fun folderRailScrollTargetAndInvalidEmptyStateCopyFollowD04A() {
+        val visible = listOf(created1, seasonSameId, collectedFolder)
+        assertEquals(0, favFolderScrollTargetIndex(emptyList(), BiliWaveUiState()))
+        assertEquals(
+            1,
+            favFolderScrollTargetIndex(
+                visible,
+                BiliWaveUiState(
+                    favFolders = visible,
+                    selectedFavFolderId = 1001L,
+                    selectedFavFolderKey = "season:1001",
+                ),
+            ),
+        )
+        assertEquals(
+            0,
+            favFolderScrollTargetIndex(
+                listOf(collectedFolder),
+                BiliWaveUiState(
+                    favFolders = visible,
+                    selectedFavFolderId = 1001L,
+                    selectedFavFolderKey = "created:1001",
+                ),
+            ),
+        )
+
+        val invalidState = BiliWaveUiState(
+            favFolders = listOf(created1, invalidSeason),
+            selectedFavFolderId = invalidSeason.id,
+            selectedFavFolderKey = invalidSeason.compositeKey,
+        )
+        assertEquals(
+            FavEmptyStateCopy(
+                title = "该合集已失效，无法查看内容",
+                subtitle = "该追更合集或收藏夹可能已被 UP 主删除或设为私密，可切换其他分类或下拉刷新。",
+                primaryActionLabel = "刷新收藏夹",
+            ),
+            favEmptyStateCopy(invalidState),
+        )
+
+        val emptyValidState = BiliWaveUiState(
+            favFolders = listOf(created1, emptyCreated),
+            selectedFavFolderId = emptyCreated.id,
+            selectedFavFolderKey = emptyCreated.compositeKey,
+        )
+        assertEquals(
+            FavEmptyStateCopy(
+                title = "当前收藏夹暂无可播放视频",
+                subtitle = "可以切换其他收藏夹，或下拉页面重新拉取最新内容。",
+                primaryActionLabel = "刷新收藏夹",
+            ),
+            favEmptyStateCopy(emptyValidState),
+        )
     }
 }

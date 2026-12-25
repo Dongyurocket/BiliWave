@@ -305,7 +305,7 @@ fun BiliWaveSegmentedControl(
                                         }
                                     },
                                 )
-                                .padding(horizontal = 8.dp),
+                                .padding(horizontal = if (compact) 6.dp else 8.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(

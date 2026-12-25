@@ -209,6 +209,64 @@ internal fun canImportCurrentFavFolderAll(state: BiliWaveUiState): Boolean {
         !state.isImportingFavBatch
 }
 
+/**
+ * D-03=A2: Determines where the 「批量导合集」 entry renders in Discover Favorites
+ * so it never squeezes [BiliWaveSegmentedControl], never duplicates, and stays reachable
+ * even when the selected folder is empty or invalid.
+ */
+internal enum class FavBatchEntryPlacement {
+    NONE,
+    CONTENT_ACTION_BAR,
+    CATEGORY_HEADER_TRAILING,
+    EMPTY_FALLBACK_ROW,
+}
+
+internal fun resolveFavBatchEntryPlacement(
+    hasFolders: Boolean,
+    hasSubscribedFolders: Boolean,
+    hasItems: Boolean,
+    selectionMode: Boolean,
+    hasBatchAction: Boolean,
+): FavBatchEntryPlacement {
+    if (!hasFolders || selectionMode || !hasBatchAction) return FavBatchEntryPlacement.NONE
+    return when {
+        hasItems -> FavBatchEntryPlacement.CONTENT_ACTION_BAR
+        hasSubscribedFolders -> FavBatchEntryPlacement.EMPTY_FALLBACK_ROW
+        else -> FavBatchEntryPlacement.CATEGORY_HEADER_TRAILING
+    }
+}
+
+/** Target index for resetting the horizontal favorites folder rail on category switch. */
+internal fun favFolderScrollTargetIndex(
+    visibleFolders: List<FavFolderItem>,
+    state: BiliWaveUiState,
+): Int {
+    if (visibleFolders.isEmpty()) return 0
+    return visibleFolders.indexOfFirst { isFavFolderSelected(it, state) }.coerceAtLeast(0)
+}
+
+internal data class FavEmptyStateCopy(
+    val title: String,
+    val subtitle: String,
+    val primaryActionLabel: String,
+)
+
+/** D-04=A: Distinguishes an invalidated subscribed collection from an empty valid folder. */
+internal fun favEmptyStateCopy(state: BiliWaveUiState): FavEmptyStateCopy =
+    if (state.selectedFavFolder()?.invalid == true) {
+        FavEmptyStateCopy(
+            title = "该合集已失效，无法查看内容",
+            subtitle = "该追更合集或收藏夹可能已被 UP 主删除或设为私密，可切换其他分类或下拉刷新。",
+            primaryActionLabel = "刷新收藏夹",
+        )
+    } else {
+        FavEmptyStateCopy(
+            title = "当前收藏夹暂无可播放视频",
+            subtitle = "可以切换其他收藏夹，或下拉页面重新拉取最新内容。",
+            primaryActionLabel = "刷新收藏夹",
+        )
+    }
+
 internal enum class FeaturedRailAxisDecision {
     UNDECIDED,
     LOCK_HORIZONTAL,
@@ -404,8 +462,6 @@ fun DiscoverScreen(
     var drawerKey by rememberSaveable { mutableStateOf<String?>(null) }
     var pickerKey by rememberSaveable { mutableStateOf<String?>(null) }
     var showUpManager by rememberSaveable { mutableStateOf(false) }
-    var showPasteImportSheet by rememberSaveable { mutableStateOf(false) }
-    var pasteImportInput by rememberSaveable { mutableStateOf("") }
     var upInput by rememberSaveable { mutableStateOf("") }
     var autoCreateFavPlaylist by rememberSaveable { mutableStateOf(false) }
     var expandLibrarySearchMatches by rememberSaveable(state.searchQuery) { mutableStateOf(false) }
@@ -466,7 +522,7 @@ fun DiscoverScreen(
         }
     }
     val detectedSearchUrl = remember(state.searchQuery) {
-        ShareUrlExtractor.extract(state.searchQuery)
+        ShareUrlExtractor.extractInputForResolve(state.searchQuery)
     }
 
     val isRefreshing = when (state.discoverSubTab) {
@@ -582,14 +638,11 @@ fun DiscoverScreen(
     val handleQuickPasteImport: () -> Unit = {
         haptics.microTick()
         val clipText = readClipboardText(context)
-        val detected = clipText?.let { ShareUrlExtractor.extract(it) }
-        when {
-            detected != null -> onResolveDiscoverSelection(detected)
-            onOpenImportLink != null -> onOpenImportLink()
-            else -> {
-                pasteImportInput = clipText.orEmpty()
-                showPasteImportSheet = true
-            }
+        val detected = clipText?.let { ShareUrlExtractor.extractInputForResolve(it) }
+        if (detected != null) {
+            onResolveDiscoverSelection(detected)
+        } else {
+            onOpenImportLink?.invoke()
         }
     }
 
@@ -671,131 +724,91 @@ fun DiscoverScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        when (state.discoverSubTab) {
-            DiscoverSubTab.SEARCH -> {
-                if (!state.hasSearched && !state.isSearching) {
-                    SearchBlankDiscoveryPanel(
-                        query = state.searchQuery,
-                        history = state.searchHistory,
-                        libraryMatches = librarySearchMatches,
-                        expandLibraryMatches = expandLibrarySearchMatches,
-                        onToggleExpandLibraryMatches = {
-                            expandLibrarySearchMatches = !expandLibrarySearchMatches
-                        },
-                        cachedTrackKeys = state.cachedTrackKeys,
-                        currentPlayingTrack = currentPlayingTrack,
-                        isAudioPlaying = isAudioPlaying,
-                        onPlayLibraryTrack = handlePlayMatchedLibraryTrack,
-                        onRunOnlineSearch = {
-                            keyboard?.hide()
-                            focus.clearFocus()
-                            onRunSearch()
-                        },
-                        onSelectTerm = { term ->
-                            keyboard?.hide()
-                            focus.clearFocus()
-                            onSearchHistoryClick(term)
-                        },
-                        onRemoveHistory = onRemoveSearchHistory,
-                        onClearHistory = onClearSearchHistory,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                    )
+        if (state.discoverSubTab == DiscoverSubTab.SEARCH && !state.hasSearched && !state.isSearching) {
+            SearchBlankDiscoveryPanel(
+                query = state.searchQuery,
+                history = state.searchHistory,
+                libraryMatches = librarySearchMatches,
+                expandLibraryMatches = expandLibrarySearchMatches,
+                onToggleExpandLibraryMatches = {
+                    expandLibrarySearchMatches = !expandLibrarySearchMatches
+                },
+                cachedTrackKeys = state.cachedTrackKeys,
+                currentPlayingTrack = currentPlayingTrack,
+                isAudioPlaying = isAudioPlaying,
+                onPlayLibraryTrack = handlePlayMatchedLibraryTrack,
+                onRunOnlineSearch = {
+                    keyboard?.hide()
+                    focus.clearFocus()
+                    onRunSearch()
+                },
+                onSelectTerm = { term ->
+                    keyboard?.hide()
+                    focus.clearFocus()
+                    onSearchHistoryClick(term)
+                },
+                onRemoveHistory = onRemoveSearchHistory,
+                onClearHistory = onClearSearchHistory,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        } else {
+            val isSearchTab = state.discoverSubTab == DiscoverSubTab.SEARCH
+            DiscoverFeedList(
+                state = state,
+                items = items,
+                librarySearchMatches = if (isSearchTab) librarySearchMatches else emptyList(),
+                expandLibrarySearchMatches = if (isSearchTab) expandLibrarySearchMatches else false,
+                onToggleExpandLibrarySearchMatches = if (isSearchTab) {
+                    { expandLibrarySearchMatches = !expandLibrarySearchMatches }
                 } else {
-                    DiscoverFeedList(
-                        state = state,
-                        items = items,
-                        librarySearchMatches = librarySearchMatches,
-                        expandLibrarySearchMatches = expandLibrarySearchMatches,
-                        onToggleExpandLibrarySearchMatches = {
-                            expandLibrarySearchMatches = !expandLibrarySearchMatches
-                        },
-                        onPlayLibraryTrack = handlePlayMatchedLibraryTrack,
-                        isRefreshing = isRefreshing,
-                        libraryLookup = libraryLookup,
-                        loadingMore = loadingMore,
-                        pageError = pageError,
-                        loadMoreError = loadMoreError,
-                        hasMore = hasMore,
-                        sourceLabel = sourceLabel,
-                        listState = activeListState,
-                        currentPlayingTrack = currentPlayingTrack,
-                        isAudioPlaying = isAudioPlaying,
-                        onSwipeActive = onSwipeActive,
-                        onPlayItem = onPlayDiscoverItem,
-                        onPlayAll = onPlayDiscoverAll,
-                        onAddItem = onAddDiscoverItem,
-                        onOpenDrawer = { drawerKey = it.identityKey() },
-                        onSelectRecommendMode = onSelectDiscoverMode,
-                        onSelectUpFilter = onSelectUpFilter,
-                        onSelectUpSortOrder = onSelectUpSortOrder,
-                        onOpenUpManager = { showUpManager = true },
-                        onSelectFavFolder = onSelectFavFolder,
-                        onSelectFavFolderItem = onSelectFavFolderItem,
-                        onSelectFavCategory = onSelectFavCategory,
-                        onOpenBatchSubscribed = onOpenBatchSubscribed,
-                        onImportCurrentFavFolderAll = onImportCurrentFavFolderAll,
-                        onToggleFavSelectionMode = onToggleFavSelectionMode,
-                        onSelectSearchSortOrder = onSelectSearchSortOrder,
-                        onToggleFavItemSelected = onToggleFavItemSelected,
-                        onRefresh = onReloadFirstPage,
-                        onNextBatch = onNextDiscoverBatch,
-                        onLoadMore = onLoadMore,
-                        onPlayNext = onPlayNextDiscoverItem,
-                        onSwipeEndToStart = { item, inLibrary ->
-                            if (inLibrary) pickerKey = item.identityKey() else onAddDiscoverItem(item)
-                        },
-                        onOpenDirectLogin = onOpenDirectLogin,
-                        onGoToSettingsLogin = onGoToSettingsLogin,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-
-            DiscoverSubTab.RECOMMEND, DiscoverSubTab.FAVORITES -> {
-                DiscoverFeedList(
-                    state = state,
-                    items = items,
-                    librarySearchMatches = emptyList(),
-                    expandLibrarySearchMatches = false,
-                    onToggleExpandLibrarySearchMatches = {},
-                    onPlayLibraryTrack = handlePlayMatchedLibraryTrack,
-                    isRefreshing = isRefreshing,
-                    libraryLookup = libraryLookup,
-                    loadingMore = loadingMore,
-                    pageError = pageError,
-                    loadMoreError = loadMoreError,
-                    hasMore = hasMore,
-                    sourceLabel = sourceLabel,
-                    listState = activeListState,
-                    currentPlayingTrack = currentPlayingTrack,
-                    isAudioPlaying = isAudioPlaying,
-                    onSwipeActive = onSwipeActive,
-                    onPlayItem = onPlayDiscoverItem,
-                    onPlayAll = onPlayDiscoverAll,
-                    onAddItem = onAddDiscoverItem,
-                    onOpenDrawer = { drawerKey = it.identityKey() },
-                    onSelectRecommendMode = onSelectDiscoverMode,
-                    onSelectUpFilter = onSelectUpFilter,
-                    onSelectUpSortOrder = onSelectUpSortOrder,
-                    onOpenUpManager = { showUpManager = true },
-                    onSelectFavFolder = onSelectFavFolder,
-                    onToggleFavSelectionMode = onToggleFavSelectionMode,
-                    onSelectSearchSortOrder = onSelectSearchSortOrder,
-                    onToggleFavItemSelected = onToggleFavItemSelected,
-                    onRefresh = onReloadFirstPage,
-                    onNextBatch = onNextDiscoverBatch,
-                    onLoadMore = onLoadMore,
-                    onPlayNext = onPlayNextDiscoverItem,
-                    onSwipeEndToStart = { item, inLibrary ->
-                        if (inLibrary) pickerKey = item.identityKey() else onAddDiscoverItem(item)
-                    },
-                    onOpenDirectLogin = onOpenDirectLogin,
-                    onGoToSettingsLogin = onGoToSettingsLogin,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+                    {}
+                },
+                onPlayLibraryTrack = handlePlayMatchedLibraryTrack,
+                isRefreshing = isRefreshing,
+                libraryLookup = libraryLookup,
+                loadingMore = loadingMore,
+                pageError = pageError,
+                loadMoreError = loadMoreError,
+                hasMore = hasMore,
+                sourceLabel = sourceLabel,
+                listState = activeListState,
+                currentPlayingTrack = currentPlayingTrack,
+                isAudioPlaying = isAudioPlaying,
+                onSwipeActive = onSwipeActive,
+                onPlayItem = onPlayDiscoverItem,
+                onPlayAll = onPlayDiscoverAll,
+                onAddItem = onAddDiscoverItem,
+                onOpenDrawer = { drawerKey = it.identityKey() },
+                onSelectRecommendMode = onSelectDiscoverMode,
+                onSelectUpFilter = onSelectUpFilter,
+                onSelectUpSortOrder = onSelectUpSortOrder,
+                onOpenUpManager = { showUpManager = true },
+                onSelectFavFolderItem = { folder ->
+                    if (onSelectFavFolderItem != null) {
+                        onSelectFavFolderItem(folder)
+                    } else {
+                        onSelectFavFolder(folder.id)
+                    }
+                },
+                onSelectFavCategory = onSelectFavCategory,
+                onOpenBatchSubscribed = onOpenBatchSubscribed,
+                onImportCurrentFavFolderAll = onImportCurrentFavFolderAll,
+                onToggleFavSelectionMode = onToggleFavSelectionMode,
+                onSelectSearchSortOrder = onSelectSearchSortOrder,
+                onToggleFavItemSelected = onToggleFavItemSelected,
+                onRefresh = onReloadFirstPage,
+                onNextBatch = onNextDiscoverBatch,
+                onLoadMore = onLoadMore,
+                onPlayNext = onPlayNextDiscoverItem,
+                onSwipeEndToStart = { item, inLibrary ->
+                    if (inLibrary) pickerKey = item.identityKey() else onAddDiscoverItem(item)
+                },
+                onOpenDirectLogin = onOpenDirectLogin,
+                onGoToSettingsLogin = onGoToSettingsLogin,
+                modifier = Modifier.weight(1f),
+            )
         }
 
         if (favBatchBarVisible) {
@@ -1099,70 +1112,6 @@ fun DiscoverScreen(
                             )
                         }
                     }
-                }
-            }
-        }
-    }
-
-    if (showPasteImportSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val detectedPasteUrl = remember(pasteImportInput) {
-            ShareUrlExtractor.extract(pasteImportInput)
-        }
-        BiliWaveModalSheet(
-            onDismissRequest = { showPasteImportSheet = false },
-            sheetState = sheetState,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = BiliWaveSpacing.SheetHorizontal)
-                    .padding(bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "粘贴链接导入",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = palette.textPrimary,
-                )
-                Text(
-                    text = "支持 B 站视频链接、b23.tv 短链或 BV 号，解析后可选择分 P 导入曲库。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary,
-                )
-                OutlinedTextField(
-                    value = pasteImportInput,
-                    onValueChange = { pasteImportInput = it },
-                    label = { Text("粘贴 B 站分享文案、链接或 BV 号") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(BiliWaveRadius.Sm),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(
-                        onClick = { showPasteImportSheet = false },
-                        modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
-                    ) {
-                        Text("取消")
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    BiliWavePrimaryButton(
-                        text = "解析导入",
-                        enabled = pasteImportInput.trim().isNotEmpty(),
-                        onClick = {
-                            val target = detectedPasteUrl ?: pasteImportInput.trim()
-                            if (target.isNotEmpty()) {
-                                showPasteImportSheet = false
-                                onResolveDiscoverSelection(target)
-                            }
-                        },
-                    )
                 }
             }
         }
@@ -1736,7 +1685,10 @@ private fun DiscoverFeedList(
     onSelectUpFilter: (String) -> Unit,
     onSelectUpSortOrder: (UpSortOrder) -> Unit,
     onOpenUpManager: () -> Unit,
-    onSelectFavFolder: (Long) -> Unit,
+    onSelectFavFolderItem: (FavFolderItem) -> Unit,
+    onSelectFavCategory: (FavCategoryFilter) -> Unit,
+    onOpenBatchSubscribed: (() -> Unit)?,
+    onImportCurrentFavFolderAll: () -> Unit,
     onToggleFavSelectionMode: (Boolean) -> Unit,
     onSelectSearchSortOrder: (SearchSortOrder) -> Unit,
     onToggleFavItemSelected: (DiscoverItem) -> Unit,
@@ -1748,10 +1700,6 @@ private fun DiscoverFeedList(
     onOpenDirectLogin: (() -> Unit)?,
     onGoToSettingsLogin: () -> Unit,
     modifier: Modifier = Modifier,
-    onSelectFavFolderItem: ((FavFolderItem) -> Unit)? = null,
-    onSelectFavCategory: (FavCategoryFilter) -> Unit = {},
-    onOpenBatchSubscribed: (() -> Unit)? = null,
-    onImportCurrentFavFolderAll: () -> Unit = {},
 ) {
     val palette = BiliWaveTheme.colors
     val density = LocalDensity.current
@@ -1761,9 +1709,6 @@ private fun DiscoverFeedList(
     val visibleFavFolders = remember(state.favFolders, state.favCategoryFilter) {
         state.visibleFavFolders()
     }
-    val handleSelectFolder: (FavFolderItem) -> Unit = { folder ->
-        if (onSelectFavFolderItem != null) onSelectFavFolderItem(folder) else onSelectFavFolder(folder.id)
-    }
 
     val featuredCoverWidthPx = with(density) { 210.dp.roundToPx() }
     val featuredCoverHeightPx = with(density) { 132.dp.roundToPx() }
@@ -1772,6 +1717,14 @@ private fun DiscoverFeedList(
     val trackThumbPx = with(density) { 48.dp.roundToPx() }
 
     val featuredRailState = rememberLazyListState()
+    val favFolderRowState = rememberLazyListState()
+
+    LaunchedEffect(state.favCategoryFilter) {
+        if (visibleFavFolders.isNotEmpty()) {
+            val targetIndex = favFolderScrollTargetIndex(visibleFavFolders, state)
+            favFolderRowState.scrollToItem(targetIndex)
+        }
+    }
 
     LaunchedEffect(listState.isScrollInProgress) {
         if (listState.isScrollInProgress) {
@@ -1901,12 +1854,24 @@ private fun DiscoverFeedList(
             }
 
             if (subTab == DiscoverSubTab.FAVORITES) {
+                val showCategoryControl = shouldShowFavCategoryControl(state.favFolders)
+                val batchEntryPlacement = resolveFavBatchEntryPlacement(
+                    hasFolders = state.favFolders.isNotEmpty(),
+                    hasSubscribedFolders = showCategoryControl,
+                    hasItems = items.isNotEmpty(),
+                    selectionMode = state.favSelectionMode,
+                    hasBatchAction = onOpenBatchSubscribed != null,
+                )
                 if (state.favFolders.isNotEmpty()) {
                     item(key = "fav_category_bar", contentType = "fav_category_bar") {
                         FavFolderCategoryBar(
                             state = state,
                             onSelectCategory = onSelectFavCategory,
-                            onOpenBatchSubscribed = onOpenBatchSubscribed,
+                            onOpenBatchSubscribed = if (batchEntryPlacement == FavBatchEntryPlacement.CATEGORY_HEADER_TRAILING) {
+                                onOpenBatchSubscribed
+                            } else {
+                                null
+                            },
                         )
                     }
                     if (visibleFavFolders.isEmpty()) {
@@ -1916,6 +1881,7 @@ private fun DiscoverFeedList(
                     } else {
                         item(key = "fav_folder_bar", contentType = "fav_folder_bar") {
                             LazyRow(
+                                state = favFolderRowState,
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -1928,7 +1894,7 @@ private fun DiscoverFeedList(
                                         folder = folder,
                                         selected = isFavFolderSelected(folder, state),
                                         enabled = !state.importingFavCollection,
-                                        onClick = { handleSelectFolder(folder) },
+                                        onClick = { onSelectFavFolderItem(folder) },
                                     )
                                 }
                             }
@@ -1942,7 +1908,28 @@ private fun DiscoverFeedList(
                             onPlayAll = { onPlayAll(items, sourceLabel) },
                             onImportAll = onImportCurrentFavFolderAll,
                             onPickSome = { onToggleFavSelectionMode(true) },
+                            onOpenBatchSubscribed = if (batchEntryPlacement == FavBatchEntryPlacement.CONTENT_ACTION_BAR) {
+                                onOpenBatchSubscribed
+                            } else {
+                                null
+                            },
                         )
+                    }
+                } else if (
+                    batchEntryPlacement == FavBatchEntryPlacement.EMPTY_FALLBACK_ROW &&
+                    onOpenBatchSubscribed != null
+                ) {
+                    item(key = "fav_batch_fallback_bar", contentType = "fav_batch_fallback_bar") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FavBatchImportTextButton(
+                                enabled = !state.importingFavCollection,
+                                onClick = onOpenBatchSubscribed,
+                            )
+                        }
                     }
                 }
             }
@@ -2075,14 +2062,17 @@ private fun DiscoverFeedList(
                                     null
                                 },
                             )
-                            DiscoverSubTab.FAVORITES -> DiscoverEmptyStateItem(
-                                icon = Icons.Rounded.FolderSpecial,
-                                iconTint = palette.accentInfo,
-                                title = "当前收藏夹暂无可播放视频",
-                                subtitle = "可以切换其他收藏夹，或下拉页面重新拉取最新内容。",
-                                primaryActionLabel = "刷新收藏夹",
-                                onPrimaryAction = onRefresh,
-                            )
+                            DiscoverSubTab.FAVORITES -> {
+                                val favEmpty = favEmptyStateCopy(state)
+                                DiscoverEmptyStateItem(
+                                    icon = Icons.Rounded.FolderSpecial,
+                                    iconTint = palette.accentInfo,
+                                    title = favEmpty.title,
+                                    subtitle = favEmpty.subtitle,
+                                    primaryActionLabel = favEmpty.primaryActionLabel,
+                                    onPrimaryAction = onRefresh,
+                                )
+                            }
                             DiscoverSubTab.RECOMMEND -> DiscoverEmptyStateItem(
                                 icon = Icons.Rounded.Explore,
                                 iconTint = palette.brandPrimary,
@@ -2377,8 +2367,9 @@ private fun openExternalUrl(context: Context, url: String) {
 }
 
 /**
- * 收藏夹 Tab 的「文件夹/分类」控制行（A-01 A1）：仅当存在追更项时显示 34dp 紧凑分段，
- * 否则显示轻标题「我的收藏夹」；右侧固定轻文字入口「批量导合集」。
+ * 收藏夹 Tab 的「文件夹/分类」控制行（D-03=A2）：
+ * - 存在追更项时，[BiliWaveSegmentedControl] 满宽独占，零同排按钮挤压；
+ * - 无追更项时显示轻标题「我的收藏夹」，仅当下方操作行不展示时在右侧承接「批量导合集」。
  */
 @Composable
 private fun FavFolderCategoryBar(
@@ -2389,20 +2380,20 @@ private fun FavFolderCategoryBar(
     val palette = BiliWaveTheme.colors
     val showControl = shouldShowFavCategoryControl(state.favFolders)
     val options = remember(state.favFolders) { favCategoryOptions(state.favFolders) }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (showControl) {
-            BiliWaveSegmentedControl(
-                options = options.map { it.second },
-                selectedIndex = options.indexOfFirst { it.first == state.favCategoryFilter }.coerceAtLeast(0),
-                onSelect = { idx -> onSelectCategory(options[idx].first) },
-                compact = true,
-                enabled = !state.importingFavCollection,
-                modifier = Modifier.weight(1f),
-            )
-        } else {
+    if (showControl) {
+        BiliWaveSegmentedControl(
+            options = options.map { it.second },
+            selectedIndex = options.indexOfFirst { it.first == state.favCategoryFilter }.coerceAtLeast(0),
+            onSelect = { idx -> onSelectCategory(options[idx].first) },
+            compact = true,
+            enabled = !state.importingFavCollection,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text = "我的收藏夹",
                 style = MaterialTheme.typography.titleSmall,
@@ -2411,22 +2402,34 @@ private fun FavFolderCategoryBar(
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
-        }
-        if (onOpenBatchSubscribed != null) {
-            Spacer(modifier = Modifier.width(4.dp))
-            TextButton(
-                onClick = onOpenBatchSubscribed,
-                enabled = !state.importingFavCollection,
-                modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
-            ) {
-                Text(
-                    text = "批量导合集",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+            if (onOpenBatchSubscribed != null) {
+                Spacer(modifier = Modifier.width(4.dp))
+                FavBatchImportTextButton(
+                    enabled = !state.importingFavCollection,
+                    onClick = onOpenBatchSubscribed,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun FavBatchImportTextButton(
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+        modifier = Modifier.heightIn(min = BiliWaveSpacing.MinTouchTarget),
+    ) {
+        Text(
+            text = "批量导合集",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }
 
@@ -2507,8 +2510,8 @@ private fun FavFolderCard(
 }
 
 /**
- * 当前歌单内容层（A-01 A1）：仅 2 键——「试听全部」+「导入曲库」，后者弹出 2 选 1 轻菜单：
- * 「导入当前全部（共 N 首）」/「挑几首导入」。整套导入进行中禁用重复点击。
+ * 当前歌单内容层（D-03=A2）：左侧「试听全部」+「导入曲库」（2 选 1 轻菜单：
+ * 「导入当前全部（共 N 首）」/「挑几首导入」），右侧轻文字入口「批量导合集」。
  */
 @Composable
 private fun FavContentActionBar(
@@ -2516,6 +2519,7 @@ private fun FavContentActionBar(
     onPlayAll: () -> Unit,
     onImportAll: () -> Unit,
     onPickSome: () -> Unit,
+    onOpenBatchSubscribed: (() -> Unit)?,
 ) {
     val palette = BiliWaveTheme.colors
     var menuExpanded by remember { mutableStateOf(false) }
@@ -2523,13 +2527,13 @@ private fun FavContentActionBar(
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         BiliWavePlayPillButton(
             text = "试听全部",
             onClick = onPlayAll,
             enabled = !state.importingFavCollection,
         )
+        Spacer(modifier = Modifier.width(8.dp))
         Box {
             BiliWaveFilterChip(
                 text = if (state.importingFavCollection) "整套导入中…" else "导入曲库",
@@ -2574,10 +2578,18 @@ private fun FavContentActionBar(
             }
         }
         if (state.importingFavCollection) {
+            Spacer(modifier = Modifier.width(6.dp))
             CircularProgressIndicator(
                 modifier = Modifier.size(16.dp),
                 strokeWidth = 2.dp,
                 color = palette.brandPrimary,
+            )
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        if (onOpenBatchSubscribed != null) {
+            FavBatchImportTextButton(
+                enabled = !state.importingFavCollection,
+                onClick = onOpenBatchSubscribed,
             )
         }
     }

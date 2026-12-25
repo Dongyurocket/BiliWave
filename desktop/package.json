@@ -1,6 +1,6 @@
 {
   "name": "biliwave-desktop",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "private": true,
   "description": "BiliWave Windows Tauri v2 desktop shell",
   "license": "MIT",

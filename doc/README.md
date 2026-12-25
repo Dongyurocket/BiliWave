@@ -7,7 +7,7 @@
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
 - [GLOSSARY.md](../GLOSSARY.md) — Windows / macOS / Android 跨端共享领域术语表（含三列表与 4 态播放模式定义）
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.2.0` → `[Unreleased]`）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.2.1` → `[Unreleased]`）
 
 ## 架构决策（ADR）与交付记录
 
@@ -26,6 +26,8 @@
 - [2026-12-24-collaborator-merge-and-macos-release-plan.md](plan/2026-12-24-collaborator-merge-and-macos-release-plan.md) — BiliWave v3.1.0 合作者成果合并吸收与 macOS 正式版发布计划（Batch M1–M6 已随 `v3.1.0` 落地发布；待 macOS 真机/CI 产出 `.dmg` 并验收后归档）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
+
+- [2026-12-25-android-discover-link-and-favorites-fix-plan.md](plan/2026-12-25-android-discover-link-and-favorites-fix-plan.md) — BiliWave Android 发现页链接入口原地化与收藏夹分类切换（全部 / 我追的 / 自建）根因修复优化计划（已完成 2026-12-25：定案 D-01=A、D-02=A、D-03=A2、D-04=A，Batch F1–F3 全量落地，276 项 JVM 单测 + 0 Lint errors + 7/7 全套 Compose UI 回归测试 + AVD 浅/深双主题含切换「我追的」实拍验收通过）
 
 - [2026-12-24-android-subscribed-collections-and-batch-import-plan.md](plan/2026-12-24-android-subscribed-collections-and-batch-import-plan.md) — BiliWave v3.2.0 计划：Android 追更合集/批量导入移植与 v1 残留彻底清理（已完成 `v3.2.0`：`A-01` 选极简 2 键版 A1、`A-02`–`A-04` 全选 A，Batch S1–S6 全量落地、Android 270 项 JVM 单测 + 0 Lint + R8 构建 + AVD 双主题实拍验收通过，彻底退役 `server.py`/`legacy/`/`tests/contract/` 实现零 Python 依赖）
 

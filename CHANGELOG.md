@@ -6,6 +6,24 @@
 
 ---
 
+## [3.2.1] - 2026-12-25
+
+基于 [Android 发现页链接入口原地化与收藏夹分类切换修复优化计划](doc/plan/2026-12-25-android-discover-link-and-favorites-fix-plan.md)（`D-01=A`、`D-02=A`、`D-03=A2`、`D-04=A`）完成 Batch F1–F3 修复、全套 UI 回归用例同步与 AVD 双主题实拍验收：
+
+### Fixed
+- **修复 Android 发现页「收藏夹」分类切换与 4 项回调漏传（`Batch F1`）**：
+  - 合并 `DiscoverScreen.kt` 内重复的 `DiscoverFeedList` 调用并移除 `onSelectFavFolderItem`、`onSelectFavCategory`、`onOpenBatchSubscribed`、`onImportCurrentFavFolderAll` 的静默空默认值，恢复「全部 / 我追的 / 自建」分类切换、「批量导合集」入口、「导入当前全部」与 `(kind, id)` 复合键定位，并从编译期杜绝同类漏接。
+  - 修复切入全失效合集分类时残留上一分类曲目列表的状态错位（`setFavCategoryFilter` / `refreshFavorites` 主动取消在途加载并清空旧 `favItems`），补充专属失效空态文案，同时为收藏夹横向卡片条新增独立滚动复位。
+- **修复 Android 发现页右上角链接按钮误跳转曲库（`Batch F2`，Decision `D-01 A` / `D-02 A`）**：
+  - 移除 `BiliWaveApp.kt` 中发现页 `onOpenImportLink` 的 `viewModel.selectTab(MainTab.LIBRARY)`，改为原地弹出根级 `ImportMusicBottomSheet` 保持浏览上下文（对齐桌面端行为；外部系统分享 `ACTION_SEND` 维持进入曲库）。
+  - 发现页剪贴板与搜索框链接识别升级为 `ShareUrlExtractor.extractInputForResolve(...)` 以保留多行批量与合集链接，清理不可达旧兜底弹窗代码；非曲库页导入成功时 Toast 附带 `去曲库` / `查看合集` 快捷跳转动作。
+
+### Changed
+- **优化收藏夹窄屏排版（`Batch F1`，Decision `D-03 A2`）**：分类分段条（`全部 / 我追的 / 自建`）满宽独占零截断（`BiliWaveSegmentedControl` 紧凑态水平内边距收紧至 `6.dp`），「批量导合集」移至下方操作行最右侧并在空夹/失效态仍保持一键可达。
+- **补齐测试防线与修复既有 UI 回归用例（`Batch F3`）**：Android JVM 单元测试扩充至 **276 项全绿**（Lint 0 errors）；新增 `DiscoverFavoritesWiringUiTest` 实测点击切换与回调接线，并同步修复 `BiliWaveUiRegressionTest` 中 4 项源自 v2.7.0 的 UI 漂移旧用例（`biliwave_avd` 全套 Instrumentation 回归测试 **7/7 PASS**）。
+
+---
+
 ## [3.2.0] - 2026-12-24
 
 基于 [Android 追更合集/批量导入移植与 v1 残留彻底清理计划](doc/plan/2026-12-24-android-subscribed-collections-and-batch-import-plan.md)（`A-01` 采纳极简 2 键版 **A1**，`A-02`–`A-04` 全选 **A**）完成 Batch S1–S6 全量落地、AVD 双主题实拍验收与仓库零 Python 化收口：

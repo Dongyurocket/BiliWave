@@ -515,7 +515,6 @@ fun BiliWaveApp(viewModel: BiliWaveViewModel) {
                                                     viewModel.openQrLogin()
                                                 },
                                                 onOpenImportLink = {
-                                                    viewModel.selectTab(MainTab.LIBRARY)
                                                     viewModel.openImportDialog()
                                                 },
                                                 onPlayLibraryTrack = { viewModel.playLibraryTrack(it) },

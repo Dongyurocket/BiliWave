@@ -1,6 +1,9 @@
 package com.biliwave.android
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Build
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
@@ -63,7 +66,7 @@ class BiliWaveUiRegressionTest {
         select("发现")
         compose.onNodeWithText("收藏夹").assertIsDisplayed()
         select("歌单")
-        compose.onNodeWithContentDescription("新建歌单").assertIsDisplayed()
+        compose.onAllNodes(hasText("新建歌单") and hasClickAction()).onFirst().assertIsDisplayed()
         select("设置")
         compose.onNodeWithText("播放与缓存").assertIsDisplayed()
         select("曲库")
@@ -88,10 +91,14 @@ class BiliWaveUiRegressionTest {
             Espresso.closeSoftKeyboard()
         }
         input.assertTextContains("offline")
-        compose.onNodeWithContentDescription("导入音乐").performClick()
-        val menu = compose.onNodeWithText("导入本地音频文件")
+        // v3.0+ moved the overflow dropdown menu (including local audio import) to "整理曲库".
+        compose.onNodeWithContentDescription("整理曲库").performClick()
+        val menu = compose.onNodeWithText("导入手机本地音频")
         menu.assertIsDisplayed()
         Espresso.pressBack()
+        compose.waitUntil(3_000) {
+            compose.onAllNodesWithText("导入手机本地音频").fetchSemanticsNodes().isEmpty()
+        }
         menu.assertDoesNotExist()
         input.assertTextContains("offline")
         toggle.performClick()
@@ -111,16 +118,55 @@ class BiliWaveUiRegressionTest {
             compose.onAllNodes(
                 hasText("登录查看个人收藏夹") or
                     hasText("试听全部") or
-                    hasText("批量导入") or
+                    hasText("批量导合集") or
                     hasText("当前收藏夹暂无可播放视频") or
+                    hasText("该合集已失效，无法查看内容") or
                     hasText("刷新收藏夹"),
             ).fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("搜索").performClick()
+        // v3.0+ Discover top bar opens immersive search via "搜索音乐" icon and exits via "退出搜索".
+        compose.onNodeWithContentDescription("搜索音乐").assertIsDisplayed().performClick()
         compose.onNode(hasSetTextAction()).assertIsDisplayed()
-        compose.onNodeWithText("推荐").performClick()
+        compose.onNodeWithContentDescription("退出搜索").assertIsDisplayed().performClick()
         compose.onNode(hasSetTextAction()).assertDoesNotExist()
+        compose.onNodeWithText("推荐").assertIsDisplayed().performClick()
         tab("发现").assertIsSelected()
+    }
+
+    @Test
+    fun discoverLinkButtonOpensImportSheetWithoutLeavingDiscover() {
+        select("发现")
+        // Clear clipboard so tapping the Discover top-right Link button exercises the
+        // empty-clipboard `onOpenImportLink` branch (D-01=A) without leaving Discover.
+        compose.runOnUiThread {
+            val cm = compose.activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (cm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    cm.clearPrimaryClip()
+                } else {
+                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("粘贴链接导入")
+            .assertIsDisplayed()
+            .performClick()
+
+        val inputLabel = "粘贴视频、合集/收藏夹链接，或多行 BV 号"
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText(inputLabel).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText(inputLabel).assertIsDisplayed()
+        compose.onNodeWithText("导入音乐").assertIsDisplayed()
+
+        Espresso.pressBack()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText(inputLabel).fetchSemanticsNodes().isEmpty()
+        }
+        compose.onNodeWithText(inputLabel).assertDoesNotExist()
+        tab("发现").assertIsSelected()
+        tab("曲库").assertIsNotSelected()
+        compose.onNodeWithContentDescription("粘贴链接导入").assertIsDisplayed()
     }
 
     @Test
@@ -134,7 +180,7 @@ class BiliWaveUiRegressionTest {
         fun mode() = ThemePreferencesStore(compose.activity).state.value.mode
         val original = mode()
         reveal("播放与缓存")
-        reveal("外观")
+        reveal("外观与交互")
         reveal("主题模式")
         try {
             for (theme in listOf(AppThemeMode.DARK, AppThemeMode.LIGHT, AppThemeMode.SYSTEM)) {
@@ -147,7 +193,7 @@ class BiliWaveUiRegressionTest {
             compose.waitForIdle()
             assertEquals(original, mode())
         }
-        reveal("数据与关于")
+        reveal("关于与高级")
     }
 }
 

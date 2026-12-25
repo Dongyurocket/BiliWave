@@ -1183,16 +1183,12 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
         resolveJob?.cancel()
         resolveRequestId.incrementAndGet()
         _uiState.update {
-            it.copy(
-                selectedTab = if (selectLibrary) MainTab.LIBRARY else it.selectedTab,
-                showImportDialog = true,
-                importAutoPlay = autoPlay,
-                importInputText = prefill,
-                resolvedCandidates = candidates,
-                resolveInputOutcome = null,
-                previewUseSeason = false,
-                isResolving = false,
-                resolveSessionId = it.resolveSessionId + 1L,
+            stateAfterOpenImportDialog(
+                current = it,
+                prefill = prefill,
+                selectLibrary = selectLibrary,
+                autoPlay = autoPlay,
+                candidates = candidates,
             )
         }
     }
@@ -1332,13 +1328,31 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                 }
-                val groupedAsCollection = inputs.size > 1 && (
-                    inputs.firstOrNull()?.collectionId != null ||
-                        inputs.map { it.bvid }.distinct().size == 1
-                    )
-                val plSuffix = cleanPlaylistName?.let { "并创建歌单「$it」" }.orEmpty()
-                val colSuffix = if (groupedAsCollection && cleanPlaylistName == null) "，已归入曲库合集" else ""
-                postSuccess("已导入 ${added.size} 首曲目$plSuffix$colSuffix")
+                val toastSpec = resolveImportSuccessToastSpec(
+                    selectedTab = _uiState.value.selectedTab,
+                    inputs = inputs,
+                    added = added,
+                    allTracks = snapshot.tracks,
+                    cleanPlaylistName = cleanPlaylistName,
+                )
+                if (toastSpec.actionLabel != null) {
+                    postActionMessage(
+                        message = toastSpec.message,
+                        actionLabel = toastSpec.actionLabel,
+                        tone = NoticeTone.SUCCESS,
+                    ) {
+                        val targetCollectionKey = toastSpec.targetCollectionKey
+                        if (targetCollectionKey != null) {
+                            _uiState.update {
+                                stateAfterNavigateToLibrary(it, expandCollectionKey = targetCollectionKey)
+                            }
+                        } else {
+                            selectTab(MainTab.LIBRARY)
+                        }
+                    }
+                } else {
+                    postSuccess(toastSpec.message)
+                }
             }.onFailure { err ->
                 postError("导入失败：${err.message ?: "未知错误"}")
             }
@@ -3213,23 +3227,16 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     if (favRequestId.get() != reqId || generation != accountGeneration) return@launch
                     val folders = bundle.merged()
                     val currentState = _uiState.value
-                    val nextCategory = if (
-                        currentState.favCategoryFilter == FavCategoryFilter.COLLECTED &&
-                        folders.none { it.isCollected }
-                    ) {
-                        FavCategoryFilter.ALL
-                    } else {
-                        currentState.favCategoryFilter
-                    }
+                    val nextCategory = resolveFavCategoryForRefresh(
+                        currentFilter = currentState.favCategoryFilter,
+                        folders = folders,
+                    )
                     val visible = filterFavFolders(folders, nextCategory)
-                    val targetFolder = currentState.selectedFavFolderKey
-                        ?.let { key -> visible.firstOrNull { it.compositeKey == key } }
-                        ?: currentState.selectedFavFolderId
-                            ?.let { id -> visible.firstOrNull { it.id == id } }
-                        ?: visible.firstOrNull { !it.invalid }
-                        ?: folders.firstOrNull { !it.invalid }
-                        ?: visible.firstOrNull()
-                        ?: folders.firstOrNull()
+                    val targetFolder = resolveFavTargetFolderForRefresh(
+                        visibleFolders = visible,
+                        preferredKey = currentState.selectedFavFolderKey,
+                        preferredId = currentState.selectedFavFolderId,
+                    )
                     var itemsErr: String? = null
                     val favPageResult = targetFolder?.takeUnless { it.invalid }?.let { folder ->
                         runCatchingNonCancellation {
@@ -3255,8 +3262,10 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                             favItems = favItems,
                             favPage = 1,
                             isLoadingFav = false,
+                            isLoadingMoreFav = false,
                             hasMoreFav = hasMore,
                             favError = itemsErr,
+                            favLoadMoreError = null,
                             favSelectionMode = false,
                             favSelectedKeys = emptySet(),
                         )
@@ -3272,44 +3281,24 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setFavCategoryFilter(filter: FavCategoryFilter) {
-        val st = _uiState.value
-        if (st.importingFavCollection) return
-        if (st.favCategoryFilter == filter) return
-        val visible = filterFavFolders(st.favFolders, filter)
-        val currentSelected = st.selectedFavFolder()
-        val keepsSelection = currentSelected != null &&
-            visible.any { it.compositeKey == currentSelected.compositeKey }
-        if (keepsSelection) {
-            _uiState.update { it.copy(favCategoryFilter = filter) }
-            return
-        }
-        val nextFolder = visible.firstOrNull { !it.invalid } ?: visible.firstOrNull()
-        _uiState.update {
-            it.copy(
-                favCategoryFilter = filter,
-                favSelectionMode = false,
-                favSelectedKeys = emptySet(),
-            )
-        }
-        if (nextFolder == null) {
+        val initial = resolveFavCategoryFilterTransition(_uiState.value, filter)
+        if (initial.cancelInFlightLoad) {
             favJob?.cancel()
             favRequestId.incrementAndGet()
-            _uiState.update {
-                it.copy(
-                    selectedFavFolderId = null,
-                    selectedFavFolderKey = null,
-                    favItems = emptyList(),
-                    favPage = 1,
-                    hasMoreFav = false,
-                    isLoadingFav = false,
-                    isLoadingMoreFav = false,
-                    favError = null,
-                    favLoadMoreError = null,
-                )
-            }
-        } else {
-            selectFavFolder(nextFolder)
         }
+        var folderToLoad: FavFolderItem? = null
+        var needCancelAfter = false
+        _uiState.update { current ->
+            val transition = resolveFavCategoryFilterTransition(current, filter)
+            folderToLoad = transition.folderToLoad
+            needCancelAfter = transition.cancelInFlightLoad && !initial.cancelInFlightLoad
+            transition.nextState
+        }
+        if (needCancelAfter) {
+            favJob?.cancel()
+            favRequestId.incrementAndGet()
+        }
+        folderToLoad?.let { selectFavFolder(it) }
     }
 
     /** Backward-compatible selection by numeric folder ID; prefers [selectFavFolder(FavFolderItem)] or [selectFavFolderByKey]. */
@@ -4782,6 +4771,89 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                 current.copy(selectedTab = tab)
             }
 
+        /** Pure state transition opening the root import dialog (`D-01=A`, `D-02=A`). */
+        internal fun stateAfterOpenImportDialog(
+            current: BiliWaveUiState,
+            prefill: String = "",
+            selectLibrary: Boolean = false,
+            autoPlay: Boolean = false,
+            candidates: List<ResolvedBiliCandidate> = emptyList(),
+        ): BiliWaveUiState {
+            val base = if (selectLibrary) stateAfterSelectTab(current, MainTab.LIBRARY) else current
+            return base.copy(
+                showImportDialog = true,
+                importAutoPlay = autoPlay,
+                importInputText = prefill,
+                resolvedCandidates = candidates,
+                resolveInputOutcome = null,
+                previewUseSeason = false,
+                isResolving = false,
+                resolveSessionId = current.resolveSessionId + 1L,
+            )
+        }
+
+        /** Navigates to [MainTab.LIBRARY] and optionally requests expanding a target collection card. */
+        internal fun stateAfterNavigateToLibrary(
+            current: BiliWaveUiState,
+            expandCollectionKey: String? = null,
+        ): BiliWaveUiState {
+            val base = stateAfterSelectTab(current, MainTab.LIBRARY)
+            return if (!expandCollectionKey.isNullOrBlank()) {
+                base.copy(pendingExpandCollectionKey = expandCollectionKey)
+            } else {
+                base
+            }
+        }
+
+        internal data class ImportSuccessToastSpec(
+            val message: String,
+            val actionLabel: String? = null,
+            val targetCollectionKey: String? = null,
+        )
+
+        /**
+         * Resolves post-import success toast copy and optional non-Library jump action (`D-01=A`):
+         * - Already on [MainTab.LIBRARY] or nothing added -> plain success toast (`actionLabel == null`).
+         * - Off Library + grouped collection without playlist -> `"查看合集"` expanding that collection.
+         * - Off Library otherwise -> `"去曲库"` switching to [MainTab.LIBRARY].
+         */
+        internal fun resolveImportSuccessToastSpec(
+            selectedTab: MainTab,
+            inputs: List<TrackImportInput>,
+            added: List<TrackItem>,
+            allTracks: List<TrackItem>,
+            cleanPlaylistName: String?,
+        ): ImportSuccessToastSpec {
+            val groupedAsCollection = inputs.size > 1 && (
+                inputs.firstOrNull()?.collectionId != null ||
+                    inputs.map { it.bvid }.distinct().size == 1
+                )
+            val plSuffix = cleanPlaylistName?.let { "并创建歌单「$it」" }.orEmpty()
+            val colSuffix = if (groupedAsCollection && cleanPlaylistName == null) "，已归入曲库合集" else ""
+            val message = "已导入 ${added.size} 首曲目$plSuffix$colSuffix"
+            if (added.isEmpty() || selectedTab == MainTab.LIBRARY) {
+                return ImportSuccessToastSpec(message = message)
+            }
+            val collectionKey = if (groupedAsCollection && cleanPlaylistName == null) {
+                LibraryCollectionGrouper.findCollectionForTrack(allTracks, added.first())?.key
+            } else {
+                null
+            }
+            return if (collectionKey != null) {
+                ImportSuccessToastSpec(
+                    message = message,
+                    actionLabel = "查看合集",
+                    targetCollectionKey = collectionKey,
+                )
+            } else {
+                ImportSuccessToastSpec(
+                    message = message,
+                    actionLabel = "去曲库",
+                    targetCollectionKey = null,
+                )
+            }
+        }
+
         /**
          * Returns the subset of [deletedTracks] that have no remaining sibling in
          * [allTracksBeforeDelete] sharing the same non-blank `cacheKey`.
@@ -5046,6 +5118,99 @@ class BiliWaveViewModel(application: Application) : AndroidViewModel(application
                     (folder.upperName?.contains(q, ignoreCase = true) == true)
                 matchesCategory && matchesQuery
             }
+        }
+
+        internal data class FavCategoryFilterTransition(
+            val nextState: BiliWaveUiState,
+            val folderToLoad: FavFolderItem? = null,
+            val cancelInFlightLoad: Boolean = false,
+        )
+
+        /**
+         * Pure state transition for [setFavCategoryFilter] (`D-04=A`):
+         * - Preserves current selection when it is valid and still visible in [filter].
+         * - When the target category has no folders or only `invalid == true` folders, cancels in-flight
+         *   loads, selects the invalid folder (or null) and clears stale `favItems` from the previous category.
+         * - Otherwise returns the first valid visible folder to load page 1.
+         */
+        internal fun resolveFavCategoryFilterTransition(
+            current: BiliWaveUiState,
+            filter: FavCategoryFilter,
+        ): FavCategoryFilterTransition {
+            if (current.importingFavCollection || current.favCategoryFilter == filter) {
+                return FavCategoryFilterTransition(nextState = current)
+            }
+            val visible = filterFavFolders(current.favFolders, filter)
+            val currentSelected = current.selectedFavFolder()
+            val keepsSelection = currentSelected != null &&
+                !currentSelected.invalid &&
+                visible.any { it.compositeKey == currentSelected.compositeKey }
+            if (keepsSelection) {
+                return FavCategoryFilterTransition(
+                    nextState = current.copy(favCategoryFilter = filter),
+                )
+            }
+            val nextFolder = visible.firstOrNull { !it.invalid } ?: visible.firstOrNull()
+            val base = current.copy(
+                favCategoryFilter = filter,
+                favSelectionMode = false,
+                favSelectedKeys = emptySet(),
+            )
+            return if (nextFolder == null || nextFolder.invalid) {
+                FavCategoryFilterTransition(
+                    nextState = base.copy(
+                        selectedFavFolderId = nextFolder?.id,
+                        selectedFavFolderKey = nextFolder?.compositeKey,
+                        favItems = emptyList(),
+                        favPage = 1,
+                        hasMoreFav = false,
+                        isLoadingFav = false,
+                        isLoadingMoreFav = false,
+                        favError = null,
+                        favLoadMoreError = null,
+                    ),
+                    folderToLoad = null,
+                    cancelInFlightLoad = true,
+                )
+            } else {
+                FavCategoryFilterTransition(
+                    nextState = base,
+                    folderToLoad = nextFolder,
+                    cancelInFlightLoad = false,
+                )
+            }
+        }
+
+        /** Keeps active favorite category on refresh unless that category no longer has any folders. */
+        internal fun resolveFavCategoryForRefresh(
+            currentFilter: FavCategoryFilter,
+            folders: List<FavFolderItem>,
+        ): FavCategoryFilter = when (currentFilter) {
+            FavCategoryFilter.ALL -> FavCategoryFilter.ALL
+            FavCategoryFilter.COLLECTED ->
+                if (folders.none { it.isCollected }) FavCategoryFilter.ALL else FavCategoryFilter.COLLECTED
+            FavCategoryFilter.CREATED ->
+                if (folders.none { !it.isCollected }) FavCategoryFilter.ALL else FavCategoryFilter.CREATED
+        }
+
+        /**
+         * Chooses the folder to display after [refreshFavorites] strictly within [visibleFolders]
+         * (`D-04=A`), preventing fallback to a folder outside the active category when all visible
+         * folders are invalid.
+         */
+        internal fun resolveFavTargetFolderForRefresh(
+            visibleFolders: List<FavFolderItem>,
+            preferredKey: String?,
+            preferredId: Long?,
+        ): FavFolderItem? {
+            val byKey = preferredKey?.let { key -> visibleFolders.firstOrNull { it.compositeKey == key } }
+            if (byKey != null && !byKey.invalid) return byKey
+            val byId = preferredId?.let { id -> visibleFolders.firstOrNull { it.id == id } }
+            if (byId != null && !byId.invalid) return byId
+            return visibleFolders.firstOrNull { !it.invalid }
+                ?: byKey
+                ?: byId
+                ?: visibleFolders.firstOrNull()
         }
 
         /**
