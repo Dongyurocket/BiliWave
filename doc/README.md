@@ -23,6 +23,7 @@
 
 ### 进行中
 
+- [2026-12-26-desktop-cover-loading-failure-fix-plan.md](plan/2026-12-26-desktop-cover-loading-failure-fix-plan.md) — BiliWave 桌面端封面加载失败根因诊断与系统修复计划（已定案 `D-01 = A`、`D-02 = A`、`D-03 = A`：覆盖 `BW-025` 短效 `m1.` 令牌局部渲染漏水合、4 处漏网点、`.img-broken` + `loading="lazy"` 竞态锁死、`biliwave-core` 两处 `//` 规范化补齐及 TUN Fake-IP 防 SSRF 基线守恒策略，待按 Batch C0–C3 实施）
 - [2026-12-24-collaborator-merge-and-macos-release-plan.md](plan/2026-12-24-collaborator-merge-and-macos-release-plan.md) — BiliWave v3.1.0 合作者成果合并吸收与 macOS 正式版发布计划（Batch M1–M6 已随 `v3.1.0` 落地发布；待 macOS 真机/CI 产出 `.dmg` 并验收后归档）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
