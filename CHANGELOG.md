@@ -4,8 +4,18 @@
 
 ## [Unreleased]
 
+---
+
+## [3.3.3] - 2026-12-26
+
+### Fixed
+- **修复桌面端浅色主题下音量均衡与同类浮层黑底黑字、对比度不足问题**：
+  - 在 `web/style.css` 将音量均衡浮层（`.lufs-popover`）、码率/音质浮层（`.qn-popover`）、沉浸舞台倍速/定时关闭浮层（`.sheet-tool-popover`）、曲库整理菜单（`.header-tidy-menu`）与 Hi-Res 提示气泡（`.hires-tooltip`）统一纳入浅色磨砂卡片底（`rgba(250, 250, 253, 0.98)`）与高对比度深色文本规则，消除浅色界面下深色字叠黑底看不清的问题。
+  - 优化浅色主题下音量均衡三档分段选中态（白底 + `#0e7490` 深青色高亮字与细描边）、浮层菜单项悬停/激活态、码率顶部提示条及下拉 `<option>` 配色。
+  - 在 `tests/web/test_web_audit_fixes.mjs` 与 `tests/web/e2e_desktop_smoke.mjs` 补充浅色浮层背景与文本对比度回归断言（Web 离线单测 101 项全绿）。
+
 ### Changed
-- **更新项目文档与发布策略说明（`ADR-004` 2026-12-26 修订）**：明确官方 GitHub Releases 仅发布 Windows 与 Android 产物，macOS 仅保留用户本地自行构建说明（同步更新 `README.md`、`AGENTS.md`、`doc/README.md`、`ADR-004` 与 `v3.3.2` Release Note）。
+- **更新项目文档与发布策略说明（`ADR-004` 2026-12-26 修订）**：明确官方 GitHub Releases 仅发布 Windows 与 Android 产物，macOS 仅保留用户本地自行构建说明（同步更新 `README.md`、`AGENTS.md`、`doc/README.md` 与 `ADR-004`）。
 
 ---
 

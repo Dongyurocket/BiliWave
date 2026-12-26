@@ -1302,6 +1302,21 @@ async function runScenarios(ctx) {
     assert(lightBg !== darkBg, `theme 切换后 --bg 应变化: ${darkBg} -> ${lightBg}`);
     await page.waitFor('document.getElementById("settingsModal").style.display === "none"', timeoutMs, "settingsModal closed after light");
 
+    // 校验浅色主题下音量均衡与码率浮层真实渲染背景与文字颜色（非黑底黑字）
+    const popContrast = await page.evaluate(`(() => {
+      document.getElementById("lufsTriggerBtn").click();
+      const lufsPop = document.getElementById("lufsPopover");
+      const lufsBg = getComputedStyle(lufsPop).backgroundColor;
+      const lufsTitleColor = getComputedStyle(lufsPop.querySelector(".lufs-title")).color;
+      const lufsActiveColor = getComputedStyle(lufsPop.querySelector(".seg-btn.active")).color;
+      const qnBg = getComputedStyle(document.getElementById("qnPopover")).backgroundColor;
+      document.getElementById("lufsTriggerBtn").click();
+      return { lufsOpen: lufsPop.style.display, lufsBg, lufsTitleColor, lufsActiveColor, qnBg };
+    })()`);
+    assert(/250,\s*250,\s*253/.test(popContrast.lufsBg), `浅色主题 #lufsPopover 应为浅色底，实得 ${popContrast.lufsBg}`);
+    assert(/250,\s*250,\s*253/.test(popContrast.qnBg), `浅色主题 #qnPopover 应为浅色底，实得 ${popContrast.qnBg}`);
+    assert(/18,\s*18,\s*28/.test(popContrast.lufsTitleColor), `浅色主题 .lufs-title 应为深色字，实得 ${popContrast.lufsTitleColor}`);
+
     await page.evaluate('document.getElementById("openSettingsBtn").click()');
     await page.waitFor('document.getElementById("settingsModal").style.display !== "none"', timeoutMs, "settingsModal reopen");
     await page.evaluate('(() => { const s = document.getElementById("themeSelect"); s.value = "dark"; document.getElementById("saveSettingsBtn").click(); })()');

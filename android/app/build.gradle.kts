@@ -66,8 +66,8 @@ android {
     applicationId = "com.biliwave.android"
     minSdk = 26
     targetSdk = 35
-    versionCode = 18
-    versionName = "3.3.2"
+    versionCode = 19
+    versionName = "3.3.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

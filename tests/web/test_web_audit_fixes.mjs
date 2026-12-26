@@ -414,6 +414,19 @@ test("D-02 / D-03 / D-04: Light Theme 登录弹窗、收藏夹、底栏与批量
     css,
     /:is\(html\[data-theme="light"\], html\[data-theme="system"\]\) \.modal-card \.pill-action\.glass\s*\{[^}]*color:\s*#0f172a/,
   );
+  // 浅色主题下音量均衡 (.lufs-popover)、码率 (.qn-popover)、倍速/定时 (.sheet-tool-popover)、整理菜单 (.header-tidy-menu) 等浮层须为浅色卡片底与高对比度文字，避免黑底黑字。
+  for (const cls of [".lufs-popover", ".qn-popover", ".sheet-tool-popover", ".header-tidy-menu", ".hires-tooltip"]) {
+    const escaped = cls.replace(/\./g, "\\.");
+    assert.match(
+      css,
+      new RegExp(`:is\\(html\\[data-theme="light"\\], html\\[data-theme="system"\\]\\) ${escaped}[\\s\\S]{0,420}?background:\\s*rgba\\(250,\\s*250,\\s*253,\\s*0\\.98\\)`),
+      `light theme missing light surface override for ${cls}`,
+    );
+  }
+  assert.match(
+    css,
+    /:is\(html\[data-theme="light"\], html\[data-theme="system"\]\) \.lufs-seg \.seg-btn\.active\s*\{[^}]*background:\s*#ffffff[^}]*color:\s*#0e7490/,
+  );
 });
 
 test("D-05: 离线缓存同步更新 hero 读数、已登录账号卡片提示文案更新、F5 重载同步 preferredQn 按钮文案", () => {

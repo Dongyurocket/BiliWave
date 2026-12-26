@@ -59,7 +59,7 @@ node tests/web/e2e_desktop_smoke.mjs  # 离线无头浏览器 CDP 冒烟测试
    ```bash
    git clone https://github.com/Dongyurocket/BiliWave.git
    cd BiliWave
-   # 可选：检出指定发布版本，例如 git checkout v3.3.2
+   # 可选：检出指定发布版本，例如 git checkout v3.3.3
 
    # 自动按当前 Mac 架构构建 .app 与 .dmg 至 dist/BiliWave_<version>_macos-<arch>.dmg
    ./scripts/build_macos.sh
