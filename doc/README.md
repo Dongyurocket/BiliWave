@@ -7,7 +7,7 @@
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
 - [GLOSSARY.md](../GLOSSARY.md) — Windows / macOS / Android 跨端共享领域术语表（含三列表与 4 态播放模式定义）
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.3.0` → `[Unreleased]`）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.3.2` → `[Unreleased]`）
 
 ## 架构决策（ADR）与交付记录
 
@@ -23,10 +23,11 @@
 
 ### 进行中
 
-- [2026-12-26-desktop-cover-loading-failure-fix-plan.md](plan/2026-12-26-desktop-cover-loading-failure-fix-plan.md) — BiliWave 桌面端封面加载失败根因诊断与系统修复计划（已定案 `D-01 = A`、`D-02 = A`、`D-03 = A`：覆盖 `BW-025` 短效 `m1.` 令牌局部渲染漏水合、4 处漏网点、`.img-broken` + `loading="lazy"` 竞态锁死、`biliwave-core` 两处 `//` 规范化补齐及 TUN Fake-IP 防 SSRF 基线守恒策略，待按 Batch C0–C3 实施）
 - [2026-12-24-collaborator-merge-and-macos-release-plan.md](plan/2026-12-24-collaborator-merge-and-macos-release-plan.md) — BiliWave v3.1.0 合作者成果合并吸收与 macOS 正式版发布计划（Batch M1–M6 已随 `v3.1.0` 落地发布；待 macOS 真机/CI 产出 `.dmg` 并验收后归档）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
+
+- [2026-12-26-desktop-cover-loading-failure-fix-plan.md](plan/2026-12-26-desktop-cover-loading-failure-fix-plan.md) — BiliWave 桌面端封面加载失败根因诊断与系统修复计划（已完成并随 `v3.3.2` 发布：定案 `D-01 = A`、`D-02 = A`、`D-03 = A`，Batch C0–C3 全量落地，Web 离线单测 101 项 + 离线浏览器 CDP E2E 8 场景 57 断言 + Rust 全仓 250 项 + 桌面壳 38 项全绿）
 
 - [2026-12-25-cross-platform-deep-audit-and-optimization-plan.md](plan/2026-12-25-cross-platform-deep-audit-and-optimization-plan.md) — BiliWave v3.2.1 跨平台全栈深度审计与系统性优化总计划（已完成并随 `v3.3.0` 发布：定案 `D-01`–`D-08` 全选推荐方案 A，Batch O1–O6 107 项问题全量落地，704 项自动化测试 + 39 项离线浏览器 E2E 全绿、0 Clippy / 0 未纳管 Lint 警告，双端未登录 90 张 + 已登录 85 张回归实拍闭环通过）
 

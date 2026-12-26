@@ -1058,12 +1058,12 @@ impl BiliClient {
             .filter(|value| value.is_object())
             .ok_or_else(|| CoreError::parse("B 站视频信息缺少 data".to_string()))?;
 
-        let mut pic = data
-            .get("pic")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        pic = normalize_bili_http_url(&pic);
+        let pic = normalize_bili_media_url(
+            data.get("pic")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim(),
+        );
         let pages = data
             .get("pages")
             .and_then(Value::as_array)
@@ -4025,12 +4025,8 @@ fn parse_nav_profile(payload: &Value) -> Option<BiliUserProfile> {
     {
         return None;
     }
-    let face_raw = data.get("face").and_then(Value::as_str).unwrap_or("");
-    let face = if let Some(rest) = face_raw.strip_prefix("http://") {
-        format!("https://{rest}")
-    } else {
-        face_raw.to_string()
-    };
+    let face_raw = data.get("face").and_then(Value::as_str).unwrap_or("").trim();
+    let face = normalize_bili_media_url(face_raw);
     let mid = data.get("mid").cloned().unwrap_or(Value::Null);
     let uname = truthy_string(data.get("uname"), "B站用户");
     let vip_status = json_to_i64(data.get("vipStatus"));
@@ -6202,5 +6198,111 @@ mod tests {
             .unwrap();
         assert_eq!(all_season.len(), 35);
         assert_eq!(server.count_path("/bili/x/space/fav/season/list"), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_view_normalizes_protocol_relative_and_http_cover_urls() {
+        let server = MockServer::start(|req| {
+            let bvid = req.query_param("bvid").unwrap_or_default();
+            let pic = match bvid.as_str() {
+                "BV1proto000001" => "//i0.hdslb.com/bfs/archive/proto.jpg",
+                "BV1trim0000001" => "  //i0.hdslb.com/bfs/archive/trimmed.jpg  ",
+                "BV1http0000001" => "http://i0.hdslb.com/bfs/archive/http.jpg",
+                "BV1https000001" => "https://i0.hdslb.com/bfs/archive/https.jpg",
+                "BV1empty000001" => "",
+                "BV1blank000001" => "   ",
+                _ => return MockResponse::text(404, "not found"),
+            };
+            MockResponse::json(json!({
+                "code": 0,
+                "data": {
+                    "bvid": bvid,
+                    "title": "封面规范化测试",
+                    "pic": pic,
+                    "owner": {"name": "UP主"},
+                    "cid": 1001,
+                    "duration": 180,
+                    "pages": []
+                }
+            }))
+        })
+        .await;
+        let client = BiliClient::with_endpoints(BiliEndpoints::new(
+            server.base_url("/bili"),
+            server.base_url("/passport"),
+        ))
+        .unwrap();
+        let settings = test_settings();
+
+        let cases = [
+            ("BV1proto000001", "https://i0.hdslb.com/bfs/archive/proto.jpg"),
+            ("BV1trim0000001", "https://i0.hdslb.com/bfs/archive/trimmed.jpg"),
+            ("BV1http0000001", "https://i0.hdslb.com/bfs/archive/http.jpg"),
+            ("BV1https000001", "https://i0.hdslb.com/bfs/archive/https.jpg"),
+            ("BV1empty000001", ""),
+            ("BV1blank000001", ""),
+        ];
+        for (bvid, expected_cover) in cases {
+            let resolved = client
+                .resolve_view(Some(bvid), None, &settings)
+                .await
+                .unwrap();
+            assert_eq!(resolved.cover, expected_cover, "cover mismatch for {bvid}");
+            assert_eq!(
+                resolved.items[0].cover, expected_cover,
+                "item cover mismatch for {bvid}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_nav_profile_normalizes_face_media_urls() {
+        let make_payload = |face: Option<&str>| {
+            let mut data = serde_json::Map::new();
+            data.insert("isLogin".to_string(), json!(true));
+            data.insert("mid".to_string(), json!(123456));
+            data.insert("uname".to_string(), json!("测试用户"));
+            if let Some(value) = face {
+                data.insert("face".to_string(), json!(value));
+            }
+            json!({ "code": 0, "data": Value::Object(data) })
+        };
+
+        let cases = [
+            (
+                Some("//i0.hdslb.com/bfs/face/proto.jpg"),
+                "https://i0.hdslb.com/bfs/face/proto.jpg",
+            ),
+            (
+                Some("  //i0.hdslb.com/bfs/face/trimmed.jpg  "),
+                "https://i0.hdslb.com/bfs/face/trimmed.jpg",
+            ),
+            (
+                Some("http://i0.hdslb.com/bfs/face/http.jpg"),
+                "https://i0.hdslb.com/bfs/face/http.jpg",
+            ),
+            (
+                Some("https://i0.hdslb.com/bfs/face/https.jpg"),
+                "https://i0.hdslb.com/bfs/face/https.jpg",
+            ),
+            (Some(""), ""),
+            (Some("   "), ""),
+            (None, ""),
+        ];
+
+        for (raw_face, expected_face) in cases {
+            let profile = parse_nav_profile(&make_payload(raw_face))
+                .expect("logged-in nav payload should parse");
+            assert_eq!(
+                profile.face, expected_face,
+                "face mismatch for input {raw_face:?}"
+            );
+        }
+
+        let logged_out = json!({
+            "code": 0,
+            "data": { "isLogin": false, "face": "//i0.hdslb.com/bfs/face/ignored.jpg" }
+        });
+        assert!(parse_nav_profile(&logged_out).is_none());
     }
 }

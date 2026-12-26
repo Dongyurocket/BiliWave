@@ -1,6 +1,6 @@
 # BiliWave 桌面端封面加载失败根因诊断与系统修复计划
 
-- **状态**：已定案，待实施（2026-12-26；定案：`D-01 = A`、`D-02 = A`、`D-03 = A`；暂未修改任何业务代码）
+- **状态**：已完成（2026-12-26，随 `v3.3.2` 发布；定案：`D-01 = A`、`D-02 = A`、`D-03 = A`；Batch C0–C3 全量落地并通过全部自动化与打包验收）
 - **日期**：2026-12-26
 - **基线版本**：`v3.3.1`（当前 `HEAD`：`f33ab4a`；问题代码引入点：`v3.3.0` / `8e908b5` 的 `BW-025`）
 - **影响范围**：定稿涉及 `web/js/core.js`、`web/app.js`、`crates/biliwave-core/src/bilibili/client.rs` 与 `tests/web/`；维持 `crates/biliwave-server/src/handlers/extras.rs` 的 `is_forbidden_ip()` 生产默认防 SSRF 基线不变（若 Batch C0 实机证实存在 Fake-IP `403`，另行单列评估）。**全程零新增 HTTP 路由、不改动 `routes_snapshot.json`、不改动 `library.json` v1 Schema、不改动 `crates/biliwave-ffi` 与 `android/`**。

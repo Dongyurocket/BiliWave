@@ -570,3 +570,251 @@ test("BiliWaveCore.isMacPlatform 与 macOS/Windows 平台自适应文案（yt-dl
   const winUpdate = sandbox.getUpdateUiCopy({ isMac: false, isPortable: false });
   assert.match(winUpdate.packageLabel, /\.exe/);
 });
+
+// ===================== 7. Desktop Scoped Media Token Primitives (Batch C1 / C3) =====================
+
+const TEST_MAIN_SESSION_TOKEN = "0123456789abcdef".repeat(4);
+
+function makeScopedToken(tag = "sig01", ttlSec = 600) {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  return `m1.${exp}.${tag}`;
+}
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function loadDesktopScopedCore(invokeImpl, extraWindowProps = {}) {
+  return loadCore({
+    windowProps: {
+      __BILIWAVE_DESKTOP__: {
+        isDesktop: true,
+        serverUrl: "http://127.0.0.1:18790",
+        token: TEST_MAIN_SESSION_TOKEN,
+        tokenHeader: "X-BiliWave-Token",
+      },
+      __TAURI__: {
+        core: {
+          invoke: invokeImpl,
+        },
+      },
+      ...extraWindowProps,
+    },
+  });
+}
+
+test("Desktop scoped media: isDesktopScopedMediaMode 仅在 Tauri 桌面桥接就绪时返回 true", () => {
+  const desktopTauri = loadDesktopScopedCore(async () => ({ token: makeScopedToken() }));
+  assert.equal(desktopTauri.isDesktopScopedMediaMode(), true);
+
+  const desktopInternals = loadCore({
+    windowProps: {
+      __BILIWAVE_DESKTOP__: {
+        isDesktop: true,
+        serverUrl: "http://127.0.0.1:18790",
+        token: TEST_MAIN_SESSION_TOKEN,
+      },
+      __TAURI_INTERNALS__: {
+        invoke: async () => ({ token: makeScopedToken() }),
+      },
+    },
+  });
+  assert.equal(desktopInternals.isDesktopScopedMediaMode(), true);
+
+  const standaloneBrowser = loadCore();
+  assert.equal(standaloneBrowser.isDesktopScopedMediaMode(), false);
+
+  const bridgeWithoutTauri = loadCore({
+    windowProps: {
+      __BILIWAVE_DESKTOP__: {
+        isDesktop: true,
+        serverUrl: "http://127.0.0.1:18790",
+        token: TEST_MAIN_SESSION_TOKEN,
+      },
+    },
+  });
+  assert.equal(bridgeWithoutTauri.isDesktopScopedMediaMode(), false);
+
+  const tauriWithoutBridge = loadCore({
+    windowProps: {
+      __TAURI__: { core: { invoke: async () => ({ token: makeScopedToken() }) } },
+    },
+  });
+  assert.equal(tauriWithoutBridge.isDesktopScopedMediaMode(), false);
+});
+
+test("Desktop scoped media: mediaUrlSyncIfReady 冷缓存绝不泄露主 SessionToken，预热后同步返回 m1. 签名 URL", async () => {
+  const calls = [];
+  const token = makeScopedToken("preloaded01", 600);
+  const core = loadDesktopScopedCore(async (cmd, payload) => {
+    calls.push({ cmd, payload: localizeValue(payload) });
+    return { token };
+  });
+
+  const proxyPathA = "/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Farchive%2Fa.jpg";
+  const proxyPathB = "/api/img_proxy?url=https%3A%2F%2Fi1.hdslb.com%2Fbfs%2Farchive%2Fb.jpg";
+  const coverPath = "/api/cover/tr_cold_01";
+
+  // 冷缓存必须返回空字符串，绝不能回退拼接 64 位主 SessionToken。
+  assert.equal(core.mediaUrlSyncIfReady(proxyPathA), "");
+  assert.equal(core.mediaUrlSyncIfReady(coverPath), "");
+  assert.equal(calls.length, 0);
+
+  // 启动预热 /api/img_proxy 后，所有 /api/img_proxy 查询同步命中缓存且零额外 IPC。
+  await core.preloadMediaToken("/api/img_proxy");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { cmd: "issue_media_token", payload: { path: "/api/img_proxy" } });
+
+  const urlA = core.mediaUrlSyncIfReady(proxyPathA);
+  const urlB = core.mediaUrlSyncIfReady(proxyPathB);
+  assert.equal(urlA, `http://127.0.0.1:18790${proxyPathA}&token=${encodeURIComponent(token)}`);
+  assert.equal(urlB, `http://127.0.0.1:18790${proxyPathB}&token=${encodeURIComponent(token)}`);
+  assert.equal(urlA.includes(TEST_MAIN_SESSION_TOKEN), false, "URL 绝不得泄露主 SessionToken");
+  assert.equal(urlB.includes(TEST_MAIN_SESSION_TOKEN), false, "URL 绝不得泄露主 SessionToken");
+  assert.equal(calls.length, 1, "缓存命中后 mediaUrlSyncIfReady 不得追加 IPC");
+
+  // 不同路径的封面仍处于冷缓存。
+  assert.equal(core.mediaUrlSyncIfReady(coverPath), "");
+});
+
+test("Desktop scoped media: 18 次并发 issueMediaToken / mediaUrlAsync 去重为 1 次 IPC", async () => {
+  const calls = [];
+  const deferredByPath = new Map();
+  const core = loadDesktopScopedCore((cmd, payload) => {
+    const cleanPath = payload?.path || "";
+    calls.push({ cmd, path: cleanPath });
+    const d = createDeferred();
+    deferredByPath.set(cleanPath, d);
+    return d.promise;
+  });
+
+  // 模拟发现页首屏 18 张推荐卡片冷启动并发请求 /api/img_proxy 令牌。
+  const proxyPromises = Array.from({ length: 18 }, (_, i) =>
+    core.mediaUrlAsync(`/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Farchive%2Fcard_${i}.jpg`),
+  );
+  // 同时并发直接调用 issueMediaToken("/api/img_proxy") 也应复用同一条在途 IPC。
+  const directTokenPromises = [
+    core.issueMediaToken("/api/img_proxy"),
+    core.issueMediaToken("/api/img_proxy"),
+  ];
+
+  assert.equal(calls.length, 1, "18+2 次并发请求同路径必须收敛为 1 次 invoke('issue_media_token')");
+  assert.equal(calls[0].cmd, "issue_media_token");
+  assert.equal(calls[0].path, "/api/img_proxy");
+
+  const token = makeScopedToken("dedup18", 600);
+  deferredByPath.get("/api/img_proxy").resolve({ token });
+
+  const [urls, directTokens] = await Promise.all([
+    Promise.all(proxyPromises),
+    Promise.all(directTokenPromises),
+  ]);
+
+  assert.equal(calls.length, 1, "完成后仍仅产生 1 次 IPC");
+  assert.deepEqual(directTokens, [token, token]);
+  urls.forEach((url, i) => {
+    assert.equal(
+      url,
+      `http://127.0.0.1:18790/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Farchive%2Fcard_${i}.jpg&token=${encodeURIComponent(token)}`,
+    );
+    assert.equal(url.includes(TEST_MAIN_SESSION_TOKEN), false);
+  });
+
+  // 不同路径独立签发，不互相串用。
+  const coverA = core.mediaUrlAsync("/api/cover/tr_a");
+  const coverA2 = core.mediaUrlAsync("/api/cover/tr_a");
+  const coverB = core.mediaUrlAsync("/api/cover/tr_b");
+  assert.equal(calls.length, 3, "两个不同封面路径应各发 1 次 IPC");
+  const tokA = makeScopedToken("coverA", 600);
+  const tokB = makeScopedToken("coverB", 600);
+  deferredByPath.get("/api/cover/tr_a").resolve({ token: tokA });
+  deferredByPath.get("/api/cover/tr_b").resolve({ token: tokB });
+  const [urlA1, urlA2, urlB] = await Promise.all([coverA, coverA2, coverB]);
+  assert.equal(urlA1, `http://127.0.0.1:18790/api/cover/tr_a?token=${encodeURIComponent(tokA)}`);
+  assert.equal(urlA2, urlA1);
+  assert.equal(urlB, `http://127.0.0.1:18790/api/cover/tr_b?token=${encodeURIComponent(tokB)}`);
+});
+
+test("Desktop scoped media: invalidateMediaToken 清除缓存并触发重新签发新令牌", async () => {
+  let seq = 0;
+  const calls = [];
+  const core = loadDesktopScopedCore(async (cmd, payload) => {
+    seq += 1;
+    calls.push({ cmd, path: payload?.path });
+    return { token: makeScopedToken(`fresh_v${seq}`, 600) };
+  });
+
+  const pathWithQuery = "/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Farchive%2Fx.jpg";
+  const firstUrl = await core.mediaUrlAsync(pathWithQuery);
+  assert.match(firstUrl, /token=m1\.\d+\.fresh_v1$/);
+  assert.equal(core.mediaUrlSyncIfReady(pathWithQuery), firstUrl);
+  assert.equal(calls.length, 1);
+
+  // 传入带 query 的路径也应按 cleanPath 正确清除 /api/img_proxy 缓存。
+  core.invalidateMediaToken("/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Farchive%2Fother.jpg");
+  assert.equal(core.mediaUrlSyncIfReady(pathWithQuery), "", "invalidate 后同步读取应回到冷缓存");
+
+  const secondUrl = await core.mediaUrlAsync(pathWithQuery);
+  assert.match(secondUrl, /token=m1\.\d+\.fresh_v2$/);
+  assert.notEqual(secondUrl, firstUrl);
+  assert.equal(secondUrl.includes(TEST_MAIN_SESSION_TOKEN), false);
+  assert.equal(calls.length, 2);
+});
+
+test("Desktop scoped media: IPC 失败或返回空值时 mediaUrlAsync 返回空字符串且绝不泄露主令牌", async () => {
+  let mode = "throw";
+  let attempts = 0;
+  const core = loadDesktopScopedCore(async () => {
+    attempts += 1;
+    if (mode === "throw") throw new Error("ipc bridge unavailable");
+    if (mode === "empty") return { token: "" };
+    return { token: makeScopedToken("recovered01", 600) };
+  });
+
+  const proxyPath = "/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Farchive%2Ffail.jpg";
+  const failedThrow = await core.mediaUrlAsync(proxyPath);
+  assert.equal(failedThrow, "", "IPC 异常时桌面模式必须返回空字符串，不得回落主 SessionToken");
+  assert.equal(failedThrow.includes(TEST_MAIN_SESSION_TOKEN), false);
+
+  mode = "empty";
+  const failedEmpty = await core.mediaUrlAsync("/api/cover/tr_fail_01");
+  assert.equal(failedEmpty, "", "IPC 返回空令牌时桌面模式必须返回空字符串");
+  assert.equal(failedEmpty.includes(TEST_MAIN_SESSION_TOKEN), false);
+
+  // 确认失败后 in-flight Map 已清理，IPC 恢复后可正常签发。
+  mode = "ok";
+  const recovered = await core.mediaUrlAsync(proxyPath);
+  assert.match(recovered, /token=m1\.\d+\.recovered01$/);
+  assert.equal(recovered.includes(TEST_MAIN_SESSION_TOKEN), false);
+  assert.equal(attempts, 3);
+});
+
+test("Desktop scoped media: 独立浏览器与非 Tauri 桥接保持向后兼容", async () => {
+  const pathWithQuery = "/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Farchive%2Fweb.jpg";
+  const standalone = loadCore();
+  assert.equal(standalone.isDesktopScopedMediaMode(), false);
+  assert.equal(standalone.mediaUrl(pathWithQuery), pathWithQuery);
+  assert.equal(standalone.mediaUrlSyncIfReady(pathWithQuery), pathWithQuery);
+  assert.equal(await standalone.mediaUrlAsync(pathWithQuery), pathWithQuery);
+
+  const nonTauriBridge = loadCore({
+    windowProps: {
+      __BILIWAVE_DESKTOP__: {
+        isDesktop: true,
+        serverUrl: "http://127.0.0.1:18790",
+        token: TEST_MAIN_SESSION_TOKEN,
+      },
+    },
+  });
+  const legacyExpected = `http://127.0.0.1:18790${pathWithQuery}&token=${encodeURIComponent(TEST_MAIN_SESSION_TOKEN)}`;
+  assert.equal(nonTauriBridge.isDesktopScopedMediaMode(), false);
+  assert.equal(nonTauriBridge.mediaUrl(pathWithQuery), legacyExpected);
+  assert.equal(nonTauriBridge.mediaUrlSyncIfReady(pathWithQuery), legacyExpected);
+  assert.equal(await nonTauriBridge.mediaUrlAsync(pathWithQuery), legacyExpected);
+});

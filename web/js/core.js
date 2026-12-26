@@ -91,10 +91,20 @@
     return null;
   }
 
+  function isDesktopScopedMediaMode() {
+    return Boolean(getDesktopBridge() && getTauriInvoke());
+  }
+
   function apiUrl(path) {
     const bridge = getDesktopBridge();
     if (!bridge || !path || /^https?:\/\//i.test(path)) return path;
     return bridge.serverUrl.replace(/\/+$/, "") + path;
+  }
+
+  function appendMediaToken(path, token) {
+    const full = apiUrl(path);
+    const sep = full.includes("?") ? "&" : "?";
+    return `${full}${sep}token=${encodeURIComponent(token)}`;
   }
 
   function mediaUrl(path) {
@@ -102,12 +112,16 @@
     const bridge = getDesktopBridge();
     if (!bridge) return path;
     const full = apiUrl(path);
-    if (!bridge.token || !path.startsWith("/api/")) return full;
-    const sep = full.includes("?") ? "&" : "?";
-    return `${full}${sep}token=${encodeURIComponent(bridge.token)}`;
+    if (!bridge.token || !String(path).startsWith("/api/")) return full;
+    return appendMediaToken(path, bridge.token);
   }
 
   const mediaTokenCache = new Map();
+  const mediaTokenInflight = new Map();
+
+  function normalizeMediaTokenPath(path) {
+    return String(path || "").split("?")[0];
+  }
 
   function mediaTokenExpiryMs(token) {
     const parts = String(token || "").split(".");
@@ -119,49 +133,90 @@
   }
 
   function getCachedMediaToken(pathKey) {
-    const entry = mediaTokenCache.get(pathKey);
+    const cleanPath = normalizeMediaTokenPath(pathKey);
+    if (!cleanPath) return "";
+    const entry = mediaTokenCache.get(cleanPath);
     if (!entry) return "";
     if (entry.expiresAt && Date.now() >= entry.expiresAt - 15000) {
-      mediaTokenCache.delete(pathKey);
+      mediaTokenCache.delete(cleanPath);
       return "";
     }
     return entry.token;
   }
 
+  function invalidateMediaToken(path) {
+    const cleanPath = normalizeMediaTokenPath(path);
+    if (!cleanPath) return;
+    mediaTokenCache.delete(cleanPath);
+    mediaTokenInflight.delete(cleanPath);
+  }
+
   async function issueMediaToken(path) {
     const invoke = getTauriInvoke();
-    if (!invoke || !path) return "";
-    try {
-      const res = await invoke("issue_media_token", { path });
-      const token = typeof res === "string" ? res : String(res?.token || "");
-      if (!token) return "";
-      mediaTokenCache.set(path, { token, expiresAt: mediaTokenExpiryMs(token) });
-      return token;
-    } catch (_) {
-      return "";
+    const cleanPath = normalizeMediaTokenPath(path);
+    if (!invoke || !cleanPath) return "";
+    if (mediaTokenInflight.has(cleanPath)) {
+      return mediaTokenInflight.get(cleanPath);
     }
+    let settled = false;
+    let pending = null;
+    pending = (async () => {
+      try {
+        const res = await invoke("issue_media_token", { path: cleanPath });
+        const token = typeof res === "string" ? res : String(res?.token || "");
+        if (!token) return "";
+        if (mediaTokenInflight.get(cleanPath) === pending) {
+          mediaTokenCache.set(cleanPath, { token, expiresAt: mediaTokenExpiryMs(token) });
+        }
+        return token;
+      } catch (_) {
+        return "";
+      } finally {
+        settled = true;
+        if (pending && mediaTokenInflight.get(cleanPath) === pending) {
+          mediaTokenInflight.delete(cleanPath);
+        }
+      }
+    })();
+    if (!settled) {
+      mediaTokenInflight.set(cleanPath, pending);
+    }
+    return pending;
+  }
+
+  function mediaUrlSyncIfReady(path) {
+    if (!path) return "";
+    if (!isDesktopScopedMediaMode()) return mediaUrl(path);
+    const rawPath = String(path);
+    if (!rawPath.startsWith("/api/")) return apiUrl(rawPath);
+    const cleanPath = normalizeMediaTokenPath(rawPath);
+    const token = getCachedMediaToken(cleanPath);
+    if (!token) return "";
+    return appendMediaToken(rawPath, token);
+  }
+
+  async function preloadMediaToken(path) {
+    if (!path || !isDesktopScopedMediaMode()) return "";
+    const cleanPath = normalizeMediaTokenPath(path);
+    if (!cleanPath) return "";
+    return getCachedMediaToken(cleanPath) || issueMediaToken(cleanPath);
   }
 
   /**
    * Resolve a media URL preferring a short-lived scoped `m1.` token issued by the
-   * Tauri runtime. Standalone browser mode keeps the legacy mediaUrl() behavior.
+   * Tauri runtime. In desktop scoped mode, `/api/*` paths never fall back to the
+   * main SessionToken. Standalone browser mode keeps the legacy mediaUrl() behavior.
    */
   async function mediaUrlAsync(path) {
     if (!path) return "";
-    const bridge = getDesktopBridge();
-    if (!bridge) return path;
-    const invoke = getTauriInvoke();
-    if (invoke) {
-      const cleanPath = String(path).split("?")[0];
-      let token = getCachedMediaToken(cleanPath);
-      if (!token) token = await issueMediaToken(cleanPath);
-      if (token) {
-        const full = apiUrl(path);
-        const sep = full.includes("?") ? "&" : "?";
-        return `${full}${sep}token=${encodeURIComponent(token)}`;
-      }
-    }
-    return mediaUrl(path);
+    if (!isDesktopScopedMediaMode()) return mediaUrl(path);
+    const rawPath = String(path);
+    if (!rawPath.startsWith("/api/")) return apiUrl(rawPath);
+    const cleanPath = normalizeMediaTokenPath(rawPath);
+    let token = getCachedMediaToken(cleanPath);
+    if (!token) token = await issueMediaToken(cleanPath);
+    if (!token) return "";
+    return appendMediaToken(rawPath, token);
   }
 
   async function api(path, opts = {}) {
@@ -281,10 +336,14 @@
     prefersReducedMotion,
     getDesktopBridge,
     getTauriInvoke,
+    isDesktopScopedMediaMode,
     apiUrl,
     mediaUrl,
+    mediaUrlSyncIfReady,
     mediaUrlAsync,
     issueMediaToken,
+    invalidateMediaToken,
+    preloadMediaToken,
     api,
     fetchBackendHealth,
     openInUserBrowser,

@@ -14,7 +14,8 @@
  *   3. 损坏曲库的解锁按钮先弹确认对话框，未确认前绝不发 PATCH；
  *   4. 沉浸舞台 lyrics -> trim / queue 标签切换隐藏 #lyricSearchBar / #lyricPasteBar；
  *   5. 中文 IME 组词回车（isComposing: true / keyCode: 229）不触发提交；
- *   6. localStorage 的队列冷启快照在 reload 后完整恢复。
+ *   6. localStorage 的队列冷启快照在 reload 后完整恢复；
+ *   7. Tauri 严格作用域媒体鉴权（跨源 + allow_query_session_token=false + 过期 m1. 一次性自动续签）。
  *
  * 用法：
  *   node tests/web/e2e_desktop_smoke.mjs                      # 自动找 server 与浏览器
@@ -34,6 +35,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..", "..");
@@ -802,6 +804,403 @@ class BrowserSession {
 }
 
 // ---------------------------------------------------------------------------
+// Scenario 7 helper: cross-origin strict-auth mock API + static web server
+// ---------------------------------------------------------------------------
+
+const STRICT_MAIN_SESSION_TOKEN = "0123456789abcdef".repeat(4);
+const STRICT_MEDIA_SIGN_KEY = "biliwave-e2e-strict-scoped-media-key";
+
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i];
+    for (let b = 0; b < 8; b += 1) {
+      crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type, data) {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([typeBuf, data]);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([lenBuf, body, crcBuf]);
+}
+
+function makeSolidPng(width = 16, height = 16) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const rowSize = 1 + width * 3;
+  const raw = Buffer.alloc(rowSize * height);
+  for (let y = 0; y < height; y += 1) {
+    const off = y * rowSize;
+    raw[off] = 0; // filter None
+    for (let x = 0; x < width; x += 1) {
+      raw[off + 1 + x * 3] = 240;
+      raw[off + 2 + x * 3] = 78;
+      raw[off + 3 + x * 3] = 114;
+    }
+  }
+  return Buffer.concat([
+    sig,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", zlib.deflateSync(raw)),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function computeStrictMediaSig(cleanPath, expSec, key = STRICT_MEDIA_SIGN_KEY) {
+  const input = `${key}|${cleanPath}|${expSec}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function contentTypeForPath(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".html") return "text/html; charset=utf-8";
+  if (ext === ".js" || ext === ".mjs") return "application/javascript; charset=utf-8";
+  if (ext === ".css") return "text/css; charset=utf-8";
+  if (ext === ".png") return "image/png";
+  if (ext === ".svg") return "image/svg+xml";
+  if (ext === ".ico") return "image/x-icon";
+  if (ext === ".json") return "application/json; charset=utf-8";
+  return "application/octet-stream";
+}
+
+function listenServer(server) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve(server.address().port));
+  });
+}
+
+function closeServer(server) {
+  return new Promise((resolve) => {
+    try {
+      server.close(() => resolve());
+      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function startStrictTauriMockEnv() {
+  const testPng = makeSolidPng(16, 16);
+  const requestLog = [];
+  const revokedTokens = new Set();
+
+  // 1) 静态前端服务（模拟独立 origin，如 tauri.localhost，与 API 服务跨源）
+  const webServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const rel = reqUrl.pathname === "/" ? "index.html" : reqUrl.pathname.replace(/^\/+/, "");
+    const abs = path.resolve(WEB_DIR, rel);
+    if (!abs.startsWith(WEB_DIR) || !isFile(abs)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("not found");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": contentTypeForPath(abs), "Cache-Control": "no-store" });
+    fs.createReadStream(abs).pipe(res);
+  });
+  const webPort = await listenServer(webServer);
+  const webOrigin = `http://127.0.0.1:${webPort}`;
+
+  const mockUser = {
+    uname: "严格鉴权测试用户",
+    level: 6,
+    vipStatus: 1,
+    vipLabel: "大会员 · Hi-Res 无损已就绪",
+    face: "https://i0.hdslb.com/bfs/face/strict_avatar.jpg",
+  };
+  const mockTracks = [
+    {
+      id: "tr_strict_single_01",
+      source: "bilibili",
+      bvid: "BV1strictS01",
+      cid: 10001,
+      page: 1,
+      title: "严格鉴权单曲",
+      artist: "单曲歌手",
+      album: "单曲专辑",
+      cover: "https://i0.hdslb.com/bfs/archive/single_01.jpg",
+      coverProxy: "/api/cover/tr_strict_single_01",
+      duration: 210,
+      sourceUrl: "https://www.bilibili.com/video/BV1strictS01",
+      favorite: true,
+      cached: false,
+      trimStart: 0,
+      trimEnd: 0,
+      playCount: 3,
+      addedAt: 1700000100,
+    },
+    {
+      id: "tr_strict_col_p1",
+      source: "bilibili",
+      bvid: "BV1strictCol1",
+      cid: 20001,
+      page: 1,
+      title: "严格合集 P1",
+      artist: "合集 UP 主",
+      album: "严格鉴权多P合集",
+      collectionTitle: "严格鉴权多P合集",
+      cover: "https://i0.hdslb.com/bfs/archive/col_01.jpg",
+      coverProxy: "/api/cover/tr_strict_col_p1",
+      duration: 185,
+      sourceUrl: "https://www.bilibili.com/video/BV1strictCol1?p=1",
+      favorite: false,
+      cached: false,
+      trimStart: 0,
+      trimEnd: 0,
+      playCount: 1,
+      addedAt: 1700000102,
+    },
+    {
+      id: "tr_strict_col_p2",
+      source: "bilibili",
+      bvid: "BV1strictCol1",
+      cid: 20002,
+      page: 2,
+      title: "严格合集 P2",
+      artist: "合集 UP 主",
+      album: "严格鉴权多P合集",
+      collectionTitle: "严格鉴权多P合集",
+      cover: "https://i0.hdslb.com/bfs/archive/col_01.jpg",
+      coverProxy: "/api/cover/tr_strict_col_p2",
+      duration: 195,
+      sourceUrl: "https://www.bilibili.com/video/BV1strictCol1?p=2",
+      favorite: false,
+      cached: false,
+      trimStart: 0,
+      trimEnd: 0,
+      playCount: 0,
+      addedAt: 1700000103,
+    },
+  ];
+  const discoverPage1Items = Array.from({ length: 18 }, (_, idx) => {
+    const n = String(idx + 1).padStart(2, "0");
+    return {
+      bvid: `BV1strictUp${n}`,
+      cid: 30001 + idx,
+      title: `精选 UP 测试曲 ${n}`,
+      artist: "VV音乐局",
+      cover: `https://i0.hdslb.com/bfs/archive/rec_${n}.jpg`,
+      duration: 180 + idx * 5,
+      views: 50000 + idx * 1000,
+      isPriority: true,
+      sourceUrl: `https://www.bilibili.com/video/BV1strictUp${n}`,
+    };
+  });
+  const discoverPage2Items = [
+    {
+      bvid: "BV1strictRef1",
+      cid: 40001,
+      title: "过期令牌自动续签恢复卡",
+      artist: "VV音乐局",
+      cover: "https://i0.hdslb.com/bfs/archive/rec_expired_recover.jpg",
+      duration: 205,
+      views: 88000,
+      isPriority: true,
+      sourceUrl: "https://www.bilibili.com/video/BV1strictRef1",
+    },
+  ];
+
+  // 2) 严格鉴权 API 服务（模拟 allow_query_session_token = false）
+  const apiServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const origin = String(req.headers.origin || "");
+    const corsHeaders = { Vary: "Origin" };
+    if (origin === webOrigin) {
+      corsHeaders["Access-Control-Allow-Origin"] = webOrigin;
+      corsHeaders["Access-Control-Allow-Headers"] = "X-BiliWave-Token, Content-Type";
+      corsHeaders["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS";
+    }
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, corsHeaders);
+      res.end();
+      return;
+    }
+
+    const pathname = reqUrl.pathname;
+    const queryToken = reqUrl.searchParams.get("token") || "";
+    const headerToken = String(req.headers["x-biliwave-token"] || "");
+    const isMedia = pathname === "/api/img_proxy" || pathname.startsWith("/api/cover/");
+
+    const record = (status) => {
+      requestLog.push({
+        method: req.method || "GET",
+        pathname,
+        search: reqUrl.search,
+        rawUrl: req.url || "",
+        queryToken,
+        headerToken,
+        isMedia,
+        status,
+      });
+    };
+
+    const sendJson = (status, body) => {
+      record(status);
+      res.writeHead(status, { ...corsHeaders, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+
+    if (isMedia) {
+      // 严格校验：拒绝主 SessionToken、拒绝无令牌、拒绝非 m1.、拒绝已吊销/过期或路径不匹配的签名。
+      let ok = false;
+      if (queryToken && queryToken !== STRICT_MAIN_SESSION_TOKEN && queryToken.startsWith("m1.") && !revokedTokens.has(queryToken)) {
+        const parts = queryToken.split(".");
+        if (parts.length === 3) {
+          const exp = Number(parts[1]);
+          const sig = parts[2];
+          if (Number.isFinite(exp) && exp > Math.floor(Date.now() / 1000) && sig === computeStrictMediaSig(pathname, exp)) {
+            ok = true;
+          }
+        }
+      }
+      if (!ok) {
+        sendJson(401, { error: "unauthorized scoped media token" });
+        return;
+      }
+      record(200);
+      res.writeHead(200, {
+        ...corsHeaders,
+        "Content-Type": "image/png",
+        "Cache-Control": "no-store",
+      });
+      res.end(testPng);
+      return;
+    }
+
+    // JSON API 路由强制校验 X-BiliWave-Token 请求头。
+    if (headerToken !== STRICT_MAIN_SESSION_TOKEN) {
+      sendJson(401, { error: "missing or invalid X-BiliWave-Token" });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/health") {
+      sendJson(200, {
+        ok: true,
+        app: "BiliWave",
+        version: "1.0.0",
+        appVersion: "3.3.1",
+        tracks: mockTracks.length,
+        degradedFromCorrupt: false,
+        capabilities: { whisperTranscribe: false, ytDlpConfigured: false },
+      });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/library") {
+      sendJson(200, {
+        version: 1,
+        tracks: mockTracks,
+        playlists: [],
+        degradedFromCorrupt: false,
+        corruptBackupPath: "",
+        cache: { cachedCount: 0, cachedBytes: 0 },
+        settings: {
+          volume: 0.5,
+          playMode: "list_loop",
+          theme: "dark",
+          enableHiRes: true,
+          preferredQn: 0,
+          hasCookie: true,
+          user: mockUser,
+          priorityUps: [{ mid: 9666167, name: "VV音乐局", tag: "Hi-Res 无损" }],
+        },
+      });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/auth/status") {
+      sendJson(200, { loggedIn: true, user: mockUser });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/recommend") {
+      const pageNum = Number(reqUrl.searchParams.get("page") || "1");
+      sendJson(200, { items: pageNum >= 2 ? discoverPage2Items : discoverPage1Items });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/resolve") {
+      req.resume();
+      req.on("end", () => {
+        sendJson(200, {
+          title: "严格鉴权链接解析预览",
+          artist: "解析测试歌手",
+          cover: "https://i0.hdslb.com/bfs/archive/import_preview.jpg",
+          isMultiPart: false,
+          items: [
+            {
+              bvid: "BV1strictImp1",
+              cid: 50001,
+              page: 1,
+              title: "严格鉴权链接解析预览",
+              artist: "解析测试歌手",
+              cover: "https://i0.hdslb.com/bfs/archive/import_preview.jpg",
+              duration: 198,
+            },
+          ],
+        });
+      });
+      return;
+    }
+
+    if (req.method === "GET" && /^\/api\/tracks\/[^/]+\/lyrics$/.test(pathname)) {
+      sendJson(200, { ok: true, lines: [], source: "" });
+      return;
+    }
+
+    if (req.method === "GET" && /^\/api\/tracks\/[^/]+\/qualities$/.test(pathname)) {
+      sendJson(200, { qualities: [], activeQn: 80, hasFlac: false });
+      return;
+    }
+
+    if (req.method === "PATCH" && pathname === "/api/settings") {
+      req.resume();
+      req.on("end", () => sendJson(200, { ok: true }));
+      return;
+    }
+
+    sendJson(404, { error: `unhandled mock route: ${req.method} ${pathname}` });
+  });
+  const apiPort = await listenServer(apiServer);
+  const apiOrigin = `http://127.0.0.1:${apiPort}`;
+
+  return {
+    webOrigin,
+    apiOrigin,
+    requestLog,
+    revokeToken(tok) {
+      if (tok) revokedTokens.add(tok);
+    },
+    async stop() {
+      await Promise.all([closeServer(apiServer), closeServer(webServer)]);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Scenario assertions
 // ---------------------------------------------------------------------------
 
@@ -1071,6 +1470,286 @@ async function runScenarios(ctx) {
     assert(again === 2, `第二次 reload 后队列仍应为 2 首，实际 ${again}`);
   });
 
+  // ---- 8: Tauri strict scoped-media auth E2E (cross-origin + m1. only + expiry recovery) ----
+  allOk &= await (async () => {
+    const name = "tauri-strict-scoped-media 跨源严格鉴权与全站封面/过期续签";
+    const beforeErrors = page.errors.length;
+    await page.clearWindowErrors();
+    let strictEnv = null;
+    let initScriptId = null;
+    try {
+      strictEnv = await startStrictTauriMockEnv();
+      const snapshotPayload = {
+        queueIds: ["tr_strict_single_01", "tr_strict_col_p1"],
+        originalIds: ["tr_strict_single_01", "tr_strict_col_p1"],
+        currentTrackId: "tr_strict_single_01",
+        positionSec: 0,
+        queueSource: { type: "all", id: "all", label: "全部音乐" },
+        savedAt: Date.now(),
+      };
+      const initSource = `(() => {
+        if (location.origin !== ${JSON.stringify(strictEnv.webOrigin)}) return;
+        try {
+          localStorage.setItem(${JSON.stringify(QUEUE_SNAPSHOT_KEY)}, ${JSON.stringify(JSON.stringify(snapshotPayload))});
+        } catch (_) {}
+        const signKey = ${JSON.stringify(STRICT_MEDIA_SIGN_KEY)};
+        function signPath(cleanPath, expSec) {
+          const input = signKey + "|" + cleanPath + "|" + expSec;
+          let h1 = 0x811c9dc5;
+          let h2 = 0x9e3779b9;
+          for (let i = 0; i < input.length; i += 1) {
+            const c = input.charCodeAt(i);
+            h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+          }
+          return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+        }
+        window.__e2eTauriIpcCalls = [];
+        let issueSeq = 0;
+        window.__BILIWAVE_DESKTOP__ = {
+          isDesktop: true,
+          platform: "windows",
+          serverUrl: ${JSON.stringify(strictEnv.apiOrigin)},
+          token: ${JSON.stringify(STRICT_MAIN_SESSION_TOKEN)},
+          tokenHeader: "X-BiliWave-Token",
+        };
+        window.__TAURI__ = {
+          core: {
+            invoke: async (cmd, payload) => {
+              if (cmd === "issue_media_token") {
+                const rawPath = String((payload && payload.path) || "").split("?")[0];
+                issueSeq += 1;
+                const exp = Math.floor(Date.now() / 1000) + 600 + issueSeq;
+                const token = "m1." + exp + "." + signPath(rawPath, exp);
+                window.__e2eTauriIpcCalls.push({ cmd, path: rawPath, token });
+                return { token };
+              }
+              if (cmd === "get_runtime_mode") return "installed";
+              if (cmd === "get_close_to_tray") return true;
+              if (cmd === "get_global_shortcuts_status") return { enabled: false, registered: false };
+              return null;
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      })();`;
+
+      const added = await page.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: initSource });
+      initScriptId = added.identifier;
+
+      await page.setViewport(1360, 860);
+      await page.goto(strictEnv.webOrigin, timeoutMs);
+
+      // 1) 曲库单曲 + 多 P 合集堆叠封面 + 精选架 + 侧栏头像 + 底栏封面
+      await page.waitFor(
+        'document.querySelectorAll("#trackList .track-row").length >= 1 && document.querySelectorAll("#trackList .collection-head").length >= 1',
+        timeoutMs,
+        "strict library single track & collection rendered",
+      );
+      await page.waitFor(
+        `(() => {
+          const singleImg = document.querySelector("#trackList .track-row .tr-thumb-wrap img");
+          const colImg = document.querySelector("#trackList .collection-head .col-cover-stack img");
+          const featImgs = [...document.querySelectorAll("#featuredGrid .art-card-img-wrap img")];
+          const avatarImg = document.querySelector("#accountAvatar img");
+          const dockImg = document.getElementById("dockCoverImg");
+          const ready = (img) => Boolean(img && img.complete && img.naturalWidth > 0 && !img.classList.contains("img-broken"));
+          return ready(singleImg) && ready(colImg) && featImgs.length >= 2 && featImgs.every(ready) && ready(avatarImg) && ready(dockImg);
+        })()`,
+        timeoutMs,
+        "strict library/collection/featured/avatar/dock covers loaded",
+      );
+      const libCheck = await page.evaluate(`(() => ({
+        singleFallback: document.querySelector("#trackList .track-row .tr-thumb-wrap").classList.contains("is-fallback"),
+        colStackFallback: document.querySelector("#trackList .collection-head .col-cover-stack").classList.contains("is-fallback"),
+        colFaceFallback: document.querySelector("#trackList .collection-head .col-cover-face").classList.contains("is-fallback"),
+        avatarFallback: document.getElementById("accountAvatar").classList.contains("is-fallback"),
+        dockHasImg: document.getElementById("dockCoverBtn").classList.contains("has-img"),
+      }))()`);
+      assert(!libCheck.singleFallback, "曲库单曲缩略图不应处于 is-fallback");
+      assert(!libCheck.colStackFallback && !libCheck.colFaceFallback, "多 P 合集堆叠封面不应处于 is-fallback");
+      assert(!libCheck.avatarFallback, "侧栏账号头像不应处于 is-fallback");
+      assert(libCheck.dockHasImg, "底栏封面容器应具备 has-img");
+
+      // 2) 沉浸舞台封面 (#npCover) + 播放队列缩略图（舞台队列页签 & 队列抽屉）
+      await page.evaluate('document.getElementById("toggleNowPlayingBtn").click()');
+      await page.waitFor('document.getElementById("immersiveSheet").classList.contains("open")', timeoutMs, "immersive sheet open in strict mode");
+      await page.waitFor(
+        '(() => { const img = document.getElementById("npCover"); return Boolean(img && img.complete && img.naturalWidth > 0 && !img.classList.contains("img-broken")); })()',
+        timeoutMs,
+        "#npCover loaded",
+      );
+      assert(await page.evaluate('!document.getElementById("artworkCard").classList.contains("no-cover")'), "沉浸舞台 #artworkCard 不应处于 no-cover");
+
+      await page.evaluate('document.querySelector(\'.seg-btn[data-sheettab="queue"]\').click()');
+      await page.waitFor(
+        `(() => {
+          const imgs = [...document.querySelectorAll("#npQueueList .sq-thumb-wrap img")];
+          return imgs.length >= 2 && imgs.every((img) => img.complete && img.naturalWidth > 0 && !img.classList.contains("img-broken") && !img.closest(".sq-thumb-wrap").classList.contains("is-fallback"));
+        })()`,
+        timeoutMs,
+        "sheet queue thumbnails loaded",
+      );
+      await page.evaluate('document.getElementById("closeSheetBtn").click()');
+      await page.waitFor('!document.getElementById("immersiveSheet").classList.contains("open")', timeoutMs, "immersive sheet closed");
+
+      await page.evaluate('document.getElementById("toggleQueueDrawerBtn").click()');
+      await page.waitFor(
+        `(() => {
+          const imgs = [...document.querySelectorAll("#qdQueueList .sq-thumb-wrap img")];
+          return imgs.length >= 2 && imgs.every((img) => img.complete && img.naturalWidth > 0 && !img.classList.contains("img-broken") && !img.closest(".sq-thumb-wrap").classList.contains("is-fallback"));
+        })()`,
+        timeoutMs,
+        "drawer queue thumbnails loaded",
+      );
+      await page.evaluate('document.getElementById("closeQueueDrawerBtn").click()');
+
+      // 3) 导入解析预览封面 (#rpCover)
+      await page.evaluate('document.getElementById("openImportBtn").click()');
+      await page.waitFor('document.getElementById("importModal").style.display !== "none"', timeoutMs, "import modal open");
+      await page.evaluate('(() => { document.getElementById("modalUrlInput").value = "BV1strictImp1"; document.getElementById("modalResolveBtn").click(); })()');
+      await page.waitFor(
+        `(() => {
+          const preview = document.getElementById("resolvePreview");
+          const img = document.getElementById("rpCover");
+          const wrap = img && img.closest(".rp-cover-wrap");
+          return Boolean(preview && preview.style.display !== "none" && img && img.complete && img.naturalWidth > 0 && !img.classList.contains("img-broken") && wrap && !wrap.classList.contains("is-fallback"));
+        })()`,
+        timeoutMs,
+        "#rpCover loaded in import preview",
+      );
+      await page.evaluate('document.getElementById("closeImportModalBtn").click()');
+      await page.waitFor('document.getElementById("importModal").style.display === "none"', timeoutMs, "import modal closed");
+
+      // 4) 登录弹窗用户头像 (#loginProfileAvatar)
+      await page.evaluate('document.getElementById("accountCardBtn").click()');
+      await page.waitFor('document.getElementById("loginModal").style.display !== "none"', timeoutMs, "login modal open");
+      await page.waitFor(
+        `(() => {
+          const panel = document.getElementById("loginLoggedPanel");
+          const img = document.getElementById("loginProfileAvatar");
+          const wrap = img && img.closest(".login-avatar-wrap");
+          return Boolean(panel && panel.style.display !== "none" && img && img.complete && img.naturalWidth > 0 && !img.classList.contains("img-broken") && wrap && !wrap.classList.contains("is-fallback"));
+        })()`,
+        timeoutMs,
+        "#loginProfileAvatar loaded in login modal",
+      );
+      await page.evaluate('document.getElementById("closeLoginModalBtn").click()');
+      await page.waitFor('document.getElementById("loginModal").style.display === "none"', timeoutMs, "login modal closed");
+
+      // 5) 发现页「精选 UP」18 张卡片（含滚动触发 loading="lazy"）
+      await page.evaluate('document.querySelector(\'.nav-btn[data-view="recommend"]\').click()');
+      await page.waitFor('document.querySelectorAll("#recommendGrid .rec-card").length === 18', timeoutMs, "18 discover cards rendered");
+      await page.evaluate(`(async () => {
+        const sc = document.getElementById("stageScroll");
+        if (!sc) return;
+        for (const frac of [0, 0.35, 0.7, 1, 0]) {
+          sc.scrollTop = Math.floor(sc.scrollHeight * frac);
+          await new Promise((r) => setTimeout(r, 80));
+        }
+      })()`);
+      await page.waitFor(
+        `(() => {
+          const imgs = [...document.querySelectorAll("#recommendGrid .rec-card .rec-thumb-wrap img")];
+          return imgs.length === 18 && imgs.every((img) => img.complete && img.naturalWidth > 0 && !img.classList.contains("img-broken") && !img.closest(".rec-thumb-wrap").classList.contains("is-fallback"));
+        })()`,
+        timeoutMs,
+        "all 18 discover cards loaded with naturalWidth > 0",
+      );
+
+      // 6) 正常流程零 401、零主令牌泄露、全部媒体查询令牌为 m1.、/api/img_proxy 仅 1 次 IPC、零控制台错误
+      await page.assertNoNewErrors(beforeErrors, `${name} (normal flow)`);
+
+      const normalLogs = strictEnv.requestLog.slice();
+      const normal401 = normalLogs.filter((entry) => entry.status === 401);
+      assert(normal401.length === 0, `正常流程不应出现任何 401 响应，实际 ${normal401.length}: ${JSON.stringify(normal401.slice(0, 3))}`);
+
+      const mainTokenLeaks = normalLogs.filter(
+        (entry) => entry.queryToken === STRICT_MAIN_SESSION_TOKEN || entry.rawUrl.includes(STRICT_MAIN_SESSION_TOKEN),
+      );
+      assert(mainTokenLeaks.length === 0, `任何 URL 查询参数都不得泄露主 SessionToken，命中 ${mainTokenLeaks.length} 次`);
+
+      const normalMediaLogs = normalLogs.filter((entry) => entry.isMedia);
+      const normalProxyLogs = normalMediaLogs.filter((entry) => entry.pathname === "/api/img_proxy");
+      const normalCoverLogs = normalMediaLogs.filter((entry) => entry.pathname.startsWith("/api/cover/"));
+      assert(normalProxyLogs.length >= 18, `应产生 >=18 次 /api/img_proxy 请求，实际 ${normalProxyLogs.length}`);
+      assert(normalCoverLogs.length >= 2, `应产生 >=2 次 /api/cover/* 请求，实际 ${normalCoverLogs.length}`);
+      assert(
+        normalMediaLogs.every((entry) => entry.queryToken.startsWith("m1.") && entry.status === 200),
+        "正常流程中全部 /api/img_proxy 与 /api/cover/* 请求必须使用 m1. 令牌并返回 200",
+      );
+
+      const ipcBeforeExpiry = await page.evaluate("window.__e2eTauriIpcCalls.slice()");
+      const imgProxyIpcBefore = ipcBeforeExpiry.filter((c) => c.path === "/api/img_proxy");
+      assert(
+        imgProxyIpcBefore.length === 1,
+        `/api/img_proxy 经启动预热与并发去重后应仅触发 1 次 issue_media_token IPC，实际 ${imgProxyIpcBefore.length}`,
+      );
+
+      // 7) 过期 m1. 令牌一次性自动续签恢复测试：吊销旧 /api/img_proxy 令牌后点「换一批」
+      const expiredToken = imgProxyIpcBefore[0].token;
+      strictEnv.revokeToken(expiredToken);
+      const logMark = strictEnv.requestLog.length;
+      const errMark = page.errors.length;
+      await page.clearWindowErrors();
+
+      await page.evaluate('document.getElementById("refreshRecommendBtn").click()');
+      await page.waitFor(
+        `(() => {
+          const cards = [...document.querySelectorAll("#recommendGrid .rec-card")];
+          if (cards.length !== 1) return false;
+          const img = cards[0].querySelector(".rec-thumb-wrap img");
+          const wrap = cards[0].querySelector(".rec-thumb-wrap");
+          return Boolean(img && img.complete && img.naturalWidth > 0 && !img.classList.contains("img-broken") && wrap && !wrap.classList.contains("is-fallback"));
+        })()`,
+        timeoutMs,
+        "expired m1. token auto-refresh recovered cover",
+      );
+
+      const recoveryMediaLogs = strictEnv.requestLog.slice(logMark).filter((entry) => entry.pathname === "/api/img_proxy");
+      const recovery401 = recoveryMediaLogs.filter((entry) => entry.status === 401);
+      const recovery200 = recoveryMediaLogs.filter((entry) => entry.status === 200);
+      assert(recovery401.length === 1 && recovery401[0].queryToken === expiredToken, `过期恢复应触发恰好 1 次旧令牌 401，实际 ${JSON.stringify(recoveryMediaLogs)}`);
+      assert(
+        recovery200.length >= 1 && recovery200.every((e) => e.queryToken.startsWith("m1.") && e.queryToken !== expiredToken),
+        `续签后应携带新 m1. 令牌返回 200，实际 ${JSON.stringify(recoveryMediaLogs)}`,
+      );
+      assert(
+        recoveryMediaLogs.every((e) => !e.rawUrl.includes(STRICT_MAIN_SESSION_TOKEN)),
+        "过期续签期间绝不得回落主 SessionToken",
+      );
+
+      const ipcAfterExpiry = await page.evaluate("window.__e2eTauriIpcCalls.slice()");
+      const imgProxyIpcAfter = ipcAfterExpiry.filter((c) => c.path === "/api/img_proxy");
+      assert(imgProxyIpcAfter.length === 2, `过期续签应只追加 1 次 issue_media_token IPC（总计 2 次），实际 ${imgProxyIpcAfter.length}`);
+      assert(
+        (await page.evaluate('document.querySelector("#recommendGrid .rec-card img").dataset.mediaTokenRetried')) === "1",
+        "恢复后的图片应带有一次性重试标记 dataset.mediaTokenRetried === '1'",
+      );
+
+      // 过期恢复期间允许最多 1 条浏览器自动记录的 401 资源加载日志，但绝不允许任何 JS 异常或 console.error。
+      const recoveryWinErrors = await page.windowErrors();
+      assert(recoveryWinErrors.length === 0, `过期续签期间出现未捕获页面错误: ${recoveryWinErrors.join(" | ")}`);
+      const unexpectedRecoveryErrors = page.errors.slice(errMark).filter((msg) => !/^\[log\].*\b401\b/.test(msg));
+      assert(unexpectedRecoveryErrors.length === 0, `过期续签期间出现非预期错误: ${unexpectedRecoveryErrors.join(" | ")}`);
+      // 清理本场景预期的单条 401 网络日志，不影响后续状态。
+      page.errors.length = errMark;
+
+      console.log(`[PASS] ${name}`);
+      return true;
+    } catch (err) {
+      console.error(`[FAIL] ${name}: ${err.message}`);
+      return false;
+    } finally {
+      if (initScriptId) {
+        try { await page.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: initScriptId }); } catch { /* ignore */ }
+      }
+      if (strictEnv) {
+        try { await strictEnv.stop(); } catch { /* ignore */ }
+      }
+    }
+  })();
+
   return allOk;
 }
 
@@ -1098,7 +1777,7 @@ async function main(argv) {
     console.log("[dry-run] BiliWave desktop web E2E smoke — no process started");
     console.log(`[dry-run] biliwave-server: ${serverBin || (opts.baseUrl ? "(not needed: --base-url given)" : "NOT FOUND")}`);
     console.log(`[dry-run] headless browser: ${browser || "NOT FOUND"}`);
-    console.log("[dry-run] scenarios: empty-library 1360x860 | empty-library 860x680 | theme-switch | corrupt-library-confirm | immersive-tab-hide | ime-composition | queue-snapshot-restore");
+    console.log("[dry-run] scenarios: empty-library 1360x860 | empty-library 860x680 | theme-switch | corrupt-library-confirm | immersive-tab-hide | ime-composition | queue-snapshot-restore | tauri-strict-scoped-media");
     if (!opts.baseUrl && !serverBin) console.log("[dry-run] note: biliwave-server not found — live run would cleanly skip.");
     if (!browser) console.log("[dry-run] note: no Chromium/Edge found — live run would cleanly skip.");
     return 0;

@@ -457,6 +457,8 @@ test("D-05: 离线缓存同步更新 hero 读数、已登录账号卡片提示�
     $: (id) => accEls[id],
     escapeHtml: (s) => String(s),
     mediaUrl: (p) => p,
+    renderScopedImgTag: (p) => `<img data-media-src="${p}" alt="" />`,
+    hydrateScopedMediaImages: () => {},
     USER_AVATAR_FALLBACK_SVG: "<svg/>",
   });
   vm.runInContext(renderAccSource, accCtx);
@@ -503,4 +505,612 @@ test("D-05: 离线缓存同步更新 hero 读数、已登录账号卡片提示�
   assert.equal(qnBtnClasses.has("degraded"), true);
   assert.match(extractFunction("loadLibrary"), /updateQnButtonUI\(\)/);
   assert.match(extractFunction("renderAll"), /updateQnButtonUI\(\)/);
+});
+
+// ===================== Batch C3: 桌面端短效媒体令牌水合与防回归测试 =====================
+
+const SCOPED_TEST_MAIN_TOKEN = "0123456789abcdef".repeat(4);
+
+function createClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add(...names) { names.forEach((n) => set.add(n)); },
+    remove(...names) { names.forEach((n) => set.delete(n)); },
+    contains(name) { return set.has(name); },
+    toggle(name, force) {
+      if (force === undefined) {
+        if (set.has(name)) { set.delete(name); return false; }
+        set.add(name); return true;
+      }
+      if (force) set.add(name);
+      else set.delete(name);
+      return !!force;
+    },
+  };
+}
+
+function createFakeImg(opts = {}) {
+  const attrs = new Map();
+  const classList = createClassList(opts.classes || []);
+  const dataset = { ...(opts.dataset || {}) };
+  let currentSrc = opts.src || "";
+  if (currentSrc) attrs.set("src", currentSrc);
+  if (opts.mediaSrc) {
+    attrs.set("data-media-src", opts.mediaSrc);
+    dataset.mediaSrc = opts.mediaSrc;
+  }
+  const srcWrites = [];
+  const img = {
+    tagName: "IMG",
+    id: opts.id || "",
+    isConnected: opts.isConnected !== false,
+    naturalWidth: opts.naturalWidth || 0,
+    dataset,
+    classList,
+    srcWrites,
+    get src() { return currentSrc; },
+    set src(val) {
+      const next = String(val ?? "");
+      srcWrites.push({
+        value: next,
+        hadImgBrokenAtAssign: classList.contains("img-broken"),
+        crossOriginAtAssign: img.crossOrigin || "",
+      });
+      currentSrc = next;
+      if (next) attrs.set("src", next);
+      else attrs.delete("src");
+    },
+    get crossOrigin() { return attrs.get("crossorigin") || ""; },
+    set crossOrigin(val) {
+      if (val === null || val === undefined || val === "") attrs.delete("crossorigin");
+      else attrs.set("crossorigin", String(val));
+    },
+    getAttribute(name) {
+      if (name === "data-media-src") return attrs.has("data-media-src") ? attrs.get("data-media-src") : (dataset.mediaSrc ?? null);
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    setAttribute(name, val) {
+      attrs.set(name, String(val));
+      if (name === "data-media-src") dataset.mediaSrc = String(val);
+      if (name === "src") currentSrc = String(val);
+    },
+    removeAttribute(name) {
+      attrs.delete(name);
+      if (name === "src") currentSrc = "";
+      if (name === "data-media-src") delete dataset.mediaSrc;
+    },
+    hasAttribute(name) {
+      if (name === "data-media-src") return attrs.has("data-media-src") || Boolean(dataset.mediaSrc);
+      return attrs.has(name);
+    },
+    closest(selector) {
+      if (opts.container && (!selector || !opts.containerSelector || selector.includes(opts.containerSelector))) {
+        return opts.container;
+      }
+      return null;
+    },
+  };
+  return img;
+}
+
+function createDeferredPromise() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function escapeHtmlBasic(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function extractImageFallbackListenersBlock() {
+  const start = appSource.indexOf("  function markImageFallback(");
+  assert.ok(start >= 0, "web/app.js 缺少 markImageFallback");
+  const end = appSource.indexOf("  function renderTrackListSkeleton(", start);
+  assert.ok(end > start, "web/app.js 缺少 renderTrackListSkeleton 边界");
+  return appSource.slice(start, end);
+}
+
+test("Batch C3: renderScopedImgTag 与 setScopedImageSrc 冷/热缓存不泄露主令牌且防切歌竞态", async () => {
+  const tagSource = extractFunction("renderScopedImgTag");
+  const setSource = extractFunction("setScopedImageSrc");
+
+  let syncUrl = "";
+  const pendingByPath = new Map();
+  const ctx = vm.createContext({
+    escapeHtml: escapeHtmlBasic,
+    isDesktopScopedMediaMode: () => true,
+    mediaUrlSyncIfReady: () => syncUrl,
+    mediaUrlAsync: (path) => {
+      const d = createDeferredPromise();
+      pendingByPath.set(path, d);
+      return d.promise;
+    },
+  });
+  vm.runInContext(`${tagSource}\n${setSource}`, ctx);
+
+  // 1) renderScopedImgTag: 冷缓存只挂 data-media-src，不写 src，不泄露主 SessionToken。
+  const coldHtml = ctx.renderScopedImgTag("/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fa.jpg", {
+    className: "tr-thumb",
+    loading: "lazy",
+  });
+  assert.match(coldHtml, /data-media-src="\/api\/img_proxy\?url=https%3A%2F%2Fi0\.hdslb\.com%2Fa\.jpg"/);
+  assert.doesNotMatch(coldHtml, /(?<![-\w])src="/, "冷缓存桌面模式不得同步输出 src 属性");
+  assert.equal(coldHtml.includes(SCOPED_TEST_MAIN_TOKEN), false);
+
+  // 2) renderScopedImgTag: 命中 m1. 预热缓存时同步输出 m1. src + data-media-src。
+  syncUrl = "http://127.0.0.1:18790/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fa.jpg&token=m1.9999999999.warm01";
+  const warmHtml = ctx.renderScopedImgTag("/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fa.jpg", { loading: "lazy" });
+  assert.match(warmHtml, /src="http:\/\/127\.0\.0\.1:18790\/api\/img_proxy\?url=[^"]*token=m1\.9999999999\.warm01"/);
+  assert.match(warmHtml, /data-media-src="\/api\/img_proxy\?url=/);
+
+  // 3) setScopedImageSrc: 冷缓存先移旧 src，不写主令牌；快速切歌时旧 Promise 不得覆写新封面。
+  syncUrl = "";
+  const img = createFakeImg({
+    id: "npCover",
+    src: "http://127.0.0.1:18790/api/cover/tr_prev?token=m1.1000.old",
+    classes: ["img-broken"],
+    dataset: { mediaTokenRetried: "1" },
+  });
+  ctx.setScopedImageSrc(img, "/api/cover/tr_old", { crossOrigin: "anonymous" });
+  assert.equal(img.hasAttribute("src"), false, "冷缓存切图应先清除旧 src 而非写主令牌");
+  assert.equal(img.dataset.mediaTokenRetried, undefined, "新图应重置过期重试标记");
+
+  ctx.setScopedImageSrc(img, "/api/cover/tr_new", { crossOrigin: "anonymous" });
+  const newUrl = "http://127.0.0.1:18790/api/cover/tr_new?token=m1.9999999999.new02";
+  const oldUrl = "http://127.0.0.1:18790/api/cover/tr_old?token=m1.9999999999.old01";
+  pendingByPath.get("/api/cover/tr_new").resolve(newUrl);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(img.src, newUrl);
+  assert.equal(img.srcWrites.at(-1).hadImgBrokenAtAssign, false, "赋值新 src 前必须清除 .img-broken");
+  assert.equal(img.crossOrigin, "anonymous");
+
+  // 旧请求后到达，不得覆盖新曲目封面。
+  pendingByPath.get("/api/cover/tr_old").resolve(oldUrl);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(img.src, newUrl, "过期异步回调不得覆盖后续 setScopedImageSrc 的结果");
+});
+
+test("Batch C3: hydrateScopedMediaImages 先清除 .img-broken 再赋 src，且守卫 isConnected 与属性变化", async () => {
+  const hydrateSource = extractFunction("hydrateScopedMediaImages");
+  const pending = new Map();
+  let desktopMode = true;
+  const syncMap = new Map();
+
+  const ctx = vm.createContext({
+    document: { querySelectorAll: () => [] },
+    isDesktopScopedMediaMode: () => desktopMode,
+    getTauriInvoke: () => () => Promise.resolve(""),
+    getDesktopBridge: () => ({ isDesktop: true, serverUrl: "http://127.0.0.1:18790" }),
+    mediaUrlSyncIfReady: (p) => syncMap.get(p) || "",
+    mediaUrlAsync: (p) => {
+      const d = createDeferredPromise();
+      pending.set(p, d);
+      return d.promise;
+    },
+  });
+  vm.runInContext(hydrateSource, ctx);
+
+  // 模拟竞态中已被打上 img-broken (display: none) 的懒加载图片 + 离线/断连节点 + 同步命中节点。
+  const brokenAsyncImg = createFakeImg({
+    mediaSrc: "/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbroken_race.jpg",
+    classes: ["img-broken"],
+    isConnected: true,
+  });
+  const detachedImg = createFakeImg({
+    mediaSrc: "/api/cover/tr_detached",
+    classes: ["img-broken"],
+    isConnected: true,
+  });
+  const mutatedImg = createFakeImg({
+    mediaSrc: "/api/cover/tr_mutated_old",
+    classes: ["img-broken"],
+    isConnected: true,
+  });
+  const brokenSyncImg = createFakeImg({
+    mediaSrc: "/api/cover/tr_sync_hit",
+    classes: ["img-broken"],
+    isConnected: true,
+  });
+  syncMap.set("/api/cover/tr_sync_hit", "http://127.0.0.1:18790/api/cover/tr_sync_hit?token=m1.9999999999.sync1");
+
+  const fakeRoot = {
+    querySelectorAll: () => [brokenAsyncImg, detachedImg, mutatedImg, brokenSyncImg],
+  };
+
+  // 非桌面模式不执行水合。
+  desktopMode = false;
+  ctx.hydrateScopedMediaImages(fakeRoot);
+  assert.equal(brokenSyncImg.srcWrites.length, 0);
+  assert.equal(pending.size, 0);
+
+  // 桌面模式水合：
+  desktopMode = true;
+  ctx.hydrateScopedMediaImages(fakeRoot);
+
+  // 同步命中路径：必须在赋 src 前清掉 .img-broken。
+  assert.equal(brokenSyncImg.srcWrites.length, 1);
+  assert.equal(brokenSyncImg.srcWrites[0].hadImgBrokenAtAssign, false, "同步水合赋 src 前必须清除 .img-broken");
+  assert.equal(brokenSyncImg.classList.contains("img-broken"), false);
+
+  // 异步路径：解析前模拟 detachedImg 离树、mutatedImg 改绑新路径。
+  detachedImg.isConnected = false;
+  mutatedImg.setAttribute("data-media-src", "/api/cover/tr_mutated_new");
+
+  const resolvedAsyncUrl = "http://127.0.0.1:18790/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbroken_race.jpg&token=m1.9999999999.async1";
+  pending.get("/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbroken_race.jpg").resolve(resolvedAsyncUrl);
+  pending.get("/api/cover/tr_detached").resolve("http://127.0.0.1:18790/api/cover/tr_detached?token=m1.9999999999.det");
+  pending.get("/api/cover/tr_mutated_old").resolve("http://127.0.0.1:18790/api/cover/tr_mutated_old?token=m1.9999999999.mut");
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(brokenAsyncImg.src, resolvedAsyncUrl);
+  assert.equal(brokenAsyncImg.srcWrites.length, 1);
+  assert.equal(brokenAsyncImg.srcWrites[0].hadImgBrokenAtAssign, false, "异步水合赋 src 前必须先清除 .img-broken 防止 display:none + loading=lazy 锁死");
+  assert.equal(brokenAsyncImg.classList.contains("img-broken"), false);
+
+  assert.equal(detachedImg.srcWrites.length, 0, "已离树 (isConnected=false) 的 img 不得写入 src");
+  assert.equal(mutatedImg.srcWrites.length, 0, "data-media-src 已变更的 img 不得写入旧 URL");
+});
+
+test("Batch C3: 全局 error 监听器在 m1. 令牌过期时一次性失效重签，持久失败落入占位且绝不死循环", async () => {
+  const block = extractImageFallbackListenersBlock();
+  const listeners = new Map();
+  const invalidated = [];
+  const requested = [];
+  let nextAsyncUrl = "http://127.0.0.1:18790/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fx.jpg&token=m1.9999999999.refreshed1";
+
+  const ctx = vm.createContext({
+    document: {
+      addEventListener(evt, fn) {
+        listeners.set(evt, fn);
+      },
+    },
+    $: () => null,
+    isDesktopScopedMediaMode: () => true,
+    invalidateMediaToken: (p) => { invalidated.push(p); },
+    mediaUrlAsync: async (p) => {
+      requested.push(p);
+      return nextAsyncUrl;
+    },
+  });
+  vm.runInContext(block, ctx);
+
+  const onError = listeners.get("error");
+  assert.equal(typeof onError, "function", "应注册全局 img error 捕获监听器");
+
+  // 1) 首次 401（过期 m1. 令牌）：应执行一次 invalidateMediaToken + mediaUrlAsync，清 .img-broken 后重试新 src。
+  const container = { classList: createClassList() };
+  const img = createFakeImg({
+    src: "http://127.0.0.1:18790/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fx.jpg&token=m1.1000.expired",
+    mediaSrc: "/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fx.jpg",
+    container,
+    classes: ["img-broken"],
+  });
+
+  onError({ target: img });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(img.dataset.mediaTokenRetried, "1", "应标记 mediaTokenRetried='1' 限制仅一次续签");
+  assert.deepEqual(invalidated, ["/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fx.jpg"]);
+  assert.deepEqual(requested, ["/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fx.jpg"]);
+  assert.equal(img.src, nextAsyncUrl);
+  assert.equal(img.srcWrites.at(-1).hadImgBrokenAtAssign, false, "过期续签重设 src 前必须清除 .img-broken");
+
+  // 2) 重签后仍失败（例如真实 404/502）：绝不再次调用 invalidate/mediaUrlAsync，落入 .img-broken + .is-fallback。
+  onError({ target: img });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(invalidated.length, 1, "已重试过一次的图片不得再次 invalidate（杜绝死循环）");
+  assert.equal(requested.length, 1, "已重试过一次的图片不得再次请求 mediaUrlAsync（杜绝死循环）");
+  assert.equal(img.classList.contains("img-broken"), true, "持久失败必须标记 .img-broken");
+  assert.equal(container.classList.contains("is-fallback"), true, "持久失败必须为容器标记 .is-fallback");
+
+  // 3) 重签返回空 URL 时直接回落占位，不卡死。
+  nextAsyncUrl = "";
+  const container2 = { classList: createClassList() };
+  const img2 = createFakeImg({
+    src: "http://127.0.0.1:18790/api/cover/tr_gone?token=m1.1000.expired",
+    mediaSrc: "/api/cover/tr_gone",
+    container: container2,
+  });
+  onError({ target: img2 });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(img2.classList.contains("img-broken"), true);
+  assert.equal(container2.classList.contains("is-fallback"), true);
+});
+
+test("Batch C3: 全站 10 处 DOM 图片位点与局部刷新入口独立水合，且第 11 处 MediaSession 校验 resp.ok", async () => {
+  // 行为级验证局部刷新函数（无需调用 renderAll()）均生成 data-media-src、不泄露主令牌并主动触发水合。
+  const hydratedRoots = [];
+  const scopedSetCalls = [];
+
+  const renderScopedImgTagSource = extractFunction("renderScopedImgTag");
+  const commonHelpers = {
+    escapeHtml: escapeHtmlBasic,
+    isDesktopScopedMediaMode: () => true,
+    mediaUrlSyncIfReady: () => "",
+    hydrateScopedMediaImages: (root) => { hydratedRoots.push(root); },
+    setScopedImageSrc: (img, path, opts) => { scopedSetCalls.push({ id: img?.id || "", path, opts: opts ? localize(opts) : null }); },
+    fmtTime: (s) => `${s}s`,
+    fmtViews: (v) => `${v}`,
+    MUSIC_NOTE_FALLBACK_SVG: "<svg/>",
+    USER_AVATAR_FALLBACK_SVG: "<svg/>",
+  };
+
+  // Site 1: renderCardsIntoRecommendGrid (发现 / 搜 B 站 / 收藏夹网格)
+  {
+    const appendedCards = [];
+    const grid = {
+      id: "recommendGrid",
+      innerHTML: "",
+      removeAttribute() {},
+      appendChild(el) { appendedCards.push(el); },
+    };
+    const ctx = vm.createContext({
+      ...commonHelpers,
+      state: { recLoading: false, view: "recommend" },
+      $: (id) => (id === "recommendGrid" ? grid : null),
+      document: {
+        createElement: () => ({
+          dataset: {},
+          setAttribute() {},
+          querySelector: () => ({}),
+        }),
+      },
+      resolveDiscoverTrack: (item) => ({ id: `preview_${item.bvid}_0`, isPreview: true }),
+      buildPreviewTrackId: (bvid, cid) => `preview_${bvid}_${cid}`,
+    });
+    vm.runInContext(`${renderScopedImgTagSource}\n${extractFunction("renderCardsIntoRecommendGrid")}`, ctx);
+    ctx.renderCardsIntoRecommendGrid(
+      [{ bvid: "BV1rec001", cid: 1, title: "精选推荐", artist: "VV音乐局", cover: "https://i0.hdslb.com/bfs/archive/rec1.jpg", duration: 180, views: 9999, isPriority: true }],
+      "",
+    );
+    assert.equal(appendedCards.length, 1);
+    assert.match(appendedCards[0].innerHTML, /data-media-src="\/api\/img_proxy\?url=/);
+    assert.doesNotMatch(appendedCards[0].innerHTML, /(?<![-\w])src="/, "桌面冷缓存发现卡不得同步写 src");
+    assert.equal(hydratedRoots.at(-1), grid, "renderCardsIntoRecommendGrid 末尾必须水合 grid");
+  }
+
+  // Site 2: renderFeaturedShelf (曲库精选架)
+  {
+    const appendedCards = [];
+    const shelfEl = { style: {} };
+    const grid = {
+      id: "featuredGrid",
+      style: {},
+      innerHTML: "",
+      appendChild(el) { appendedCards.push(el); },
+    };
+    const ctx = vm.createContext({
+      ...commonHelpers,
+      state: { featuredCollapsed: false, currentTrackId: "" },
+      $: (id) => ({ featuredShelf: shelfEl, featuredGrid: grid }[id] || null),
+      document: { createElement: () => ({ dataset: {}, setAttribute() {} }) },
+      buildFeaturedShelfEntries: (units) => units,
+      formatCollectionDuration: () => "3:00",
+    });
+    vm.runInContext(`${renderScopedImgTagSource}\n${extractFunction("renderFeaturedShelf")}`, ctx);
+    ctx.renderFeaturedShelf([
+      { type: "track", track: { id: "tr_feat_1", title: "精选单曲", artist: "歌手", duration: 180, coverProxy: "/api/cover/tr_feat_1" } },
+    ]);
+    assert.equal(appendedCards.length, 1);
+    assert.match(appendedCards[0].innerHTML, /data-media-src="\/api\/cover\/tr_feat_1"/);
+    assert.doesNotMatch(appendedCards[0].innerHTML, /(?<![-\w])src="/);
+    assert.equal(hydratedRoots.at(-1), grid, "renderFeaturedShelf 末尾必须水合 grid");
+  }
+
+  // Site 4: collectionCoverStackHtml (曲库多 P 合集堆叠封面)
+  {
+    const ctx = vm.createContext({ ...commonHelpers });
+    vm.runInContext(`${renderScopedImgTagSource}\n${extractFunction("collectionCoverStackHtml")}`, ctx);
+    const html = ctx.collectionCoverStackHtml({ coverProxy: "/api/cover/tr_col_1", totalCount: 3 });
+    assert.match(html, /data-media-src="\/api\/cover\/tr_col_1"/, "多 P 合集堆叠封面必须接入 data-media-src");
+    assert.doesNotMatch(html, /(?<![-\w])src="/, "桌面冷缓存合集封面不得同步写主令牌 src");
+  }
+
+  // Site 5: renderQueueListInto (播放队列舞台与抽屉共用渲染)
+  {
+    const appended = [];
+    const containerEl = {
+      id: "npQueueList",
+      innerHTML: "",
+      appendChild(frag) { appended.push(...frag.children); },
+    };
+    const ctx = vm.createContext({
+      ...commonHelpers,
+      state: {
+        queue: [{ id: "tr_q1", title: "队列曲目", artist: "歌手", duration: 200, coverProxy: "/api/cover/tr_q1" }],
+        currentIndex: 0,
+        currentTrackId: "tr_q1",
+        isPlaying: false,
+      },
+      document: {
+        createDocumentFragment: () => ({ children: [], appendChild(c) { this.children.push(c); } }),
+        createElement: () => ({ dataset: {}, setAttribute() {} }),
+      },
+      formatQueueTrackSubtitle: () => "歌手",
+    });
+    vm.runInContext(`${renderScopedImgTagSource}\n${extractFunction("renderQueueListInto")}`, ctx);
+    ctx.renderQueueListInto(containerEl);
+    assert.equal(appended.length, 1);
+    assert.match(appended[0].innerHTML, /data-media-src="\/api\/cover\/tr_q1"/);
+    assert.doesNotMatch(appended[0].innerHTML, /(?<![-\w])src="/);
+    assert.equal(hydratedRoots.at(-1), containerEl, "renderQueueListInto 末尾必须水合 containerEl");
+  }
+
+  // Site 6: renderAccountCard (侧栏账号头像)
+  {
+    const avatarEl = { id: "accountAvatar", classList: createClassList(), innerHTML: "" };
+    const els = {
+      accountCardBtn: { title: "" },
+      accountAvatar: avatarEl,
+      accountName: { textContent: "" },
+      accountSub: { textContent: "", className: "" },
+    };
+    const ctx = vm.createContext({
+      ...commonHelpers,
+      state: {
+        settings: {
+          hasCookie: true,
+          user: { uname: "测试头像用户", level: 6, vipStatus: 1, vipLabel: "大会员", face: "https://i0.hdslb.com/bfs/face/u1.jpg" },
+        },
+      },
+      $: (id) => els[id] || null,
+    });
+    vm.runInContext(`${renderScopedImgTagSource}\n${extractFunction("renderAccountCard")}`, ctx);
+    ctx.renderAccountCard();
+    assert.match(avatarEl.innerHTML, /data-media-src="\/api\/img_proxy\?url=https%3A%2F%2Fi0\.hdslb\.com%2Fbfs%2Fface%2Fu1\.jpg"/);
+    assert.doesNotMatch(avatarEl.innerHTML, /(?<![-\w])src="/, "桌面冷缓存侧栏头像不得同步写主令牌 src");
+    assert.equal(hydratedRoots.at(-1), avatarEl, "renderAccountCard 末尾必须水合 avatarEl");
+  }
+
+  // Site 8: renderLoginProfilePanel (登录弹窗用户头像)
+  {
+    const loginWrap = { classList: createClassList() };
+    const loginAvatar = createFakeImg({ id: "loginProfileAvatar", container: loginWrap });
+    const els = {
+      loginProfileAvatar: loginAvatar,
+      loginProfileName: { textContent: "" },
+      loginProfileTag: { textContent: "" },
+    };
+    const ctx = vm.createContext({
+      ...commonHelpers,
+      $: (id) => els[id] || null,
+    });
+    vm.runInContext(extractFunction("renderLoginProfilePanel"), ctx);
+    ctx.renderLoginProfilePanel({ uname: "登录用户", level: 6, vipStatus: 0, face: "https://i0.hdslb.com/bfs/face/login.jpg" });
+    assert.ok(
+      scopedSetCalls.some((c) => c.id === "loginProfileAvatar" && c.path === "/api/img_proxy?url=https%3A%2F%2Fi0.hdslb.com%2Fbfs%2Fface%2Flogin.jpg"),
+      "登录弹窗头像必须经 setScopedImageSrc 绑定",
+    );
+  }
+
+  // Site 10: renderDock (#dockCoverImg)
+  {
+    const dockImg = createFakeImg({ id: "dockCoverImg" });
+    const dockBtn = { classList: createClassList() };
+    const els = {
+      dockCoverBtn: dockBtn,
+      dockCoverImg: dockImg,
+      dockTitle: { textContent: "" },
+      dockArtist: { textContent: "" },
+      dockFavBtn: { classList: createClassList() },
+      dockAddLibraryBtn: { style: {} },
+      dockQualityChip: { textContent: "", style: {} },
+      playSpinner: { style: {} },
+    };
+    const ctx = vm.createContext({
+      ...commonHelpers,
+      state: { isLoading: false, isPlaying: false },
+      getCurrentTrack: () => ({ id: "tr_dock_1", title: "底栏曲目", artist: "歌手", favorite: false, coverProxy: "/api/cover/tr_dock_1" }),
+      playbackSubtitle: () => "歌手",
+      $: (id) => els[id] || null,
+      document: { querySelector: () => ({ style: {} }) },
+      updateTrimProgressMarkers: () => {},
+    });
+    vm.runInContext(extractFunction("renderDock"), ctx);
+    ctx.renderDock();
+    assert.ok(
+      scopedSetCalls.some((c) => c.id === "dockCoverImg" && c.path === "/api/cover/tr_dock_1" && c.opts?.crossOrigin === "anonymous"),
+      "#dockCoverImg 必须经 setScopedImageSrc(..., { crossOrigin: 'anonymous' }) 绑定",
+    );
+  }
+
+  // Sites 3, 7, 9 & startup preload: 验证 renderStage / renderResolvedBatchPreview / renderSheet / bootstrapApp 接线。
+  const renderStageSrc = extractFunction("renderStage");
+  assert.match(renderStageSrc, /renderScopedImgTag\(\s*t\.coverProxy/, "曲库单曲缩略图必须使用 renderScopedImgTag");
+  assert.match(renderStageSrc, /hydrateScopedMediaImages\(\s*(?:listEl|\$\("trackList"\))\s*\)/, "renderStage 曲库出口必须独立调用 hydrateScopedMediaImages");
+
+  const renderPreviewSrc = extractFunction("renderResolvedBatchPreview");
+  assert.match(renderPreviewSrc, /setScopedImageSrc\(\s*rpImg/, "导入解析预览封面 #rpCover 必须使用 setScopedImageSrc");
+
+  const renderSheetSrc = extractFunction("renderSheet");
+  assert.match(renderSheetSrc, /setScopedImageSrc\(\s*(?:npCover|\$\("npCover"\))/, "沉浸舞台封面 #npCover 必须使用 setScopedImageSrc");
+
+  const bootstrapSrc = extractFunction("bootstrapApp");
+  assert.match(bootstrapSrc, /preloadMediaToken\(\s*"\/api\/img_proxy"\s*\)/, "bootstrapApp 启动期必须预热 /api/img_proxy 短效令牌");
+
+  // Site 11: updateSystemMediaSession 必须校验 resp.ok，非 200 响应不得生成 blob: 污染系统封面。
+  {
+    const mediaSessionSrc = extractFunction("updateSystemMediaSession");
+    let createdObjectUrls = 0;
+    let fetchResp = { ok: false, status: 401, blob: async () => ({ type: "application/json" }) };
+    const metadataAssigned = [];
+    const ctx = vm.createContext({
+      mediaSessionArtworkSeq: 0,
+      mediaSessionArtworkUrl: "",
+      revokeMediaSessionArtwork: () => {},
+      window: { location: { origin: "http://tauri.localhost" } },
+      URL: Object.assign(URL, {
+        createObjectURL: () => {
+          createdObjectUrls += 1;
+          return `blob:mock-${createdObjectUrls}`;
+        },
+        revokeObjectURL: () => {},
+      }),
+      navigator: {
+        mediaSession: {
+          set metadata(v) { metadataAssigned.push(v); },
+          setActionHandler() {},
+        },
+      },
+      MediaMetadata: function MediaMetadata(init) { return init; },
+      mediaUrlAsync: async (p) => `http://127.0.0.1:18790${p}?token=m1.9999999999.ms1`,
+      fetch: async () => fetchResp,
+      audio: { play: async () => {}, pause: () => {}, currentTime: 0 },
+      playPrev: () => {},
+      playNext: () => {},
+      clampAudioSeekTarget: (t) => t,
+    });
+    vm.runInContext(mediaSessionSrc, ctx);
+
+    await ctx.updateSystemMediaSession({ id: "tr_ms_1", title: "测试曲", artist: "歌手", coverProxy: "/api/cover/tr_ms_1" });
+    assert.equal(createdObjectUrls, 0, "resp.ok=false 时不得调用 URL.createObjectURL 污染 OS MediaSession artwork");
+    assert.match(metadataAssigned.at(-1).artwork[0].src, /\/icon\.png$/);
+
+    fetchResp = { ok: true, status: 200, blob: async () => ({ type: "image/png" }) };
+    await ctx.updateSystemMediaSession({ id: "tr_ms_1", title: "测试曲", artist: "歌手", coverProxy: "/api/cover/tr_ms_1" });
+    assert.equal(createdObjectUrls, 1, "resp.ok=true 时应创建 blob: 封面");
+    assert.equal(metadataAssigned.at(-1).artwork[0].src, "blob:mock-1");
+  }
+});
+
+test("Batch C3 静态源码防回归守卫: web/app.js 禁止用裸 mediaUrl(...) 构造图片 src", () => {
+  // 1) core.js 必须导出 4 个新短效媒体令牌原语。
+  for (const name of ["isDesktopScopedMediaMode", "mediaUrlSyncIfReady", "invalidateMediaToken", "preloadMediaToken"]) {
+    assert.match(coreSource, new RegExp(`\\b${name}\\b`), `web/js/core.js 缺少导出：${name}`);
+  }
+
+  // 2) app.js 不得对 /api/img_proxy 或 /api/cover/ 或 coverProxy 直接调用 mediaUrl(...)。
+  const forbiddenDirectMediaUrl = [
+    /mediaUrl\(\s*[`"']\/api\/img_proxy/g,
+    /mediaUrl\(\s*[`"']\/api\/cover\//g,
+    /mediaUrl\(\s*[^)\n]*coverProxy/g,
+    /<img\b[^>]*\s+src="\$\{[^}]*mediaUrl\(/g,
+    /\.src\s*=\s*mediaUrl\(/g,
+  ];
+  for (const pattern of forbiddenDirectMediaUrl) {
+    const matches = appSource.match(pattern) || [];
+    assert.deepEqual(
+      matches,
+      [],
+      `web/app.js 发现禁止的裸 mediaUrl(...) 图片赋值/模板（须统一走 renderScopedImgTag / setScopedImageSrc）：${matches.join(", ")}`,
+    );
+  }
 });

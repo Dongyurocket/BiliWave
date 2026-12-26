@@ -18,9 +18,13 @@
     prefersReducedMotion,
     getDesktopBridge,
     getTauriInvoke,
+    isDesktopScopedMediaMode,
     mediaUrl,
+    mediaUrlSyncIfReady,
     mediaUrlAsync,
     issueMediaToken,
+    invalidateMediaToken,
+    preloadMediaToken,
     api,
     fetchBackendHealth,
     openInUserBrowser,
@@ -1576,23 +1580,71 @@
       if (card) card.classList.toggle("no-cover", !!broken || !img.getAttribute("src"));
       return;
     }
-    const container = img.closest(".cover-box, .rec-thumb-wrap, .art-card-img-wrap, .tr-thumb-wrap, .sq-thumb-wrap, .rp-cover-wrap, .account-avatar, .login-avatar-wrap");
+    const container = typeof img.closest === "function"
+      ? img.closest(".cover-box, .rec-thumb-wrap, .art-card-img-wrap, .tr-thumb-wrap, .sq-thumb-wrap, .rp-cover-wrap, .account-avatar, .login-avatar-wrap")
+      : null;
     if (container) {
       container.classList.toggle("is-fallback", !!broken);
     }
   }
 
-  document.addEventListener("error", (e) => {
-    if (e.target && e.target.tagName === "IMG") {
-      const img = e.target;
-      if ((img.id === "dockCoverImg" || img.id === "npCover") &&
-          img.crossOrigin === "anonymous" && img.hasAttribute("src")) {
-        img.removeAttribute("crossorigin");
-        img.src = img.src;
-        return;
-      }
-      markImageFallback(img, true);
+  function retryImageWithoutCors(img) {
+    if (
+      (img.id === "dockCoverImg" || img.id === "npCover") &&
+      img.crossOrigin === "anonymous" &&
+      img.dataset?.corsRetried !== "1" &&
+      (typeof img.hasAttribute === "function" ? img.hasAttribute("src") : !!img.src)
+    ) {
+      if (img.dataset) img.dataset.corsRetried = "1";
+      if (typeof img.removeAttribute === "function") img.removeAttribute("crossorigin");
+      if (img.crossOrigin != null) img.crossOrigin = null;
+      img.src = img.src;
+      return true;
     }
+    return false;
+  }
+
+  document.addEventListener("error", (e) => {
+    if (!e.target || e.target.tagName !== "IMG") return;
+    const img = e.target;
+    const mediaPath = typeof img.getAttribute === "function" ? img.getAttribute("data-media-src") : "";
+    if (isDesktopScopedMediaMode() && mediaPath && img.dataset?.mediaTokenRetried !== "1") {
+      if (img.dataset) img.dataset.mediaTokenRetried = "1";
+      const prevSrc = (typeof img.getAttribute === "function" ? img.getAttribute("src") : "") || img.src || "";
+      const errorSeq = img.dataset?.mediaSeq || "";
+      invalidateMediaToken(mediaPath);
+      mediaUrlAsync(mediaPath)
+        .then((freshUrl) => {
+          if (
+            img.isConnected === false ||
+            img.getAttribute("data-media-src") !== mediaPath ||
+            (img.dataset?.mediaSeq || "") !== errorSeq
+          ) {
+            return;
+          }
+          if (freshUrl && freshUrl !== prevSrc) {
+            img.classList?.remove("img-broken");
+            if (img.dataset) img.dataset.mediaHydratedPath = mediaPath;
+            img.src = freshUrl;
+            return;
+          }
+          if (freshUrl && retryImageWithoutCors(img)) return;
+          markImageFallback(img, true);
+        })
+        .catch(() => {
+          if (
+            img.isConnected === false ||
+            img.getAttribute("data-media-src") !== mediaPath ||
+            (img.dataset?.mediaSeq || "") !== errorSeq
+          ) {
+            return;
+          }
+          markImageFallback(img, true);
+        });
+      return;
+    }
+    if (retryImageWithoutCors(img)) return;
+    markImageFallback(img, true);
   }, true);
 
   document.addEventListener("load", (e) => {
@@ -2093,6 +2145,8 @@
 
   async function bootstrapApp() {
     updateOfflineBadge(typeof navigator !== "undefined" && navigator.onLine === false);
+    // 启动期并行预热 /api/img_proxy 短效 m1. 令牌，覆盖发现页/搜索/收藏夹/头像首屏直出。
+    preloadMediaToken("/api/img_proxy").catch(() => {});
     if (!state.hasLoadedOnce) {
       renderTrackListSkeleton(6);
     }
@@ -2413,9 +2467,13 @@
     if (user && state.settings.hasCookie) {
       if (cardBtn) cardBtn.title = "查看 B 站账号与登录状态";
       avatarEl.classList.toggle("is-fallback", !user.face);
-      avatarEl.innerHTML = user.face
-        ? `<img src="${escapeHtml(mediaUrl(`/api/img_proxy?url=${encodeURIComponent(user.face)}`))}" alt="" /><span class="cover-fallback" aria-hidden="true">${USER_AVATAR_FALLBACK_SVG}</span>`
-        : `<span class="cover-fallback" aria-hidden="true">${escapeHtml((user.uname || "B")[0])}</span>`;
+      if (user.face) {
+        const avatarPath = `/api/img_proxy?url=${encodeURIComponent(user.face)}`;
+        avatarEl.innerHTML = `${renderScopedImgTag(avatarPath)}<span class="cover-fallback" aria-hidden="true">${USER_AVATAR_FALLBACK_SVG}</span>`;
+        if (typeof hydrateScopedMediaImages === "function") hydrateScopedMediaImages(avatarEl);
+      } else {
+        avatarEl.innerHTML = `<span class="cover-fallback" aria-hidden="true">${escapeHtml((user.uname || "B")[0])}</span>`;
+      }
       nameEl.textContent = user.uname || "B 站用户";
       if (user.vipStatus === 1) {
         subEl.textContent = user.vipLabel || "大会员 · Hi-Res 无损已就绪";
@@ -3320,13 +3378,13 @@
   }
 
   function collectionCoverStackHtml(unit) {
-    const cover = unit.coverProxy ? mediaUrl(unit.coverProxy) : "";
+    const coverProxy = unit?.coverProxy || "";
     return `
-      <div class="col-cover-stack${cover ? "" : " is-fallback"}" aria-hidden="true">
+      <div class="col-cover-stack${coverProxy ? "" : " is-fallback"}" aria-hidden="true">
         <span class="col-cover-sheet col-cover-sheet-2"></span>
         <span class="col-cover-sheet col-cover-sheet-1"></span>
-        <span class="col-cover-face cover-box">
-          ${cover ? `<img src="${escapeHtml(cover)}" loading="lazy" alt="" />` : ""}
+        <span class="col-cover-face cover-box${coverProxy ? "" : " is-fallback"}">
+          ${coverProxy ? renderScopedImgTag(coverProxy, { loading: "lazy" }) : ""}
           <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
         </span>
         <span class="col-cover-badge">${unit.totalCount} 集</span>
@@ -3663,7 +3721,7 @@
         : (track.duration ? fmtTime(track.duration) : "");
       card.innerHTML = `
         <div class="art-card-img-wrap cover-box${coverProxy ? "" : " is-fallback"}">
-          ${coverProxy ? `<img src="${escapeHtml(mediaUrl(coverProxy))}" data-media-src="${escapeHtml(coverProxy)}" loading="lazy" alt="" />` : ""}
+          ${coverProxy ? renderScopedImgTag(coverProxy, { loading: "lazy" }) : ""}
           <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
           ${isCollection ? `<span class="art-card-badge">${unit.totalCount} 集</span>` : ""}
           <div class="art-card-play" aria-hidden="true">
@@ -3700,6 +3758,7 @@
       };
       grid.appendChild(card);
     });
+    if (typeof hydrateScopedMediaImages === "function") hydrateScopedMediaImages(grid);
   }
 
   /** 全库合集数量（用于「全部 / 仅合集」筛选入口的显隐）。 */
@@ -4146,7 +4205,7 @@
         </div>
         <div class="tr-main">
           <div class="tr-thumb-wrap cover-box${t.coverProxy ? "" : " is-fallback"}">
-            ${t.coverProxy ? `<img class="tr-thumb" src="${escapeHtml(mediaUrl(t.coverProxy))}" data-media-src="${escapeHtml(t.coverProxy)}" loading="lazy" alt="" />` : ""}
+            ${t.coverProxy ? renderScopedImgTag(t.coverProxy, { className: "tr-thumb", loading: "lazy" }) : ""}
             <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
           </div>
           <div class="tr-text">
@@ -4241,6 +4300,7 @@
     };
     units.forEach(renderUnit);
     listEl.appendChild(frag);
+    if (typeof hydrateScopedMediaImages === "function") hydrateScopedMediaImages($("trackList"));
   }
 
   function setSheetTab(tab) {
@@ -4312,7 +4372,7 @@
           ${isCur ? `<span class="eq-bars${state.isPlaying ? "" : " paused"}"><i></i><i></i><i></i></span>` : idx + 1}
         </div>
         <div class="sq-thumb-wrap cover-box${qt.coverProxy ? "" : " is-fallback"}">
-          ${qt.coverProxy ? `<img src="${escapeHtml(mediaUrl(qt.coverProxy))}" data-media-src="${escapeHtml(qt.coverProxy)}" loading="lazy" alt="" />` : ""}
+          ${qt.coverProxy ? renderScopedImgTag(qt.coverProxy, { loading: "lazy" }) : ""}
           <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
         </div>
         <div class="sq-meta">
@@ -4405,6 +4465,7 @@
       frag.appendChild(item);
     });
     containerEl.appendChild(frag);
+    if (typeof hydrateScopedMediaImages === "function") hydrateScopedMediaImages(containerEl);
   }
 
   function renderQueueViews() {
@@ -4574,9 +4635,8 @@
       $("npArtist").textContent = "粘贴任意 B 站链接开启聆听";
       $("sheetEditTitleBtn").style.display = "none";
       $("npAddLibraryBtn").style.display = "none";
-      $("npCover").removeAttribute("src");
       $("npCover").dataset.tid = "";
-      card.classList.add("no-cover");
+      setScopedImageSrc($("npCover"), "");
       $("npQualityBadge").textContent = "原盘直通";
       $("npQualityBadge").classList.remove("hires");
       $("npCacheBadge").style.display = "none";
@@ -4604,19 +4664,15 @@
         $("openOriginLink").dataset.url = "";
         $("openOriginLink").style.display = "none";
       }
-      if (track.coverProxy && $("npCover").dataset.tid !== track.id) {
-        $("npCover").dataset.tid = track.id;
-        $("npCover").classList.remove("img-broken");
-        card.classList.remove("no-cover");
-        $("npCover").crossOrigin = "anonymous";
-        $("npCover").src = mediaUrl(track.coverProxy);
-        mediaUrlAsync(track.coverProxy).then((url) => {
-          if ($("npCover").dataset.tid === track.id && url) $("npCover").src = url;
-        }).catch(() => {});
-      } else if (!track.coverProxy) {
-        $("npCover").dataset.tid = "";
-        $("npCover").removeAttribute("src");
-        card.classList.add("no-cover");
+      const npCover = $("npCover");
+      if (track.coverProxy) {
+        if (npCover.dataset.tid !== track.id || npCover.dataset.mediaSrc !== track.coverProxy) {
+          npCover.dataset.tid = track.id;
+          setScopedImageSrc(npCover, track.coverProxy, { crossOrigin: "anonymous" });
+        }
+      } else {
+        npCover.dataset.tid = "";
+        setScopedImageSrc(npCover, "");
       }
     }
 
@@ -4658,22 +4714,15 @@
         $("dockQualityChip").style.display = "none";
       }
       if (track.coverProxy) {
-        if (img.dataset.tid !== track.id) {
+        if (img.dataset.tid !== track.id || img.dataset.mediaSrc !== track.coverProxy) {
           img.dataset.tid = track.id;
-          img.classList.remove("img-broken");
-          box.classList.add("has-img");
-          img.crossOrigin = "anonymous";
-          img.src = mediaUrl(track.coverProxy);
-          mediaUrlAsync(track.coverProxy).then((url) => {
-            if (img.dataset.tid === track.id && url) img.src = url;
-          }).catch(() => {});
-        } else if (!img.classList.contains("img-broken")) {
+          setScopedImageSrc(img, track.coverProxy, { crossOrigin: "anonymous" });
+        } else if (!img.classList.contains("img-broken") && img.getAttribute("src")) {
           box.classList.add("has-img");
         }
       } else {
         img.dataset.tid = "";
-        img.removeAttribute("src");
-        box.classList.remove("has-img");
+        setScopedImageSrc(img, "");
       }
     } else {
       $("dockTitle").textContent = "BiliWave";
@@ -4682,8 +4731,7 @@
       $("dockAddLibraryBtn").style.display = "none";
       $("dockFavBtn").classList.remove("active");
       img.dataset.tid = "";
-      img.removeAttribute("src");
-      box.classList.remove("has-img");
+      setScopedImageSrc(img, "");
       $("curTimeText").textContent = "0:00";
       $("durTimeText").textContent = "0:00";
       $("progressFill").style.width = "0%";
@@ -4731,11 +4779,10 @@
       card.setAttribute("aria-label", `${selectionMode ? "选择" : "试听"} ${item.title}`);
       const selectionKey = buildPreviewTrackId(item.bvid, item.cid);
       if (selectionMode) card.setAttribute("aria-pressed", String(selectedKeys.has(selectionKey)));
-      const imgSrc = item.cover ? mediaUrl(`/api/img_proxy?url=${encodeURIComponent(item.cover)}`) : "";
       const imgPath = item.cover ? `/api/img_proxy?url=${encodeURIComponent(item.cover)}` : "";
       card.innerHTML = `
-        <div class="rec-thumb-wrap cover-box${imgSrc ? "" : " is-fallback"}">
-          ${imgSrc ? `<img src="${escapeHtml(imgSrc)}" data-media-src="${escapeHtml(imgPath)}" loading="lazy" alt="" />` : ""}
+        <div class="rec-thumb-wrap cover-box${imgPath ? "" : " is-fallback"}">
+          ${imgPath ? renderScopedImgTag(imgPath, { loading: "lazy" }) : ""}
           <span class="cover-fallback" aria-hidden="true">${MUSIC_NOTE_FALLBACK_SVG}</span>
           ${selectionMode ? '<span class="fav-check" aria-hidden="true"></span>' : ""}
           ${selectionMode && inLibrary ? '<span class="fav-in-library">已在曲库 ✓</span>' : ""}
@@ -4796,6 +4843,7 @@
       };
       grid.appendChild(card);
     });
+    if (typeof hydrateScopedMediaImages === "function") hydrateScopedMediaImages(grid);
   }
 
   function mergeDiscoverItems(existing, incoming) {
@@ -5387,6 +5435,7 @@
     return `/api/stream/${track.id}?qn=${qn}&hires=${hires}${opts.retry ? "&retry=1" : ""}${opts.cacheBust ? `&t=${opts.cacheBust}` : ""}`;
   }
 
+  // 仅保留供非 Tauri 独立浏览器模式回退；桌面端音频播放统一走 buildTrackStreamUrlScoped()。
   function buildTrackStreamUrl(track, opts = {}) {
     if (!track) return "";
     return mediaUrl(buildTrackStreamPath(track, opts));
@@ -5396,17 +5445,185 @@
   async function buildTrackStreamUrlScoped(track, opts = {}) {
     if (!track) return "";
     const path = buildTrackStreamPath(track, opts);
-    if (getTauriInvoke() && getDesktopBridge()) return mediaUrlAsync(path);
+    if (isDesktopScopedMediaMode()) return mediaUrlAsync(path);
     return mediaUrl(path);
   }
 
+  function renderScopedImgTag(path, opts = {}) {
+    if (!path) return "";
+    const rawPath = String(path);
+    const readyUrl = mediaUrlSyncIfReady(rawPath);
+    const attrs = [];
+    if (opts.className) attrs.push(`class="${escapeHtml(opts.className)}"`);
+    if (readyUrl) attrs.push(`src="${escapeHtml(readyUrl)}"`);
+    if (rawPath.startsWith("/api/")) attrs.push(`data-media-src="${escapeHtml(rawPath)}"`);
+    if (opts.loading) attrs.push(`loading="${escapeHtml(opts.loading)}"`);
+    if (opts.crossOrigin) attrs.push(`crossorigin="${escapeHtml(opts.crossOrigin)}"`);
+    attrs.push(`alt="${escapeHtml(opts.alt ?? "")}"`);
+    if (opts.extraAttrs) {
+      const extra = String(opts.extraAttrs).trim();
+      if (extra) attrs.push(extra);
+    }
+    return `<img ${attrs.join(" ")} />`;
+  }
+
+  function setScopedImageSrc(img, path, opts = {}) {
+    if (!img) return Promise.resolve("");
+    const nextSeq = String((Number(img.dataset?.mediaSeq) || 0) + 1);
+    if (img.dataset) {
+      img.dataset.mediaSeq = nextSeq;
+      delete img.dataset.mediaTokenRetried;
+      delete img.dataset.corsRetried;
+      delete img.dataset.mediaHydratedPath;
+    }
+    const rawPath = path ? String(path) : "";
+    if (!rawPath) {
+      if (typeof img.removeAttribute === "function") {
+        img.removeAttribute("data-media-src");
+        img.removeAttribute("src");
+      } else {
+        img.src = "";
+      }
+      if (img.dataset) delete img.dataset.mediaSrc;
+      if (typeof markImageFallback === "function") markImageFallback(img, true);
+      else img.classList?.add("img-broken");
+      return Promise.resolve("");
+    }
+
+    if (img.dataset) img.dataset.mediaSrc = rawPath;
+    if (rawPath.startsWith("/api/")) {
+      if (typeof img.setAttribute === "function") img.setAttribute("data-media-src", rawPath);
+    } else if (typeof img.removeAttribute === "function") {
+      img.removeAttribute("data-media-src");
+    }
+
+    if (opts.crossOrigin) {
+      img.crossOrigin = opts.crossOrigin;
+    } else {
+      if (typeof img.removeAttribute === "function") img.removeAttribute("crossorigin");
+      if (img.crossOrigin != null) img.crossOrigin = null;
+    }
+
+    const readyUrl = mediaUrlSyncIfReady(rawPath);
+    if (readyUrl) {
+      img.classList?.remove("img-broken");
+      if (img.dataset && rawPath.startsWith("/api/")) img.dataset.mediaHydratedPath = rawPath;
+      img.src = readyUrl;
+      if (typeof markImageFallback === "function") markImageFallback(img, false);
+      return Promise.resolve(readyUrl);
+    }
+
+    if (typeof img.removeAttribute === "function") img.removeAttribute("src");
+    else img.src = "";
+    if (typeof $ === "function") {
+      if (img.id === "dockCoverImg") $("dockCoverBtn")?.classList.remove("has-img");
+      if (img.id === "npCover") $("artworkCard")?.classList.add("no-cover");
+    }
+
+    return mediaUrlAsync(rawPath)
+      .then((url) => {
+        if (img.dataset?.mediaSeq !== nextSeq) return "";
+        if (url) {
+          img.classList?.remove("img-broken");
+          if (img.dataset && rawPath.startsWith("/api/")) img.dataset.mediaHydratedPath = rawPath;
+          img.src = url;
+          if (typeof markImageFallback === "function") markImageFallback(img, false);
+          return url;
+        }
+        if (typeof markImageFallback === "function") markImageFallback(img, true);
+        else img.classList?.add("img-broken");
+        return "";
+      })
+      .catch(() => {
+        if (img.dataset?.mediaSeq !== nextSeq) return "";
+        if (typeof markImageFallback === "function") markImageFallback(img, true);
+        else img.classList?.add("img-broken");
+        return "";
+      });
+  }
+
   function hydrateScopedMediaImages(root = document) {
-    if (!getTauriInvoke() || !getDesktopBridge()) return;
-    if (!root || typeof root.querySelectorAll !== "function") return;
-    root.querySelectorAll("[data-media-src]").forEach((img) => {
+    if (!isDesktopScopedMediaMode() || !root) return;
+    const hasFreshToken = (url) => {
+      const match = String(url || "").match(/[?&]token=([^&#]+)/);
+      if (!match) return false;
+      let token = match[1];
+      try { token = decodeURIComponent(token); } catch (_) {}
+      const parts = token.split(".");
+      if (parts.length < 2 || parts[0] !== "m1") return false;
+      const exp = Number(parts[1]);
+      return Number.isFinite(exp) && exp > 0 && exp * 1000 > Date.now() + 15000;
+    };
+    const targets = [];
+    const isRootScopedImg = (
+      (typeof root.matches === "function" && root.matches("img[data-media-src]")) ||
+      (root.tagName === "IMG" && typeof root.getAttribute === "function" && !!root.getAttribute("data-media-src"))
+    );
+    if (isRootScopedImg) targets.push(root);
+    if (typeof root.querySelectorAll === "function") {
+      root.querySelectorAll("img[data-media-src]").forEach((el) => {
+        if (el && el !== root) targets.push(el);
+      });
+    }
+    targets.forEach((img) => {
       const path = img.getAttribute("data-media-src");
       if (!path) return;
-      mediaUrlAsync(path).then((url) => { if (url) img.src = url; }).catch(() => {});
+      const isBroken = !!img.classList?.contains("img-broken");
+      const currentSrc = (typeof img.getAttribute === "function" ? img.getAttribute("src") : "") || img.src || "";
+      const readyUrl = mediaUrlSyncIfReady(path);
+      if (
+        !isBroken &&
+        img.dataset?.mediaHydratedPath === path &&
+        ((readyUrl && (currentSrc === readyUrl || img.src === readyUrl)) || hasFreshToken(currentSrc))
+      ) {
+        return;
+      }
+      if (img.dataset && img.dataset.mediaHydratedPath !== path) {
+        delete img.dataset.mediaTokenRetried;
+      }
+      if (readyUrl) {
+        img.classList?.remove("img-broken");
+        if (img.dataset) img.dataset.mediaHydratedPath = path;
+        if (isBroken || (currentSrc !== readyUrl && img.src !== readyUrl)) {
+          img.src = readyUrl;
+        }
+        return;
+      }
+      const startSeq = img.dataset?.mediaSeq || "";
+      mediaUrlAsync(path)
+        .then((url) => {
+          if (
+            img.isConnected === false ||
+            img.getAttribute("data-media-src") !== path ||
+            (img.dataset?.mediaSeq || "") !== startSeq
+          ) {
+            return;
+          }
+          if (url) {
+            const wasBroken = !!img.classList?.contains("img-broken");
+            const curAttrSrc = typeof img.getAttribute === "function" ? (img.getAttribute("src") || "") : (img.src || "");
+            img.classList?.remove("img-broken");
+            if (img.dataset) img.dataset.mediaHydratedPath = path;
+            if (wasBroken || (curAttrSrc !== url && img.src !== url)) {
+              img.src = url;
+            }
+          } else if (typeof markImageFallback === "function") {
+            markImageFallback(img, true);
+          } else {
+            img.classList?.add("img-broken");
+          }
+        })
+        .catch(() => {
+          if (
+            img.isConnected === false ||
+            img.getAttribute("data-media-src") !== path ||
+            (img.dataset?.mediaSeq || "") !== startSeq
+          ) {
+            return;
+          }
+          if (typeof markImageFallback === "function") markImageFallback(img, true);
+          else img.classList?.add("img-broken");
+        });
     });
   }
 
@@ -6266,7 +6483,7 @@
       mvVideo.muted = true;
       const mvPath = `/api/video_stream/${track.id}?qn=${qn}${forceReload ? `&t=${Date.now()}` : ""}`;
       mediaUrlAsync(mvPath).then((url) => {
-        if (expectedToken !== playToken || mvVideo.dataset.tid !== track.id) return;
+        if (expectedToken !== playToken || mvVideo.dataset.tid !== track.id || !url) return;
         mvVideo.src = url;
         mvVideo.load();
         mvVideo.playbackRate = state.playbackRate;
@@ -6650,11 +6867,14 @@
     try {
       if (track.coverProxy) {
         const coverUrl = await mediaUrlAsync(track.coverProxy);
-        const resp = await fetch(coverUrl);
-        const blob = await resp.blob();
-        if (seq === mediaSessionArtworkSeq) {
-          mediaSessionArtworkUrl = URL.createObjectURL(blob);
-          artwork = [{ src: mediaSessionArtworkUrl, sizes: "512x512", type: blob.type || "image/jpeg" }];
+        if (coverUrl) {
+          const resp = await fetch(coverUrl);
+          if (!resp.ok) throw new Error(`MediaSession cover HTTP ${resp.status}`);
+          const blob = await resp.blob();
+          if (seq === mediaSessionArtworkSeq) {
+            mediaSessionArtworkUrl = URL.createObjectURL(blob);
+            artwork = [{ src: mediaSessionArtworkUrl, sizes: "512x512", type: blob.type || "image/jpeg" }];
+          }
         }
       }
     } catch (_) {}
@@ -7705,15 +7925,9 @@
     $("rpTitle").textContent = res.title;
     $("rpArtist").textContent = `${res.artist} · ${res.items.length} 首`;
     const rpImg = $("rpCover");
-    const rpWrap = rpImg?.closest(".rp-cover-wrap");
-    if (res.cover) {
-      rpImg.classList.remove("img-broken");
-      if (rpWrap) rpWrap.classList.remove("is-fallback");
-      rpImg.src = mediaUrl(`/api/img_proxy?url=${encodeURIComponent(res.cover)}`);
-    } else {
-      rpImg.removeAttribute("src");
-      rpImg.classList.add("img-broken");
-      if (rpWrap) rpWrap.classList.add("is-fallback");
+    if (rpImg) {
+      const rpPath = res.cover ? `/api/img_proxy?url=${encodeURIComponent(res.cover)}` : "";
+      setScopedImageSrc(rpImg, rpPath);
     }
     $("rpPartsHead").style.display = res.isMultiPart ? "flex" : "none";
     $("rpPartsCount").textContent = res.items.length;
@@ -8539,15 +8753,9 @@
   let authRevision = 0;
   function renderLoginProfilePanel(user) {
     const loginAvatar = $("loginProfileAvatar");
-    const loginWrap = loginAvatar?.closest(".login-avatar-wrap");
-    if (user && user.face) {
-      loginAvatar.classList.remove("img-broken");
-      if (loginWrap) loginWrap.classList.remove("is-fallback");
-      loginAvatar.src = mediaUrl(`/api/img_proxy?url=${encodeURIComponent(user.face)}`);
-    } else if (loginAvatar) {
-      loginAvatar.removeAttribute("src");
-      loginAvatar.classList.add("img-broken");
-      if (loginWrap) loginWrap.classList.add("is-fallback");
+    if (loginAvatar) {
+      const facePath = user && user.face ? `/api/img_proxy?url=${encodeURIComponent(user.face)}` : "";
+      setScopedImageSrc(loginAvatar, facePath);
     }
     if ($("loginProfileName")) $("loginProfileName").textContent = user?.uname || "B 站用户";
     if ($("loginProfileTag")) {

@@ -6,6 +6,25 @@
 
 ---
 
+## [3.3.2] - 2026-12-26
+
+基于 [BiliWave 桌面端封面加载失败根因诊断与系统修复计划](doc/plan/2026-12-26-desktop-cover-loading-failure-fix-plan.md)（`D-01 = A`、`D-02 = A`、`D-03 = A`），完成 Batch C0–C3 桌面端短效媒体令牌水合修复、上游协议相对 URL 规范化补齐与离线回归防线升级：
+
+### Fixed
+- **修复桌面端发现页与多页面封面大面积加载失败（`Batch C1`，`D-01 = A`）**：
+  - 在 `web/js/core.js` 新增并导出 `isDesktopScopedMediaMode`、`mediaUrlSyncIfReady`、`invalidateMediaToken`、`preloadMediaToken`，为 `issueMediaToken` 增加按归一化路径的 `mediaTokenInflight` 并发去重（18 张卡片冷启动收敛为 1 次 IPC），且桌面 Tauri 模式下冷缓存或 IPC 失败绝不回落泄露 64 位主 `SessionToken`（独立浏览器模式保持兼容）。
+  - 在 `web/app.js` 封装 `renderScopedImgTag` 与 `setScopedImageSrc`（带单调 `mediaSeq` 防切歌/切弹窗竞态），加固 `hydrateScopedMediaImages`（赋值 `src` 前先移除 `.img-broken` 根除 `display: none` + `loading="lazy"` 锁死，并守卫 `isConnected` 与 `data-media-src`），全量收口发现/搜索/收藏夹网格、精选架、曲库单曲、多 P 合集堆叠封面、播放队列、侧栏头像、导入解析预览 `#rpCover`、登录弹窗头像 `#loginProfileAvatar`、`#npCover`、`#dockCoverImg` 与 `updateSystemMediaSession`（补充 `resp.ok` 守卫）全部 11 处位点。
+  - 在 `bootstrapApp()` 启动阶段并行预热 `/api/img_proxy` 令牌实现零闪烁首屏直出，并在全局图片 `error` 监听器中增加一次性过期 `m1.` 令牌自动续签（与单次 `corsRetried` 严格隔离防死循环）。
+- **统一上游协议相对媒体 URL 规范化（`Batch C2`，`D-03 = A`）**：
+  - `crates/biliwave-core/src/bilibili/client.rs` 中 `resolve_view` 与 `parse_nav_profile` 统一改用 `normalize_bili_media_url`，兼容 `//i0.hdslb.com/...` 协议相对链接并补充离线单测；维持 `crates/biliwave-server/src/handlers/extras.rs` 防 SSRF 基线不变（`D-02 = A`）。
+
+### Changed
+- **补齐桌面端严格短效令牌自动化回归防线（`Batch C3`）**：
+  - `tests/web/test_queue_and_core.mjs` 与 `tests/web/test_web_audit_fixes.mjs` 新增 11 项单测与源码静态守卫（Web 离线单测增至 **101 项全绿**）。
+  - `tests/web/e2e_desktop_smoke.mjs` 新增跨源严格鉴权场景 `tauri-strict-scoped-media`（离线模拟 `allow_query_session_token = false` 与 `__TAURI__.core.invoke`，实测全站封面 `naturalWidth > 0`、零 `401`、零主令牌泄露及过期单次自动恢复，共 **8 场景 57 断言全绿**）。
+
+---
+
 ## [3.3.1] - 2026-12-25
 
 ### Fixed
