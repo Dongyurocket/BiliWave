@@ -6,22 +6,17 @@
 
 ## 下载与使用
 
-前往 [GitHub Releases](https://github.com/Dongyurocket/BiliWave/releases) 下载对应平台的最新版本：
+前往 [GitHub Releases](https://github.com/Dongyurocket/BiliWave/releases) 下载官方发布的最新版本（当前官方发行包覆盖 **Windows** 与 **Android**）：
 
 | 发行包 | 适用场景 | 数据目录 |
 | :--- | :--- | :--- |
 | Windows 安装版（`x64-setup.exe`） | 日常桌面使用，免装 Python | `%APPDATA%\BiliWave`（缓存位于 `%LOCALAPPDATA%\BiliWave\cache`） |
 | Windows 便携版（`x64-portable.zip`） | 解压即用，内置 `portable.flag` | 程序同级 `./data` |
-| macOS Apple Silicon（`macos-aarch64.dmg`） | Apple Silicon（M 系列芯片），macOS 12.0+ | `~/Library/Application Support/BiliWave`（缓存位于 `~/Library/Caches/BiliWave/cache`；`.app` 同级放置 `portable.flag` 启用 `./data` 便携模式） |
-| macOS Intel（`macos-x64.dmg`） | Intel Mac，macOS 12.0+ | 同上 |
 | Android 客户端（`android-arm64.apk`） | Android `arm64-v8a` 设备 | 应用私有目录（支持导入/导出 `library.json`） |
 
-> macOS 首次打开提示（Gatekeeper）：开源版本默认采用 ad-hoc 签名（未经过 Apple 公证）。将 `BiliWave.app` 拖入「应用程序」后，如首次打开提示「已损坏」或「无法验证开发者」，请在终端执行一次放行命令即可正常启动：
-> ```bash
-> xattr -dr com.apple.quarantine /Applications/BiliWave.app
-> ```
+> **macOS 说明（仅支持用户自行构建）**：当前官方 GitHub Releases **不提供**预构建 macOS 安装包（macOS 不纳入官方发布资产）。仓库保留完整的 macOS 桌面适配与打包脚本，macOS 12.0+（Apple Silicon / Intel）用户请参考下方「[macOS 本地自行构建](#macos-本地自行构建)」在本地自行编译打包；数据目录默认位于 `~/Library/Application Support/BiliWave`（缓存位于 `~/Library/Caches/BiliWave/cache`；在 `BiliWave.app` 同级目录放置空文件 `portable.flag` 可启用 `./data` 便携模式）。
 
-> Android 升级提示：自 `v2.1.0` 起启用正式 Release Keystore 签名；从 `v2.0.x` 升级前请先在设置中导出 `library.json` 备份，卸载旧版并安装新版后导入恢复。
+> **Android 升级提示**：自 `v2.1.0` 起启用正式 Release Keystore 签名；从 `v2.0.x` 升级前请先在设置中导出 `library.json` 备份，卸载旧版并安装新版后导入恢复。
 
 ## 核心特性
 
@@ -30,7 +25,7 @@
 - **多源双语歌词**：自动匹配 B 站 CC 字幕与 LRC 歌词，支持点击跳转、±0.5s 偏移微调、手动换词与自定义粘贴。
 - **订阅合集 / 收藏夹整套导入与批量解析**：支持官方扫码登录、「我追的合集 / 收藏夹」分类筛选与一键整套导入、批量勾选多合集导入、空间合集 / 系列与多行链接批量解析、单视频所属 `ugc_season` 合集一键切换、合集章节拆单曲、本地音频混播与边播边缓存。
 - **系统级后台与锁屏播控**：Windows 集成 SMTC、系统托盘与全局快捷键；macOS 提供原生中文应用菜单、Dock 重开与菜单栏托盘；Android 集成 Media3 前台通知与蓝牙媒体控制。
-- **客户端检查更新**：支持自动静默检查与手动检测 GitHub Releases 新版本，下载经 SHA-256 校验后引导升级（Windows 拉起安装器 / 便携目录，macOS 自动挂载 `.dmg` 或 Finder 定位，Android 拉起系统安装器）。
+- **客户端检查更新**：支持自动静默检查与手动检测 GitHub Releases 新版本，下载经 SHA-256 校验后引导升级（Windows 拉起安装器 / 便携目录，Android 拉起系统安装器；macOS 自建版请拉取最新源码重新本地构建）。
 
 ## 项目结构
 
@@ -46,21 +41,41 @@
 ## 从源码构建与检查
 
 ```powershell
-# Windows / 通用检查（PowerShell）
+# Windows / Android 构建与通用检查（PowerShell）
 .\scripts\build_windows.ps1   # 构建 Windows 安装包与便携版至 dist/
 .\scripts\build_android.ps1   # 交叉编译 FFI .so、运行单测并构建 Android APK
 cargo test --workspace        # 运行 Rust 根 Workspace 单元测试
 .\scripts\check_versions.ps1  # 校验全仓版本号一致性
+node --test tests/web/test_queue_and_core.mjs tests/web/test_web_audit_fixes.mjs tests/web/test_library_collections.mjs tests/web/test_favorites_view.mjs tests/web/test_static_hygiene.mjs
+node tests/web/e2e_desktop_smoke.mjs  # 离线无头浏览器 CDP 冒烟测试
 ```
 
-```bash
-# macOS（需 macOS 12.0+、Xcode Command Line Tools、Rust 与 Node.js 20）
-./scripts/build_macos.sh                              # 自动按本机架构构建 .app 与 .dmg 至 dist/
-./scripts/build_macos.sh --target aarch64-apple-darwin # 指定构建 Apple Silicon DMG
-./scripts/build_macos.sh --target x86_64-apple-darwin  # 指定构建 Intel DMG
-```
+### macOS 本地自行构建
 
-> 仓库为纯 Rust + Kotlin + Web 结构，零 Python 依赖；38 条路由契约与 `library.json` v1 默认结构由 `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 与 `cargo test --workspace` 持续守护。
+官方 Release 不包含 macOS 预构建产物，macOS 用户可在本地 Mac 上按以下步骤自行构建 `.app` 与 `.dmg`：
+
+1. **准备环境**：macOS 12.0+、Xcode Command Line Tools（`xcode-select --install`）、Rust 稳定版（`rustup`）、Node.js 20+、`python3`（供打包脚本校验版本号与 `Info.plist`）。
+2. **克隆源码并构建**：
+   ```bash
+   git clone https://github.com/Dongyurocket/BiliWave.git
+   cd BiliWave
+   # 可选：检出指定发布版本，例如 git checkout v3.3.2
+
+   # 自动按当前 Mac 架构构建 .app 与 .dmg 至 dist/BiliWave_<version>_macos-<arch>.dmg
+   ./scripts/build_macos.sh
+
+   # 或显式指定目标架构（跨架构编译需先执行 rustup target add <triple>）：
+   ./scripts/build_macos.sh --target aarch64-apple-darwin  # Apple Silicon（M 系列芯片）
+   ./scripts/build_macos.sh --target x86_64-apple-darwin   # Intel Mac
+   ```
+3. **安装与首次打开（Gatekeeper 放行）**：
+   - 未配置 Apple Developer 签名环境变量（`APPLE_SIGNING_IDENTITY` 等）时，脚本会自动对 `BiliWave.app` 执行 ad-hoc 签名并生成 `.dmg`。
+   - 挂载 `dist/BiliWave_<version>_macos-<arch>.dmg` 并将 `BiliWave.app` 拖入「应用程序」；如首次打开提示「已损坏」或「无法验证开发者」，在终端执行一次放行命令即可正常启动：
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/BiliWave.app
+     ```
+
+> 应用运行态与 Windows / Android 构建零 Python 依赖（纯 Rust + Kotlin + Web）；38 条路由契约与 `library.json` v1 默认结构由 `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 与 `cargo test --workspace` 持续守护。
 
 ## 桌面快捷键
 

@@ -15,7 +15,7 @@
   - [ADR-001-route-b-shared-rust-core.md](adr/ADR-001-route-b-shared-rust-core.md) — 路线 B 共享 Rust 核心与端原生轻壳
   - [ADR-002-api-and-library-contract-compatibility.md](adr/ADR-002-api-and-library-contract-compatibility.md) — 38 路由冻结与 `library.json` v1 兼容契约
   - [ADR-003-local-security-and-credential-seam.md](adr/ADR-003-local-security-and-credential-seam.md) — 本地服务安全边界与凭据抽象接缝
-  - [ADR-004-data-dirs-and-packaging-policy.md](adr/ADR-004-data-dirs-and-packaging-policy.md) — 数据目录布局与三端分发/签名策略
+  - [ADR-004-data-dirs-and-packaging-policy.md](adr/ADR-004-data-dirs-and-packaging-policy.md) — 数据目录布局、官方发布范围（Windows / Android）与 macOS 用户自建打包/签名策略
 - `doc/changes/` — 里程碑交付与实测数据：
   - [2026-12-22-route-b-v2-delivery.md](changes/2026-12-22-route-b-v2-delivery.md) — BiliWave v2.0.0（路线 B）双端实施与实测验收记录
 
@@ -23,11 +23,13 @@
 
 ### 进行中
 
-- [2026-12-24-collaborator-merge-and-macos-release-plan.md](plan/2026-12-24-collaborator-merge-and-macos-release-plan.md) — BiliWave v3.1.0 合作者成果合并吸收与 macOS 正式版发布计划（Batch M1–M6 已随 `v3.1.0` 落地发布；待 macOS 真机/CI 产出 `.dmg` 并验收后归档）
+（当前无进行中的专题规划）
 
 ### 已完成归档（按需追溯，日常开发无需通读）
 
 - [2026-12-26-desktop-cover-loading-failure-fix-plan.md](plan/2026-12-26-desktop-cover-loading-failure-fix-plan.md) — BiliWave 桌面端封面加载失败根因诊断与系统修复计划（已完成并随 `v3.3.2` 发布：定案 `D-01 = A`、`D-02 = A`、`D-03 = A`，Batch C0–C3 全量落地，Web 离线单测 101 项 + 离线浏览器 CDP E2E 8 场景 57 断言 + Rust 全仓 250 项 + 桌面壳 38 项全绿）
+
+- [2026-12-24-collaborator-merge-and-macos-release-plan.md](plan/2026-12-24-collaborator-merge-and-macos-release-plan.md) — BiliWave v3.1.0 合作者成果合并吸收与 macOS 桌面适配计划（Batch M1–M6 代码与本地自建脚本已随 `v3.1.0` 合入；按 `ADR-004` 2026-12-26 修订，macOS 不纳入官方 Release 资产，仅保留用户自行构建指引并归档）
 
 - [2026-12-25-cross-platform-deep-audit-and-optimization-plan.md](plan/2026-12-25-cross-platform-deep-audit-and-optimization-plan.md) — BiliWave v3.2.1 跨平台全栈深度审计与系统性优化总计划（已完成并随 `v3.3.0` 发布：定案 `D-01`–`D-08` 全选推荐方案 A，Batch O1–O6 107 项问题全量落地，704 项自动化测试 + 39 项离线浏览器 E2E 全绿、0 Clippy / 0 未纳管 Lint 警告，双端未登录 90 张 + 已登录 85 张回归实拍闭环通过）
 

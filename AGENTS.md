@@ -21,6 +21,7 @@ BiliWave 桌面端与 Android 端跨平台仓库（纯 Rust + Kotlin + Web，零
 - **FFI `.so` 重编红线**：凡改动 `crates/biliwave-ffi`，必须同步重编 `android/app/src/main/jniLibs/` 下 `arm64-v8a` 与 `x86_64` 的 `libbiliwave_ffi.so`。
 - **测试隔离**：`crates/biliwave-server/tests/` 的契约与安全测试使用临时数据目录与离线桩，不读写仓库 `data/`、不访问公网。
 - **凭据脱敏**：`SESSDATA`、`bili_jct`、`DedeUserID`、`SessionToken` 只使用占位值进入日志、测试、文档与导出文件；严禁将正式 Keystore 密钥文件提交到仓库。
+- **发布范围边界（ADR-004 2026-12-26 修订）**：官方 GitHub Releases 仅发布 Windows（NSIS 安装版 / 绿色便携版）与 Android（签名 APK），**不将 macOS 纳入发布内容，发布流程中不触发也不执行 macOS 构建**；仓库仅保留 `scripts/build_macos.sh` 与 `desktop/src-tauri/tauri.macos.conf.json` 供 macOS 用户本地自行构建。
 - 本地多 Workspace 开发可配置共享 `CARGO_TARGET_DIR` 环境变量减少重复构建产物。
 
 ## 常用检查命令
@@ -39,12 +40,16 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
 # 4. Android JVM 单元测试与 Lint
 cd android; .\gradlew.bat :app:testDebugUnitTest :app:lintDebug
 
-# 5. Windows 无 Python 干净环境打包验收（需先构建 dist/ 产物）
+# 5. Web 离线单测与离线无头浏览器 CDP 冒烟
+node --test tests/web/test_queue_and_core.mjs tests/web/test_web_audit_fixes.mjs tests/web/test_library_collections.mjs tests/web/test_favorites_view.mjs tests/web/test_static_hygiene.mjs
+node tests/web/e2e_desktop_smoke.mjs
+
+# 6. Windows 无 Python 干净环境打包验收（需先构建 dist/ 产物）
 .\scripts\verify_windows.ps1
 ```
 
 ```bash
-# 6. macOS 桌面端打包与校验（需在 macOS 宿主机或 CI macos-latest 运行，使用 desktop/src-tauri/tauri.macos.conf.json）
+# 7. macOS 本地自行构建（仅供 macOS 用户自行构建，不纳入官方发版流程；使用 desktop/src-tauri/tauri.macos.conf.json）
 ./scripts/build_macos.sh --target aarch64-apple-darwin   # 或 x86_64-apple-darwin
 bash -n scripts/build_macos.sh
 ```

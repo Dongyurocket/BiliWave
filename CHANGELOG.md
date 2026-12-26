@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **更新项目文档与发布策略说明（`ADR-004` 2026-12-26 修订）**：明确官方 GitHub Releases 仅发布 Windows 与 Android 产物，macOS 仅保留用户本地自行构建说明（同步更新 `README.md`、`AGENTS.md`、`doc/README.md`、`ADR-004` 与 `v3.3.2` Release Note）。
+
 ---
 
 ## [3.3.2] - 2026-12-26

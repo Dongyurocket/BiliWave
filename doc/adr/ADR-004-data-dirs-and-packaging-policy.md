@@ -27,6 +27,18 @@ v1.0.0 把数据写死在源码目录 `data/`，安装到 `C:\Program Files\` �
 ## 后果
 
 - `AppPaths` 必须从启动时解析 `RuntimeMode` 并注入核心，禁止在业务代码中写死 `data/` 路径。
-- 打包脚本需要分别产出 Windows NSIS / 便携 ZIP（在无 Python 干净环境验收落盘位置）与 macOS 双架构 `.dmg`（随包校验 `LICENSE`/`NOTICE`/`Info.plist` 与镜像完整性）。
+- 打包脚本分别产出 Windows NSIS / 便携 ZIP（在无 Python 干净环境验收落盘位置）与 Android 签名 APK，并保留 macOS 自建脚本供用户按需本地打包校验。
 - 缺失外部工具时功能降级为清晰提示，而不是启动失败或体积膨胀。
 - Windows / macOS / Android 三端可依据同一数据模型与路径语义实现导入导出互通。
+
+---
+
+## 2026-12-26 发布范围修订（macOS 转为仅用户自行构建）
+
+- **日期**：2026-12-26
+- **状态**：已生效（Accepted）
+
+自 `v3.3.2` 起，官方 GitHub Releases 发行范围收敛为 **Windows（`x64-setup.exe` 安装版 + `x64-portable.zip` 便携版）**与 **Android（`android-arm64.apk` 正式签名版）**，并汇总生成对应 `SHA256SUMS.txt` 与 `build-manifest.json`：
+
+1. **不纳入官方发布内容**：官方发布流程不再构建、触发或上传 macOS `.dmg` 资产。
+2. **保留用户自行构建能力**：仓库继续保留 `desktop/src-tauri/tauri.macos.conf.json`、`scripts/build_macos.sh` 及上述 macOS 数据目录、ad-hoc / Developer ID 双档位签名与 Gatekeeper 放行说明，供 macOS 用户在本地自行编译打包使用。
