@@ -21,7 +21,7 @@ BiliWave 桌面端与 Android 端跨平台仓库（纯 Rust + Kotlin + Web，零
 - **FFI `.so` 重编红线**：凡改动 `crates/biliwave-ffi`，必须同步重编 `android/app/src/main/jniLibs/` 下 `arm64-v8a` 与 `x86_64` 的 `libbiliwave_ffi.so`。
 - **测试隔离**：`crates/biliwave-server/tests/` 的契约与安全测试使用临时数据目录与离线桩，不读写仓库 `data/`、不访问公网。
 - **凭据脱敏**：`SESSDATA`、`bili_jct`、`DedeUserID`、`SessionToken` 只使用占位值进入日志、测试、文档与导出文件；严禁将正式 Keystore 密钥文件提交到仓库。
-- **发布范围边界（ADR-004 2026-12-26 修订）**：官方 GitHub Releases 仅发布 Windows（NSIS 安装版 / 绿色便携版）与 Android（签名 APK），**不将 macOS 纳入发布内容，发布流程中不触发也不执行 macOS 构建**；仓库仅保留 `scripts/build_macos.sh` 与 `desktop/src-tauri/tauri.macos.conf.json` 供 macOS 用户本地自行构建。
+- **发布范围与 CI 边界（ADR-004 2026-12-26 / 2026-12-28 修订）**：官方 GitHub Releases 仅发布 Windows（NSIS 安装版 / 绿色便携版）与 Android（签名 APK），**永久不将 macOS 纳入发布内容，且 GitHub Actions CI 与发布流程均不包含、不触发任何 macOS Runner 任务**（仅在常规脚本校验中执行 `bash -n scripts/build_macos.sh`）；仓库保留 `scripts/build_macos.sh`、`desktop/src-tauri/tauri.macos.conf.json`、`README.md` 与 Release Notes 中的本地自建说明，欢迎社区就 macOS 问题提交 Issue 或 PR。
 - 本地多 Workspace 开发可配置共享 `CARGO_TARGET_DIR` 环境变量减少重复构建产物。
 
 ## 常用检查命令

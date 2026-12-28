@@ -25,10 +25,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "20"
 
@@ -51,6 +51,12 @@ jobs:
               }
               Write-Host "[OK] AST parsed: $($s.Name)"
           }
+
+      - name: Validate shell scripts syntax
+        shell: bash
+        run: |
+          "$BASH" -n scripts/build_macos.sh
+          echo "[OK] Bash syntax: scripts/build_macos.sh"
 
       - name: Check Web JS syntax
         shell: powershell
@@ -119,7 +125,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -172,7 +178,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -202,56 +208,27 @@ jobs:
           fi
           echo "[OK] UniFFI Kotlin bindings match crates/biliwave-ffi."
 
-  macos-desktop-check:
-    name: macOS Rust Workspace, Tauri Desktop & Build Script
-    runs-on: macos-15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build (root workspace)
-        uses: Swatinem/rust-cache@v2
-
-      - name: Cache Rust build (desktop/src-tauri)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
-      - name: Validate macOS build script syntax
-        run: |
-          bash -n scripts/build_macos.sh
-
-      - name: Run root workspace check
-        run: |
-          cargo check --workspace
-
-      - name: Run root workspace tests (macOS path/credential/atomic 0600 coverage)
-        run: cargo test --workspace
-
-      - name: Run Tauri desktop shell tests
-        run: |
-          cargo test --manifest-path desktop/src-tauri/Cargo.toml
+  # Per ADR-004 (2026-12-28 revision), official releases and GitHub Actions CI no longer
+  # run macOS runner jobs; macOS users self-build locally via scripts/build_macos.sh
+  # (whose bash syntax is still verified in hygiene-and-versions above).
 
   android-jvm-and-lint:
     name: Android JVM Unit Tests, Lint & R8 Dry-Run
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-home-cache-cleanup: true
+          cache-cleanup: on-success
 
       - name: Run Android unit tests, Lint, and R8 Release dry-run
         working-directory: android
@@ -275,10 +252,10 @@ jobs:
     continue-on-error: true
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "20"
 
@@ -312,16 +289,41 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain with Android x86_64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Cache Rust build (Android x86_64 FFI)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-x86_64-ffi
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      # android/.gitignore excludes jniLibs/*.so, and UniffiCoreGateway disables JVM fallback
+      # on Android runtime. Build x86_64 libbiliwave_ffi.so so the emulator APK boots normally.
+      - name: Build libbiliwave_ffi.so (x86_64 for emulator)
+        run: |
+          cargo ndk --manifest-path crates/biliwave-ffi/Cargo.toml \
+            -t x86_64 \
+            -o android/app/src/main/jniLibs \
+            build --release
+          test -s android/app/src/main/jniLibs/x86_64/libbiliwave_ffi.so
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-cleanup: on-success
 
       - name: Enable KVM group perms
         run: |
@@ -336,7 +338,6 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_6
-          script: |
-            cd android
-            chmod +x gradlew
-            ./gradlew :app:connectedDebugAndroidTest --no-daemon
+          # android-emulator-runner splits multi-line `script` into separate `sh -c` calls;
+          # keep the directory change and Gradle invocation in a single command line.
+          script: cd android && chmod +x gradlew && ./gradlew :app:connectedDebugAndroidTest --no-daemon

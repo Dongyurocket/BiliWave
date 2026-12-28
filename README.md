@@ -14,7 +14,7 @@
 | Windows 便携版（`x64-portable.zip`） | 解压即用，内置 `portable.flag` | 程序同级 `./data` |
 | Android 客户端（`android-arm64.apk`） | Android `arm64-v8a` 设备 | 应用私有目录（支持导入/导出 `library.json`） |
 
-> **macOS 说明（仅支持用户自行构建）**：当前官方 GitHub Releases **不提供**预构建 macOS 安装包（macOS 不纳入官方发布资产）。仓库保留完整的 macOS 桌面适配与打包脚本，macOS 12.0+（Apple Silicon / Intel）用户请参考下方「[macOS 本地自行构建](#macos-本地自行构建)」在本地自行编译打包；数据目录默认位于 `~/Library/Application Support/BiliWave`（缓存位于 `~/Library/Caches/BiliWave/cache`；在 `BiliWave.app` 同级目录放置空文件 `portable.flag` 可启用 `./data` 便携模式）。
+> **macOS 说明（仅支持用户自行构建）**：官方 GitHub Releases **不再发布**预构建 macOS 安装包，也不再通过 GitHub Actions 运行 macOS 构建或检查。仓库保留完整的 macOS 桌面适配与打包脚本，macOS 12.0+（Apple Silicon / Intel）用户请参考下方「[macOS 本地自行构建](#macos-本地自行构建)」在本地自行编译打包；数据目录默认位于 `~/Library/Application Support/BiliWave`（缓存位于 `~/Library/Caches/BiliWave/cache`；在 `BiliWave.app` 同级目录放置空文件 `portable.flag` 可启用 `./data` 便携模式）。如在 macOS 构建或使用过程中发现问题，欢迎提交 [GitHub Issues](https://github.com/Dongyurocket/BiliWave/issues) 或直接提交 [Pull Request](https://github.com/Dongyurocket/BiliWave/pulls)，维护者会跟进修复。
 
 > **Android 升级提示**：自 `v2.1.0` 起启用正式 Release Keystore 签名；从 `v2.0.x` 升级前请先在设置中导出 `library.json` 备份，卸载旧版并安装新版后导入恢复。
 
@@ -52,7 +52,7 @@ node tests/web/e2e_desktop_smoke.mjs  # 离线无头浏览器 CDP 冒烟测试
 
 ### macOS 本地自行构建
 
-官方 Release 不包含 macOS 预构建产物，macOS 用户可在本地 Mac 上按以下步骤自行构建 `.app` 与 `.dmg`：
+官方 Release 不再发布 macOS 预构建产物，也不再通过 GitHub Actions 运行 macOS 构建或检查；macOS 用户可在本地 Mac 上按以下步骤自行构建 `.app` 与 `.dmg`：
 
 1. **准备环境**：macOS 12.0+、Xcode Command Line Tools（`xcode-select --install`）、Rust 稳定版（`rustup`）、Node.js 20+、`python3`（供打包脚本校验版本号与 `Info.plist`）。
 2. **克隆源码并构建**：
@@ -74,6 +74,7 @@ node tests/web/e2e_desktop_smoke.mjs  # 离线无头浏览器 CDP 冒烟测试
      ```bash
      xattr -dr com.apple.quarantine /Applications/BiliWave.app
      ```
+4. **问题反馈与贡献**：如果在 macOS 构建或使用过程中发现问题，欢迎提交 [GitHub Issues](https://github.com/Dongyurocket/BiliWave/issues) 或直接提交 [Pull Request](https://github.com/Dongyurocket/BiliWave/pulls)，维护者会跟进修复。
 
 > 应用运行态与 Windows / Android 构建零 Python 依赖（纯 Rust + Kotlin + Web）；38 条路由契约与 `library.json` v1 默认结构由 `crates/biliwave-server/tests/fixtures/routes_snapshot.json` 与 `cargo test --workspace` 持续守护。
 

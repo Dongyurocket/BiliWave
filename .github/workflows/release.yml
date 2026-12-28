@@ -12,15 +12,6 @@ on:
         description: "Optional release tag override (e.g. v2.1.0)"
         required: false
         default: ""
-      macos_only:
-        description: "Only run macOS dual-arch DMG build jobs (skip Windows/Android/publish)"
-        required: false
-        type: boolean
-        default: false
-      macos_runner:
-        description: "macOS runner label (e.g. macos-15, macos-26, macos-15-intel, macos-latest)"
-        required: false
-        default: "macos-15"
 
 permissions:
   contents: write
@@ -34,7 +25,7 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Resolve version and validate manifests
         id: resolve
@@ -54,11 +45,10 @@ jobs:
   build-windows:
     name: Build Windows (NSIS + Portable)
     needs: verify-version
-    if: ${{ !inputs.macos_only }}
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -69,7 +59,7 @@ jobs:
           workspaces: desktop/src-tauri
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "20"
           cache: "npm"
@@ -125,7 +115,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: windows-artifacts
           path: |
@@ -134,107 +124,15 @@ jobs:
             dist/build-manifest.json
           if-no-files-found: error
 
-  build-macos:
-    name: Build macOS (${{ matrix.arch_label }})
-    needs: verify-version
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch_label: aarch64
-          - target: x86_64-apple-darwin
-            arch_label: x64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain (${{ matrix.target }})
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Rust build (desktop/src-tauri)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-          key: ${{ matrix.target }}
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
-          cache-dependency-path: desktop/package-lock.json
-
-      - name: Install desktop dependencies
-        working-directory: desktop
-        run: npm ci
-
-      - name: Import Apple Developer signing certificate (optional)
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
-            echo "[macos] APPLE_CERTIFICATE secret not configured; proceeding with ad-hoc signing (D-03 Option A)."
-            exit 0
-          fi
-          if [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
-            echo "::error::APPLE_CERTIFICATE is set but APPLE_CERTIFICATE_PASSWORD is missing."
-            exit 1
-          fi
-          CERT_PATH="$RUNNER_TEMP/biliwave-signing-cert.p12"
-          KEYCHAIN_PATH="$RUNNER_TEMP/biliwave-signing.keychain-db"
-          KC_PASS="${KEYCHAIN_PASSWORD:-biliwave-ci-temp-keychain}"
-          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
-          chmod 600 "$CERT_PATH"
-          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN_PATH"
-          echo "BILIWAVE_MACOS_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-
-      - name: Build and package macOS DMG (${{ matrix.arch_label }})
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          chmod +x scripts/build_macos.sh
-          ./scripts/build_macos.sh --target "${{ matrix.target }}" --output-dir dist
-
-      - name: Clean up temporary Apple signing materials
-        if: always()
-        run: |
-          rm -f "$RUNNER_TEMP/biliwave-signing-cert.p12"
-          if [ -n "${BILIWAVE_MACOS_KEYCHAIN:-}" ] && [ -f "$BILIWAVE_MACOS_KEYCHAIN" ]; then
-            security delete-keychain "$BILIWAVE_MACOS_KEYCHAIN" || true
-          fi
-
-      - name: Upload macOS artifacts (${{ matrix.arch_label }})
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-artifacts-${{ matrix.arch_label }}
-          path: |
-            dist/BiliWave_${{ needs.verify-version.outputs.version }}_macos-${{ matrix.arch_label }}.dmg
-            dist/build-manifest-macos-${{ matrix.arch_label }}.json
-          if-no-files-found: error
-
+  # Per ADR-004 (2026-12-28 revision), official GitHub Releases and GitHub Actions CI
+  # cover Windows + Android only; macOS remains user self-build via scripts/build_macos.sh.
   build-android:
     name: Build Android (Signed Release APK)
     needs: verify-version
-    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust toolchain with Android ARM64 target
         uses: dtolnay/rust-toolchain@stable
@@ -248,13 +146,15 @@ jobs:
         run: cargo install cargo-ndk --locked
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-cleanup: on-success
 
       - name: Build libbiliwave_ffi.so (arm64-v8a)
         run: |
@@ -337,7 +237,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/biliwave-release.jks"
 
       - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: android-artifacts
           path: dist/BiliWave_${{ needs.verify-version.outputs.version }}_android-arm64.apk
@@ -345,28 +245,20 @@ jobs:
 
   publish-release:
     name: Generate Unified SHA256SUMS & Publish Release
-    needs: [verify-version, build-windows, build-macos, build-android]
-    if: ${{ !inputs.macos_only }}
+    needs: [verify-version, build-windows, build-android]
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: windows-artifacts
           path: dist
 
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: macos-artifacts-*
-          merge-multiple: true
-          path: dist
-
       - name: Download Android artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: android-artifacts
           path: dist
@@ -378,25 +270,43 @@ jobs:
           Get-Content -LiteralPath dist\SHA256SUMS.txt
 
       - name: Upload unified release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: biliwave-release-${{ needs.verify-version.outputs.version }}
           path: dist/*
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: BiliWave v${{ needs.verify-version.outputs.version }}
           generate_release_notes: true
+          body: |
+            ### 发行包说明（Windows & Android）
+            - `BiliWave_${{ needs.verify-version.outputs.version }}_x64-setup.exe`：Windows 安装版（数据位于 `%APPDATA%\BiliWave`，缓存位于 `%LOCALAPPDATA%\BiliWave\cache`）
+            - `BiliWave_${{ needs.verify-version.outputs.version }}_x64-portable.zip`：Windows 绿色便携版（解压即用，内置 `portable.flag`，数据存放在同级 `./data`）
+            - `BiliWave_${{ needs.verify-version.outputs.version }}_android-arm64.apk`：Android `arm64-v8a` 正式签名版客户端
+            - `SHA256SUMS.txt` / `build-manifest.json`：发行包 SHA-256 校验值与构建清单
+
+            ### macOS 用户自行构建说明
+            官方 GitHub Releases **不再提供**预构建 macOS 安装包，也不再通过 GitHub Actions 执行 macOS 构建或检查。macOS 12.0+（Apple Silicon / Intel）用户请检出对应版本标签后在本地自行构建：
+
+            ```bash
+            git clone https://github.com/Dongyurocket/BiliWave.git
+            cd BiliWave
+            git checkout ${{ inputs.tag || github.ref_name }}
+            ./scripts/build_macos.sh
+            ```
+
+            首次打开如遇 Gatekeeper 提示，请执行 `xattr -dr com.apple.quarantine /Applications/BiliWave.app`（完整环境准备与跨架构参数见 [README.md](https://github.com/Dongyurocket/BiliWave/blob/${{ inputs.tag || github.ref_name }}/README.md#macos-%E6%9C%AC%E5%9C%B0%E8%87%AA%E8%A1%8C%E6%9E%84%E5%BB%BA)）。
+
+            > 如果在 macOS 构建或使用过程中发现问题，欢迎提交 [Issue](https://github.com/Dongyurocket/BiliWave/issues) 或直接提 [Pull Request](https://github.com/Dongyurocket/BiliWave/pulls)，维护者会跟进修复。
+
+            ---
           files: |
             dist/BiliWave_${{ needs.verify-version.outputs.version }}_x64-setup.exe
             dist/BiliWave_${{ needs.verify-version.outputs.version }}_x64-portable.zip
-            dist/BiliWave_${{ needs.verify-version.outputs.version }}_macos-aarch64.dmg
-            dist/BiliWave_${{ needs.verify-version.outputs.version }}_macos-x64.dmg
             dist/BiliWave_${{ needs.verify-version.outputs.version }}_android-arm64.apk
             dist/SHA256SUMS.txt
             dist/build-manifest.json
-            dist/build-manifest-macos-aarch64.json
-            dist/build-manifest-macos-x64.json

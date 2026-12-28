@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### Fixed
+- **修复每周定时 CI 中 Android 模拟器仪器回归测试（`android-instrumentation-regression`）失败**：
+  - 将 `reactivecircus/android-emulator-runner@v2` 的多行 `script` 收口为单行 `cd android && chmod +x gradlew && ./gradlew :app:connectedDebugAndroidTest --no-daemon`，避免按行拆分 `sh -c` 导致 `cd android` 失效、找不到 `gradlew`。
+  - 在启动模拟器前补充 `x86_64-linux-android` 目标的 `cargo ndk` 交叉编译步骤，产出 `android/app/src/main/jniLibs/x86_64/libbiliwave_ffi.so`，避免因 `jniLibs/` 未入库且 Android 运行时禁降级导致冷启动报错。
+
+### Changed
+- **彻底移除 GitHub Actions 上的 macOS Runner 任务并固化 Release Note 自建指引（`ADR-004` 2026-12-28 修订）**：
+  - 从 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 彻底移除 macOS 构建/检查 Job 与相关输入参数，仅在常规脚本检查中保留 `bash -n scripts/build_macos.sh` 静态语法校验。
+  - 在 `.github/workflows/release.yml` 的自动发布正文中固化 Windows/Android 发行包说明、macOS 本地自行构建步骤及 Issue/PR 反馈指引，并同步更新 `README.md`、`AGENTS.md` 与 `ADR-004`。
+  - 升级 CI 与 Release 工作流中的 GitHub Actions（`checkout@v6`、`setup-node@v6`、`setup-java@v5`、`setup-gradle@v6` + `cache-cleanup: on-success`、`upload-artifact@v6`、`download-artifact@v7`、`action-gh-release@v3`）至 Node 24 原生版本，消除平台弃用警告。
+
 ---
 
 ## [3.3.3] - 2026-12-26
