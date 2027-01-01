@@ -1,12 +1,12 @@
 # BiliWave 全端架构、单端交互体验、视觉外观与开源署名合规改进计划
 
-- **状态**：方案已确认（DEC-01~DEC-07 全部按推荐方案执行），**Batch 0–Batch 5 及方案 A 全端品牌图标已全部验收通过**（改动保留在工作区待维护者审查提交）
+- **状态**：方案已确认（DEC-01~DEC-07 全部按推荐方案执行），**Batch 0–Batch 5 及方案 A 全端品牌图标已全部验收通过**（历史归档；项目脱离 fork 后，现行文案与声明已按独立项目口径收口，仅保留致谢与必要的 MIT 署名，详见根目录 `LICENSE`、`NOTICE`、`README.md` 及各端关于页）
 - **审阅日期**：`2026-12-22`
 - **基准提交**：`740d3d4`（对照初始开源基线 `f6492fa` / `v1.0.0`）
 - **适用仓库**：[`Dongyurocket/BiliWave`](https://github.com/Dongyurocket/BiliWave)（路线 B 跨平台重构：共享 Rust 核心 `biliwave-core` + Windows Tauri v2 桌面端 + Android 原生客户端）
 - **审阅范围与核心诉求**：
   1. **架构与功能全面诊断**：深度审阅 `crates/biliwave-core`、`crates/biliwave-server`、`crates/biliwave-ffi`、`server.py` 契约基线、`desktop/`、`web/`、`android/` 及构建/测试/文档体系。
-  2. **开源许可证与署名合规**：严格延续原项目 **MIT License**，明确致谢原作者（`sunyiming122-ai` / B 站 `极其极其极其Cat`），并规范补充当前维护者 GitHub 署名（`Dongyurocket` / `https://github.com/Dongyurocket/BiliWave`）与各端分发合规载体。
+  2. **开源许可证与署名合规**：遵循 **MIT License** 保留原版权声明并追加维护者版权行，保留对早期开源项目作者（`sunyiming122-ai` / B 站 `极其极其极其Cat`）的致谢，并规范各端分发包的 `LICENSE`/`NOTICE` 携带与反馈入口。
   3. **各版本单端内部深度审阅**：聚焦每个版本自身的交互能力、交互逻辑、代码架构、视觉外观、响应式与系统级原生体验（不涉及多端跨设备通信或同步）。
 
 ---
@@ -217,80 +217,9 @@ MIT License 原文第 12–13 行规定了唯一强制义务：
 | 17 | `server.py:1-11` & `launcher.cs:1-10` | 原 v1.0.0 代码，无文件头版权行 | 按 `AGENTS.md` 与 `ADR-002` **保持只读基线不动**；未来归档 `legacy/` 时保持原貌 | 遵守仓库基线冻结纪律 |
 | 18 | `doc/plan/2026-12-21-desktop-exe-plan.md:5` & `doc/changes/2026-12-22-route-b-v2-delivery.md:1-6` | 仅写“基于 `v1.0.0` / commit `f6492fa`”，未显式写原作者与维护者 | 在文档元信息行补充原作者致谢（`sunyiming122-ai` / `极其极其极其Cat`）与维护仓库（`Dongyurocket/BiliWave`） | 保持项目文档体系署名一致 |
 
-### 2.4 可直接复制使用的标准文本模板
+### 2.4 现行开源署名与致谢模板（脱离 fork 后收口）
 
-#### 模板 A：`LICENSE`（保留原第 3 行与第 5–21 行一字不改，仅追加第 4 行）
-
-```text
-MIT License
-
-Copyright (c) 2026 BiliWave Contributors
-Copyright (c) 2026 Dongyurocket
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-#### 模板 B：`NOTICE`（新增于仓库根目录，随 Windows / Android 打包分发）
-
-```text
-BiliWave
-Copyright (c) 2026 BiliWave Contributors
-Copyright (c) 2026 Dongyurocket
-
-Original Project Attribution:
-This project is a cross-platform rewrite and derivative work based on BiliWave v1.0.0,
-originally created by sunyiming122-ai (Bilibili: 极其极其极其Cat, https://space.bilibili.com/512412890),
-distributed under the MIT License.
-
-Current Maintainer (v2.0+ Shared Rust Core, Windows Tauri Desktop & Android Native Client):
-Dongyurocket — https://github.com/Dongyurocket/BiliWave
-
-Key Open-Source Components:
-- Rust Core & Local Server: tokio, axum, reqwest, rustls, uniffi
-- Windows Desktop Shell: Tauri v2 (WebView2)
-- Android Native Client: Jetpack Compose, AndroidX Media3 (ExoPlayer), ZXing, Kotlinx Serialization
-
-License:
-This software continues to be distributed under the MIT License. See LICENSE for the full text.
-```
-
-#### 模板 C：`README.md`「致谢与维护说明」与「开源协议」章节
-
-```markdown
-## 致谢与维护说明
-
-- **原作者致谢**：本项目基于 **BiliWave v1.0.0** 进行跨平台二次开发与架构重构，衷心感谢原作者 **sunyiming122-ai**（B 站：[极其极其极其Cat](https://space.bilibili.com/512412890)）创造了出色的 Apple 液态玻璃交互体验与原版前端及解析设计。
-- **当前维护者**：v2.0+ 共享 Rust 业务核心（`biliwave-core`）、Windows 独立桌面端（Tauri v2）及 Android 原生客户端（Jetpack Compose + Media3）由 [@Dongyurocket](https://github.com/Dongyurocket) 在 [Dongyurocket/BiliWave](https://github.com/Dongyurocket/BiliWave) 持续维护。
-- **问题反馈**：使用 v2.x Windows 或 Android 版本遇到的问题与功能建议，请前往 [GitHub Issues](https://github.com/Dongyurocket/BiliWave/issues) 反馈，请勿就二开重构版本问题打扰原作者。
-
-## 开源协议
-
-本项目严格延续原项目开源授权，基于 [MIT License](LICENSE) 开源（完整版权与致谢声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。仅供个人学习与本地听歌使用，请尊重音乐创作者与平台版权。
-```
-
-#### 模板 D：桌面 / Web 与 Android「关于 BiliWave」统一信息架构
-
-两端采用一致的 4 段式结构，避免不同版本口径割裂：
-1. **应用与版本**：`BiliWave v2.x.x`（桌面端来自 `/api/health` 的 `appVersion` 或 Tauri `getVersion()`；Android 来自 `BuildConfig.VERSION_NAME` + 核心版本号）。
-2. **当前维护者（v2.x 跨平台版）**：`维护者：Dongyurocket` → 点击跳转 `https://github.com/Dongyurocket/BiliWave`；反馈入口：`提交问题与建议（GitHub Issues）` → `https://github.com/Dongyurocket/BiliWave/issues`。
-3. **原作者致谢（v1.0.0 原作）**：`基于 BiliWave v1.0.0 重构，致谢原作者 sunyiming122-ai（B 站：极其极其极其Cat）` → 点击跳转 `https://space.bilibili.com/512412890`。
-4. **开源许可**：`本软件遵循 MIT License 开源` → 提供「查看开源许可与致谢（LICENSE / NOTICE）」折叠区或弹窗，离线直接展示完整文本。
+> 注：本仓库脱离 fork 后，不再在对外描述、说明文档和关于页中突出「二次开发 / 派生重构」等关系描述，仅保留 MIT 强制版权声明、项目维护署名与简洁致谢；现行文本以根目录 [`LICENSE`](../../LICENSE)、[`NOTICE`](../../NOTICE)、[`README.md`](../../README.md) 以及桌面端 `web/index.html`、Android 端 `SettingsScreen.kt` 为准。
 
 ### 2.5 包标识（`identifier` / `applicationId`）与 Git 提交身份建议
 

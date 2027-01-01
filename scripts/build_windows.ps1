@@ -204,10 +204,10 @@ try {
         "- Windows 10/11 (x64) with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).",
         "- Optional external yt-dlp.exe path can be configured in Settings if needed.",
         "",
-        "Attribution & Open-Source License:",
-        "- Current Maintainer (v2.x): Dongyurocket (https://github.com/Dongyurocket/BiliWave)",
+        "Acknowledgments & Open-Source License:",
+        "- Project & Maintainer: Dongyurocket (https://github.com/Dongyurocket/BiliWave)",
         "- Issues & Feedback: https://github.com/Dongyurocket/BiliWave/issues",
-        "- Original Project Attribution: Based on BiliWave v1.0.0 by sunyiming122-ai (Bilibili: 极其极其极其Cat, https://space.bilibili.com/512412890).",
+        "- Acknowledgments: Thanks to sunyiming122-ai (Bilibili: 极其极其极其Cat, https://space.bilibili.com/512412890) for the early BiliWave v1.0.0 open-source release (MIT).",
         "- Distributed under the MIT License. See bundled LICENSE and NOTICE files for full terms."
     )
     Write-Utf8NoBom -Path (Join-Path $StageDir "README-portable.txt") -Content (($ReadmeLines -join "`r`n") + "`r`n")

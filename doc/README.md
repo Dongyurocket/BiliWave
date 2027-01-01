@@ -7,7 +7,7 @@
 - [README.md](../README.md) — 面向普通用户的下载指南、核心特性、仓库结构、构建命令与开源归属
 - [AGENTS.md](../AGENTS.md) — 面向 AI 协作者的架构边界、红线约束与全量验证命令
 - [GLOSSARY.md](../GLOSSARY.md) — Windows / macOS / Android 跨端共享领域术语表（含三列表与 4 态播放模式定义）
-- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录（`v1.0.0` → `v3.3.2` → `[Unreleased]`）
+- [CHANGELOG.md](../CHANGELOG.md) — 标准版本演进记录
 
 ## 架构决策（ADR）与交付记录
 
@@ -54,7 +54,7 @@
 - [2026-12-22-toast-updater-and-docs-plan.md](plan/2026-12-22-toast-updater-and-docs-plan.md) — Android 轻量提示胶囊重塑、双端应用内检查更新与人机友好文档精简方案（Batch U1–U4 已验收）
 
 - [2026-12-22-settings-ux-and-queue-playback-model-plan.md](plan/2026-12-22-settings-ux-and-queue-playback-model-plan.md) — 设置页心智减负与「曲库 / 歌单 / 播放队列」及 4 态循环随机体系优化方案（Batch P1–P4 已验收）
-- [2026-12-22-architecture-ux-attribution-improvement-plan.md](plan/2026-12-22-architecture-ux-attribution-improvement-plan.md) — 全端架构、单端交互体验、视觉外观与开源署名合规改进计划（Batch 0–5 及品牌图标已验收）
+- [2026-12-22-architecture-ux-attribution-improvement-plan.md](plan/2026-12-22-architecture-ux-attribution-improvement-plan.md) — 全端架构、单端交互体验、视觉外观与开源合规改进计划（Batch 0–5 及品牌图标已验收；脱离 fork 后相关描述已收口为致谢与必要 MIT 署名）
 - [2026-12-21-desktop-exe-plan.md](plan/2026-12-21-desktop-exe-plan.md) — 独立桌面应用（`.exe`）与 Android 端跨平台重构计划（路线 B Phase 0–5 已验收）
 
 ## 维护约定

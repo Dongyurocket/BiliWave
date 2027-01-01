@@ -245,9 +245,9 @@ internal object SettingsCopy {
     const val GITHUB_REPO_URL = "https://github.com/Dongyurocket/BiliWave"
     const val GITHUB_ISSUES_URL = "https://github.com/Dongyurocket/BiliWave/issues"
     const val ORIGINAL_AUTHOR_BILI_URL = "https://space.bilibili.com/512412890"
-    const val MAINTAINER_COPY = "当前维护者（v3.x 跨平台重构）：Dongyurocket。使用中遇到问题或功能建议，欢迎在 GitHub Issues 反馈。"
-    const val ORIGINAL_AUTHOR_COPY = "原作者致谢：基于 BiliWave v1.0.0 重构，衷心感谢原作者 sunyiming122-ai（B 站：极其极其极其Cat）。"
-    const val MIT_COPYRIGHT_COPY = "开源协议：本项目严格延续 MIT License 开源（Copyright (c) 2026 BiliWave Contributors & Dongyurocket）。"
+    const val MAINTAINER_COPY = "由 Dongyurocket 维护。使用中遇到问题或功能建议，欢迎在 GitHub Issues 反馈。"
+    const val ORIGINAL_AUTHOR_COPY = "致谢：感谢 sunyiming122-ai（B 站：极其极其极其Cat）的早期开源项目 BiliWave v1.0.0（MIT）。"
+    const val MIT_COPYRIGHT_COPY = "开源协议：本项目基于 MIT License 开源（Copyright (c) 2026 BiliWave Contributors & Dongyurocket）。"
     const val LICENSE_ASSET_NAME = "LICENSE"
     const val NOTICE_ASSET_NAME = "NOTICE"
 
@@ -1934,8 +1934,8 @@ private fun SettingsScreenContent(
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SettingNavigationRow(
-                            title = "原作者 B 站主页",
-                            subtitle = "致谢 sunyiming122-ai（极其极其极其Cat）",
+                            title = "致谢 · 极其极其极其Cat",
+                            subtitle = "sunyiming122-ai（早期项目 BiliWave v1.0.0）",
                             trailingTag = "致谢",
                             onClick = { openExternalUrl(SettingsCopy.ORIGINAL_AUTHOR_BILI_URL) },
                         )

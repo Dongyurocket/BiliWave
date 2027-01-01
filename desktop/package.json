@@ -2,7 +2,7 @@
   "name": "biliwave-desktop",
   "version": "3.3.3",
   "private": true,
-  "description": "BiliWave Windows Tauri v2 desktop shell",
+  "description": "BiliWave Windows and macOS Tauri v2 desktop shell",
   "license": "MIT",
   "author": "Dongyurocket",
   "homepage": "https://github.com/Dongyurocket/BiliWave",

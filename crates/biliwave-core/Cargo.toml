@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "BiliWave 双端共享核心（纯 Rust，无平台 GUI 依赖）"
+description = "BiliWave 跨平台共享核心（纯 Rust，无平台 GUI 依赖）"
 
 [dependencies]
 md5 = "0.7"

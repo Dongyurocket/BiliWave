@@ -1,33 +1,33 @@
 # BiliWave 领域术语表
 
-本表统一 Windows 桌面端与 Android 端共享的领域语言。定义只描述概念本身，架构取舍见 `doc/adr/`。
+本表统一 Windows、macOS 与 Android 三端共享的领域语言。定义只描述概念本身，架构取舍见 `doc/adr/`。
 
 ## 架构与契约
 
 **BiliWaveCore**：
-双端共享的纯 Rust 业务核心，承载 WBI 签名、B 站接口解析、歌词、曲库、缓存与凭据抽象，不依赖平台 GUI。
+三端共享的纯 Rust 业务核心，承载 WBI 签名、B 站接口解析、歌词、曲库、缓存、凭据抽象与更新校验，不依赖平台 GUI。
 _所属模块_：`crates/biliwave-core`
 
 **BiliWaveServer**：
-Windows 端进程内本地 HTTP 服务，向 `web/` 前端提供兼容 v1 的 `/api/*` 路由与媒体流代理，仅绑定回环地址。
+桌面端（Windows / macOS）进程内本地 HTTP 服务，向 `web/` 前端提供冻结的 38 条 `/api/*` 路由与媒体流代理，仅绑定回环地址。
 _所属模块_：`crates/biliwave-server`
 
 **ContractBaseline**：
-由原 `server.py` 冻结的 v1 行为基线，包含 38 条路由集合、`library.json` v1 默认结构与纯函数行为，用于迁移期 Python 与 Rust 双跑对照。
-_所属模块_：`server.py`、`tests/contract/`
+冻结的 API 与曲库契约基线，包含 38 条路由集合、`library.json` v1 默认结构与核心纯函数行为，由 Rust 集成测试持续守护。
+_所属模块_：`crates/biliwave-server/tests/fixtures/routes_snapshot.json`、`crates/biliwave-server/tests/`
 
 ## 曲库与播放
 
 **Track**：
 曲库中一条可播放的音乐条目，记录来源（B 站或本地）、标题、歌手、封面、时长、来源链接与标识、收藏与裁剪点等元数据。
-_所属模块_：`biliwave-core`（曲库领域）、`server.py`
+_所属模块_：`biliwave-core`（曲库领域）
 
 **Collection（合集）**：
 曲库内对同源多集内容（同一 `bvid` 下 ≥ 2 条多 P 分集、同一视频的拆章切片 `isChapter == true`，或带显式 `collectionId` 的系列条目）的自动视图聚合单元，零新增 `library.json` 顶层字段。在曲库中默认折叠为单张可展开合集卡，内部锁定按集正序排列（支持正/倒序切换与客户端本地断点续播），区别于用户跨曲目手工策划的「歌单（Playlist）」。
 _所属模块_：`biliwave-core`（曲库领域）、`biliwave-ffi`、`android/`、`web/`
 
 **Playlist（歌单）**：
-持久化保存在 `library.json` 中的主题曲目引用集合，由 `id`、`name`、`trackIds`、`createdAt` 与可选的歌单级默认播放模式 `defaultPlayMode` 组成，不拥有曲目本身（移出曲目或删除歌单绝不删除曲库原曲目）。Windows 桌面端与 Android 端统一使用「**曲库 / 歌单 / 播放队列**」三层术语，全面停用易与播放队列混淆的「播放列表」。
+持久化保存在 `library.json` 中的主题曲目引用集合，由 `id`、`name`、`trackIds`、`createdAt` 与可选的歌单级默认播放模式 `defaultPlayMode` 组成，不拥有曲目本身（移出曲目或删除歌单绝不删除曲库原曲目）。桌面端（Windows / macOS）与 Android 端统一使用「**曲库 / 歌单 / 播放队列**」三层术语，全面停用易与播放队列混淆的「播放列表」。
 _所属模块_：`biliwave-core`（曲库领域）、`biliwave-server`、`biliwave-ffi`、`web/`、`android/`
 
 **PlayQueue（播放队列）**：
@@ -40,11 +40,11 @@ _所属模块_：`crates/biliwave-core`（`library`）、`biliwave-ffi`、`biliw
 
 **LibraryStore**：
 曲库持久化文档的拥有者，负责曲目、歌单与设置的加载、默认值合并、损坏备份与原子保存。
-_所属模块_：`crates/biliwave-core/src/library.rs`（v1 只读基线对照见 `server.py`）
+_所属模块_：`crates/biliwave-core/src/library.rs`
 
 **LibraryV1**：
-版本号为 `1` 的 `library.json` 文档契约，顶层由 `version`、`tracks`、`playlists`、`settings` 构成，向前兼容 v1.0.0 用户数据。
-_所属模块_：`crates/biliwave-core`（`library`）、`tests/contract/`
+版本号为 `1` 的 `library.json` 文档契约，顶层由 `version`、`tracks`、`playlists`、`settings` 构成，保持向前兼容。
+_所属模块_：`crates/biliwave-core`（`library`）、`crates/biliwave-server/tests/fixtures/routes_snapshot.json`
 
 **StreamTier**：
 针对单一曲目的音视频流质量档位，标识 B 站 DASH 响应中的音频或视频清晰度与编码选择（如 Hi-Res、Dolby、1080P AVC）。

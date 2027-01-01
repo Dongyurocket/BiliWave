@@ -2,7 +2,7 @@
 
 - **状态**：已接受（Accepted）
 - **日期**：2026-12-22（2026-12-24 修订：补充 macOS 凭据接缝决策 D-01）
-- **关联**：[桌面与安卓二次开发计划 v2.0](../plan/2026-12-21-desktop-exe-plan.md)、[合作者成果合并吸收与 macOS 正式版发布计划](../plan/2026-12-24-collaborator-merge-and-macos-release-plan.md)
+- **关联**：[桌面与安卓跨平台架构计划 v2.0](../plan/2026-12-21-desktop-exe-plan.md)、[合作者成果合并吸收与 macOS 正式版发布计划](../plan/2026-12-24-collaborator-merge-and-macos-release-plan.md)
 
 ## 背景
 

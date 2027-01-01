@@ -1,8 +1,8 @@
-# BiliWave 独立桌面应用（`.exe`）与安卓端跨端二次开发计划方案
+# BiliWave 独立桌面应用（`.exe`）与安卓端跨平台架构计划方案
 
 - **文档版本**：v2.0（2026-12-22 修订：拍板采用**路线 B —— 共享 Rust 核心 `biliwave-core` + Windows Tauri v2 + Android Kotlin/Compose/Media3**）
 - **文档状态**：**Phase 0–5 全部完成并验收通过**（2026-12-22）；详细实测数据与产物校验见 [2026-12-22-route-b-v2-delivery.md](../changes/2026-12-22-route-b-v2-delivery.md)；原 `server.py` 与 `launcher.cs` 保持只读未改
-- **适用仓库**：[`Dongyurocket/BiliWave`](https://github.com/Dongyurocket/BiliWave)（基于原作者 `sunyiming122-ai` / B 站 `极其极其极其Cat` 发布的 `v1.0.0` / commit `f6492fa` 进行路线 B 跨平台重构）
+- **适用仓库**：[`Dongyurocket/BiliWave`](https://github.com/Dongyurocket/BiliWave)（采用路线 B 跨平台架构；致谢早期 v1.0.0 开源作者 `sunyiming122-ai` / B 站 `极其极其极其Cat`）
 - **核心目标**：
   1. **近期主目标（Windows 桌面版）**：交付**免装 Python、双击 `.exe` 直接运行、体量 <10 MB、生命周期完全闭环**的轻量独立 Windows 桌面应用。
   2. **中长期目标（Android 原生版）**：复用同一套 Rust 业务核心 `biliwave-core`，交付支持**后台不断流、锁屏播控、蓝牙切歌与来电焦点管理**的原生 Android 听歌客户端（`.apk`）。

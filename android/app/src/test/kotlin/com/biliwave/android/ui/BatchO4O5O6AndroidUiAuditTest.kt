@@ -259,9 +259,11 @@ class BatchO4O5O6AndroidUiAuditTest {
     }
 
     @Test
-    fun settingsAboutCopyUpdatedToV3xAndInlineErrorStateTransitionsClearCleanly() {
-        assertTrue(SettingsCopy.MAINTAINER_COPY.contains("v3.x"))
+    fun settingsAboutCopyUsesStandaloneAttributionAndInlineErrorStateTransitionsClearCleanly() {
+        assertTrue(SettingsCopy.MAINTAINER_COPY.contains("Dongyurocket"))
         assertFalse(SettingsCopy.MAINTAINER_COPY.contains("v2.x"))
+        assertFalse(SettingsCopy.MAINTAINER_COPY.contains("当前维护者"))
+        assertFalse(SettingsCopy.MAINTAINER_COPY.contains("跨平台重构"))
 
         val dirtyImport = BiliWaveUiState(importErrorMessage = "解析失败：无效链接")
         val openedImport = BiliWaveViewModel.stateAfterOpenImportDialog(dirtyImport)

@@ -13,7 +13,7 @@ exclude = [
 version = "3.3.3"
 edition = "2021"
 license = "MIT"
-authors = ["BiliWave Contributors", "Dongyurocket"]
+authors = ["Dongyurocket", "BiliWave Contributors"]
 repository = "https://github.com/Dongyurocket/BiliWave"
 
 [profile.release]

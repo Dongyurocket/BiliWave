@@ -10,6 +10,7 @@
   - 在启动模拟器前补充 `x86_64-linux-android` 目标的 `cargo ndk` 交叉编译步骤，产出 `android/app/src/main/jniLibs/x86_64/libbiliwave_ffi.so`，避免因 `jniLibs/` 未入库且 Android 运行时禁降级导致冷启动报错。
 
 ### Changed
+- **脱离 fork 后的项目描述与文档清理**：清理 `README.md`、`NOTICE`（含 Android 资产同步）、桌面端与 Android 端「关于 BiliWave」面板、便携版打包说明、`GLOSSARY.md`、`doc/` 及包清单中的 fork / 二次开发表述，完整保留 MIT License 版权声明、维护署名与早期项目致谢。
 - **彻底移除 GitHub Actions 上的 macOS Runner 任务并固化 Release Note 自建指引（`ADR-004` 2026-12-28 修订）**：
   - 从 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 彻底移除 macOS 构建/检查 Job 与相关输入参数，仅在常规脚本检查中保留 `bash -n scripts/build_macos.sh` 静态语法校验。
   - 在 `.github/workflows/release.yml` 的自动发布正文中固化 Windows/Android 发行包说明、macOS 本地自行构建步骤及 Issue/PR 反馈指引，并同步更新 `README.md`、`AGENTS.md` 与 `ADR-004`。
@@ -385,7 +386,7 @@
 
 ### Added
 - **开源合规与署名体系（Batch 0）**：
-  - 根目录新增 `NOTICE` 文件，明晰原作者（`sunyiming122-ai` / B 站 `极其极其极其Cat`）致谢、当前维护者（`Dongyurocket`）及核心开源依赖声明；在 `LICENSE` 保留原版权行与 MIT 全文的基础上追加维护者版权行。
+  - 根目录新增 `NOTICE` 文件，补全早期项目（`sunyiming122-ai` / B 站 `极其极其极其Cat`）致谢、维护署名（`Dongyurocket`）及核心开源依赖声明；在 `LICENSE` 保留原版权行与 MIT 全文的基础上追加 `Dongyurocket` 版权行。
   - Windows NSIS 安装包、绿色便携 ZIP 与 Android APK 均自动随包打入 `LICENSE` 与 `NOTICE`，并完善 PE 版权/发行商元信息。
   - Web 桌面端与 Android 设置页统一上线「关于 BiliWave」面板与离线 MIT 许可/致谢展示。
 - **新版品牌应用图标（Batch 4）**：全端统一替换新版 BiliWave 品牌视觉图标，覆盖 Windows 桌面端（`.ico` / 多尺寸 `.png` / 系统托盘）、Web 前端（`web/icon.png` 与侧栏品牌标）及 Android 自适应启动图标（含 Android 13+ `monochrome` 单色图标）。
@@ -441,7 +442,7 @@
 ## [1.0.0] - 2026-12-18
 
 ### Added
-- 原作者 `sunyiming122-ai`（B 站：`极其极其极其Cat`）基于 MIT License 发布 BiliWave 初始开源版本：
+- 早期初始开源版本（致谢 `sunyiming122-ai` / B 站：`极其极其极其Cat`，MIT License）：
   - Python `aiohttp` 本地服务（`server.py`，38 条路由、`library.json` v1 曲库结构、WBI 签名与音视频流代理）。
   - Apple Music 液态玻璃风格零构建 Web 前端（`web/`，支持内置无水印 MV 舞台、双语滚动歌词、扫码登录、收藏夹导入与合集拆章）。
   - Windows 轻量启动器（`launcher.cs` / `run.bat`）。
